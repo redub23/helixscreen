@@ -64,12 +64,6 @@ class AfcTestAccess {
     template <class B> static auto& afc_config(B& b) {
         return b.afc_config_;
     }
-    /// AFC.cfg's form_tip on, whatever else the loaded configs carry.
-    template <class B> static void set_forms_tip(B& b) {
-        auto tip = b.tip_config_.value_or(typename B::TipConfig{});
-        tip.form_tip = true;
-        b.tip_config_ = tip;
-    }
     template <class B> static void watch_print_lifecycle(B& b) {
         b.watch_print_lifecycle();
     }
@@ -92,12 +86,7 @@ class AfcTestAccess {
     template <class B> static auto& afc_version(B& b) {
         return b.afc_version_;
     }
-    template <class B> static auto& afc_led_state(B& b) {
-        return b.afc_led_state_;
-    }
-    template <class B> static auto& afc_quiet_mode(B& b) {
-        return b.afc_quiet_mode_;
-    }
+
     template <class B> static auto& afc_tool_cmds(B& b) {
         return b.afc_tool_cmds_;
     }
@@ -182,23 +171,14 @@ class AfcTestAccess {
     template <class B> static auto& tool_states(B& b) {
         return b.tool_states_;
     }
-    template <class B> static auto& eject_queue_mutex(B& b) {
-        return b.eject_queue_mutex_;
+    template <class B> static auto& eject_queue(B& b) {
+        return b.eject_queue_;
     }
-    template <class B> static auto& pending_eject_lanes(B& b) {
-        return b.pending_eject_lanes_;
-    }
-    template <class B> static auto& pending_dispatch_action(B& b) {
-        return b.pending_dispatch_action_;
-    }
-    template <class B> static auto& action_start_time(B& b) {
-        return b.action_start_time_;
+    template <class B> static auto& job(B& b) {
+        return b.job_;
     }
     template <class B> static auto& toolchange_hold_since(B& b) {
         return b.toolchange_hold_since_;
-    }
-    template <class B> static auto& timed_out_state(B& b) {
-        return b.timed_out_state_;
     }
     template <class B> static auto& error_state(B& b) {
         return b.error_state_;
@@ -221,9 +201,7 @@ class AfcTestAccess {
     template <class B> static auto& lane_remember_spool(B& b) {
         return b.lane_remember_spool_;
     }
-    template <class B> static auto& buffer_names(B& b) {
-        return b.buffer_names_;
-    }
+
     template <class B> static auto& unit_infos(B& b) {
         return b.unit_infos_;
     }
@@ -251,9 +229,6 @@ class AfcTestAccess {
     }
     template <class B, class... A> static decltype(auto) emit_event(B& b, A&&... a) {
         return b.emit_event(std::forward<A>(a)...);
-    }
-    template <class B, class... A> static decltype(auto) check_preconditions(B& b, A&&... a) {
-        return b.check_preconditions(std::forward<A>(a)...);
     }
     template <class B, class... A> static decltype(auto) on_started(B& b, A&&... a) {
         return b.on_started(std::forward<A>(a)...);
@@ -283,9 +258,6 @@ class AfcTestAccess {
     }
     template <class B, class... A> static decltype(auto) reorganize_slots(B& b, A&&... a) {
         return b.reorganize_slots(std::forward<A>(a)...);
-    }
-    template <class B, class... A> static decltype(auto) dispatch_lane_unload(B& b, A&&... a) {
-        return b.dispatch_lane_unload(std::forward<A>(a)...);
     }
     template <class B, class... A> static decltype(auto) on_lane_unload_done(B& b, A&&... a) {
         return b.on_lane_unload_done(std::forward<A>(a)...);

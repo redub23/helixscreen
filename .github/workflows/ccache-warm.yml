@@ -21,15 +21,12 @@ name: Warm release ccache
 # timeout. The light platforms (~35-47 min) have ample headroom and are
 # intentionally left to build cold.
 #
-# Three ccaches at ~1.7 GB each do NOT "stay comfortably inside" GitHub's 10 GB
-# per-repo budget, which is what this comment used to claim. That figure counted
-# only this workflow's own caches. Measured right after v0.99.111 the repo sat at
-# 10.77 GB and was actively evicting: 8.6 GB of it was per-SHA PR-CI ccaches
-# (three ubuntu generations, two macOS), and seven of the nine ccache-release-*
-# caches had already been evicted. That is why the v0.99.111 pi build ran cold
-# and hit the OOM. cache-prune.yml keeps only the newest generation of each
-# per-SHA family, and runs as the `prune` job below so that warming on demand
-# before a release frees the room it is about to need.
+# The caches are restored and saved only when the run was started by hand. The six
+# release families hold about 6.6 GB and CI's own about 5 GB, against GitHub's 10 GB
+# per repo, so both cannot be kept: a nightly save evicts the caches every push needs
+# (the iOS build takes 38 minutes without its cache and 5 with it). A release is
+# therefore preceded by `gh workflow run ccache-warm.yml --ref main`, about 90 minutes.
+# The nightly run compiles cold, for the toolchain tags and gpu-libs-hidden-smoke.
 #
 # depend_mode is intentionally NOT enabled. The global -DHELIX_VERSION define
 # changes every release, which sinks ccache direct-mode hits; ccache's
@@ -38,9 +35,7 @@ name: Warm release ccache
 
 on:
   schedule:
-    # 06:00 UTC daily — after the 04:00 nightly, so a warm cache is waiting for
-    # any release cut during the day. Cadence, not freshness, is the tradeoff:
-    # a release lands as many hits as the last warm run's tree shares with it.
+    # 06:00 UTC daily, after the 04:00 nightly.
     - cron: '0 6 * * *'
   workflow_dispatch:  # Warm on demand right before cutting a release.
 
@@ -73,9 +68,12 @@ jobs:
     if: always() && github.repository == 'prestonbrown/helixscreen'
     runs-on: ubuntu-22.04
     # actions: write is for dropping the superseded generation after the save.
+    # packages: write is for the toolchain layer cache; the build script writes
+    # it only on a scheduled or manual run of main.
     permissions:
       actions: write
       contents: read
+      packages: write
     # This job is the one that MUST tolerate a fully cold build, because a cold
     # build is the only kind it ever does: its whole purpose is to produce the
     # cache that makes later builds warm. 120 was copied from the release job,
@@ -144,6 +142,7 @@ jobs:
     # replaced as soon as its own save is listed, instead of the whole repo
     # carrying two generations of every release family until the last leg ends.
     - name: Restore ccache
+      if: github.event_name == 'workflow_dispatch'
       uses: actions/cache/restore@v5
       with:
         path: /tmp/.ccache-${{ matrix.platform }}
@@ -162,17 +161,19 @@ jobs:
         mkdir -p /tmp/.ccache-${{ matrix.platform }}
         printf 'max_size = 2G\ncompression = true\n' > /tmp/.ccache-${{ matrix.platform }}/ccache.conf
 
+    # Only main's pushes of the ghcr.io cache package are trusted by a release,
+    # so the login is for main alone.
+    - name: Log in to ghcr.io
+      if: github.ref == 'refs/heads/main'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: docker login ghcr.io --username "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
+
+    # The same image and registry cache the release reads; this refreshes it.
     - name: Build ${{ matrix.platform }} toolchain image
-      # Same type=gha scope the release uses, so this also warms the toolchain
-      # image cache (default-branch scope) that the release restores.
-      run: |
-        docker buildx build \
-          --cache-from type=gha,scope=toolchain-${{ matrix.platform }} \
-          --cache-to type=gha,mode=max,scope=toolchain-${{ matrix.platform }} \
-          --load \
-          -t helixscreen/toolchain-${{ matrix.platform }} \
-          -f docker/Dockerfile.${{ matrix.platform }} \
-          docker/
+      env:
+        TOOLCHAIN_CACHE_WRITE: '1'
+      run: scripts/ci/toolchain_image.sh ${{ matrix.platform }}
 
     # Identical to the release cross-compile step (same image, mount, make flags)
     # so the ccache objects this produces are the ones the release will look up.
@@ -200,12 +201,14 @@ jobs:
     # Saved only after a passing compile, so a failed one leaves the restored
     # generation as the family's newest.
     - name: Save ccache
+      if: github.event_name == 'workflow_dispatch'
       uses: actions/cache/save@v5
       with:
         path: /tmp/.ccache-${{ matrix.platform }}
         key: ccache-release-${{ matrix.platform }}-${{ github.run_id }}
 
     - name: Drop the generation this save replaced
+      if: github.event_name == 'workflow_dispatch'
       uses: ./.github/actions/drop-superseded-cache
       with:
         key: ccache-release-${{ matrix.platform }}-${{ github.run_id }}
@@ -228,7 +231,8 @@ jobs:
   warm-android:
     name: Warm (Android ${{ matrix.abi }})
     needs: [prune]
-    if: always() && github.repository == 'prestonbrown/helixscreen'
+    # It makes nothing but the cache.
+    if: always() && github.event_name == 'workflow_dispatch' && github.repository == 'prestonbrown/helixscreen'
     runs-on: ubuntu-22.04
     # actions: write is for dropping the superseded generation after the save,
     # which the composite action does when save-cache is set.
@@ -236,8 +240,8 @@ jobs:
       actions: write
       contents: read
     # Sized for a cold ABI, the only kind this job is guaranteed to tolerate:
-    # ~30 min, so 60 is twofold margin.
-    timeout-minutes: 60
+    # 50 minutes to over an hour, so 120 leaves a wide margin.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -290,12 +294,7 @@ jobs:
         max_attempts: 2
         retry_wait_seconds: 30
         command: |
-          docker buildx build \
-            --cache-from type=gha,scope=toolchain-x86 \
-            --load \
-            -t helixscreen/toolchain-x86 \
-            -f docker/Dockerfile.x86 \
-            docker/
+          scripts/ci/toolchain_image.sh x86
 
     - name: Download x86 helix-screen
       uses: actions/download-artifact@v8

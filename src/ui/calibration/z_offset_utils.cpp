@@ -29,6 +29,7 @@
 #include "tool_offsets.h"
 #include "tool_state.h"
 #include "toolhead_homing.h"
+#include "tune_change_log.h"
 #include "z_offset_persistence.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -129,7 +130,16 @@ bool adjust_tool_offset(IMoonrakerAPI* api, PrinterState* ps, int tool, double d
     if (!activate.empty()) {
         gcode += "\n" + activate;
     }
-    api->execute_gcode(gcode, nullptr, nullptr);
+    const auto reply =
+        tune::ChangeTracker::instance().note_tool_z(tool_index, base_microns, new_microns);
+    api->execute_gcode(
+        gcode, [reply]() { reply(tune::SendResult::Done); },
+        [reply](const MoonrakerError& err) {
+            spdlog::error("[zoffset] tool adjust failed: {}", err.message);
+            helix::notify_error_tr(TR_NOOP("Z-offset failed: {}"), err);
+            reply(tune::send_result(err));
+        },
+        IMoonrakerAPI::kMacroTimeoutMs);
 
     // Through ToolState, not straight at the subject: tools_ is what
     // dirty_tool_indices() and the save path read, so a save that starts before the
@@ -140,6 +150,14 @@ bool adjust_tool_offset(IMoonrakerAPI* api, PrinterState* ps, int tool, double d
 
 namespace {
 
+/// A save took the Z steps, so a Reset in Print Tune must not undo them.
+void accept_z_changes() {
+    helix::tune::ChangeTracker::instance().edit([](helix::tune::ChangeLog& log) {
+        log.z.reset();
+        log.tool_z.clear();
+    });
+}
+
 /// A success callback that first spends @p ps's pending Z-offset delta, so every
 /// path that persisted the offset (including a firmware that did it itself)
 /// clears it.
@@ -148,6 +166,7 @@ helix::SharedCallback<void()> clearing_pending_delta(PrinterState* ps,
     return helix::SharedCallback<void()>([ps, on_success = std::move(on_success)]() {
         if (ps) {
             ps->motion_state().clear_pending_z_offset_delta();
+            accept_z_changes();
         }
         if (on_success) {
             on_success();
@@ -252,6 +271,7 @@ void apply_and_save_or(IMoonrakerAPI* api, helix::ui::SaveConfigWatch& save_watc
                 if (spends_pending_delta) {
                     helix::ui::run_on_main("ZOffsetUtils::spend_pending_delta", [ps]() {
                         ps->motion_state().clear_pending_z_offset_delta();
+                        accept_z_changes();
                     });
                 }
                 begin_save_config(api, save_watch, on_saved, on_error);
@@ -382,6 +402,8 @@ void fire_idle_store(lv_timer_t* /*timer*/) {
     // A print that began meanwhile has its own start macro applying the stored
     // value, and mid-start the live offset is not the user's: storing it then
     // would overwrite the stored offset.
+    // Preparing still stores: adjust() already shows the nudge as saved, and the
+    // start macro has to read it. The live check below covers an offset that moved.
     if (lv_subject_get_int(ps.print_state().get_print_active_subject()) != 0) {
         spdlog::info("[zoffset] Idle Z-offset store skipped: a print started");
         return;
@@ -561,7 +583,8 @@ AdjustResult adjust(IMoonrakerAPI* api, PrinterState* ps, double session_base_mm
     // by it (ghzserg/zmod#699; fixed upstream after 1.7.2, where the clear
     // becomes a no-op). Clear it on the same script, before the override reads
     // it. Never mid-print: there the subtraction excludes the live per-print
-    // transient and is correct.
+    // transient and is correct. A job still preparing on the host is not mid-print:
+    // the firmware has not probed for it, so the delta is still the last print's.
     if (ps && lv_subject_get_int(ps->print_state().get_print_active_subject()) == 0) {
         const std::string clear = stale_probe_delta_clear_gcode(ps->get_discovery());
         if (!clear.empty()) {
@@ -588,12 +611,20 @@ AdjustResult adjust(IMoonrakerAPI* api, PrinterState* ps, double session_base_mm
     }
 
     const double sent_delta = delta_mm;
+    const auto reply = tune::ChangeTracker::instance().note_z(base_microns, new_microns);
     api->execute_gcode(
-        gcode, [sent_delta]() { spdlog::debug("[zoffset] adjusted {:+.3f}mm", sent_delta); },
-        [](const MoonrakerError& err) {
+        gcode,
+        [sent_delta, reply]() {
+            spdlog::debug("[zoffset] adjusted {:+.3f}mm", sent_delta);
+            reply(tune::SendResult::Done);
+        },
+        [reply](const MoonrakerError& err) {
             spdlog::error("[zoffset] adjust failed: {}", err.message);
             helix::notify_error_tr(TR_NOOP("Z-offset failed: {}"), err);
-        });
+            reply(tune::send_result(err));
+        },
+        // It waits its turn behind a heat-up, which is no failure.
+        IMoonrakerAPI::kMacroTimeoutMs);
 
     return AdjustResult{delta_mm, new_offset, true, false};
 }
@@ -637,8 +668,13 @@ SaveAvailability current_save_availability() {
     const int live = lv_subject_get_int(ps.motion_state().get_gcode_z_offset_subject());
     if (by_material.active()) {
         const auto target = by_material.save_target();
-        facts.manual_save_supported = target.has_value();
-        facts.global_dirty = target && live != target->stored.value_or(0);
+        // With the material unreadable there is no stored value to compare, so
+        // the user's own steps are what is unsaved. The Save then explains itself.
+        const bool unreadable = by_material.material_unreadable();
+        facts.manual_save_supported = target.has_value() || unreadable;
+        facts.global_dirty =
+            target ? live != target->stored.value_or(0)
+                   : unreadable && ps.motion_state().get_pending_z_offset_delta() != 0;
     }
     return facts;
 }
@@ -650,9 +686,10 @@ bool save_available() {
 namespace {
 
 /// Z offset by material owns the gcode offset: folding it into the probe would
-/// double it.
+/// double it. Still true when the print's material could not be read.
 bool material_owns_gcode_offset() {
-    return helix::material_zoffset::MaterialZOffsetState::instance().save_target().has_value();
+    const auto& by_material = helix::material_zoffset::MaterialZOffsetState::instance();
+    return by_material.save_target().has_value() || by_material.material_unreadable();
 }
 
 } // namespace
@@ -891,8 +928,7 @@ void republish_save_available(lv_observer_t*, lv_subject_t*) {
     // The guard follows the route a tap would take: machine-wide while a job
     // holds the machine is blocked, and every route while a filament
     // operation runs.
-    const bool per_material =
-        helix::material_zoffset::MaterialZOffsetState::instance().save_target().has_value();
+    const bool per_material = material_owns_gcode_offset();
     storage->publish(facts.save_enabled, save_available(facts),
                      (!per_material && machine_motion_blocked_now()) ||
                          filament_operation_active());
@@ -1060,6 +1096,7 @@ void run_material_save(const std::string& material, int microns) {
             end_shared_save();
             if (ok) {
                 get_printer_state().motion_state().clear_pending_z_offset_delta();
+                accept_z_changes();
                 NOTIFY_SUCCESS("{}", message);
             } else {
                 NOTIFY_ERROR("{}", message);
@@ -1070,9 +1107,8 @@ void run_material_save(const std::string& material, int microns) {
 } // namespace
 
 SaveRoute current_save_route() {
-    const auto& by_material = helix::material_zoffset::MaterialZOffsetState::instance();
-    return save_route(save_available(current_save_availability()),
-                      by_material.save_target().has_value(), machine_motion_blocked_now());
+    return save_route(save_available(current_save_availability()), material_owns_gcode_offset(),
+                      machine_motion_blocked_now());
 }
 
 void save_dirty_offsets_shared() {
@@ -1107,6 +1143,16 @@ void save_dirty_offsets_shared() {
 
     if (route == SaveRoute::PerMaterial) {
         const int live = lv_subject_get_int(ps.motion_state().get_gcode_z_offset_subject());
+        if (!target) {
+            spdlog::warn("[ZOffsetUtils] Z-offset not saved: the print's material is unknown");
+            NOTIFY_WARNING(
+                "{}", fmt::format(fmt::runtime(lv_tr(
+                                      "This print's file could not be read, so its material is "
+                                      "unknown. Enter {} mm for it in Settings > Printing > Z "
+                                      "Offset by Material.")),
+                                  fmt::format("{:+.3f}", live / 1000.0)));
+            return;
+        }
         const std::string material = target->material;
         // Naming the material is the point: a Save changes only its entry.
         const std::string message = fmt::format(
@@ -1288,6 +1334,11 @@ void save_dirty_offsets(IMoonrakerAPI* api, helix::ui::SaveConfigWatch& save_wat
         for (int tool : dirty_tools) {
             tool_state.mark_tool_offsets_saved(tool);
         }
+        helix::tune::ChangeTracker::instance().edit([&](helix::tune::ChangeLog& log) {
+            for (int tool : dirty_tools) {
+                log.tool_z.erase(tool);
+            }
+        });
     };
     auto on_saved = [mark_saved, ok = std::move(on_success)]() {
         mark_saved();

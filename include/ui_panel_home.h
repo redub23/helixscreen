@@ -229,17 +229,16 @@ class HomePanel : public PanelBase {
     helix::Subject layout_choice_subject_{};
     helix::Subject layout_pro_offered_subject_{};
     helix::Subject layout_adding_subject_{};
-    helix::ui::WidgetRef layout_picker_;
     /// The page the open picker was opened on: the one it replaces, or the one
     /// whose grid a page it adds takes.
     int layout_picker_page_ = 0;
     void init_panel_subjects();
     /// The picker's choice @p choice (0 Glance, 1 Balanced, 2 Pro, 3 Empty).
     void on_layout_chosen(int choice);
-    void close_layout_picker();
-    /// Draw each card's map: its template's tiles on edit page @p page's grid,
-    /// in the page's proportions.
-    void fill_layout_maps(lv_obj_t* dialog, int page);
+    /// Draw each card's map in the picker @p root: its template's tiles on page @p page's grid.
+    void build_layout_maps(lv_obj_t* root, int page);
+    /// Give each map page @p page's proportions at the width its card has now.
+    void size_layout_maps(lv_obj_t* root, int page);
     /// Replace page @p page with template @p name and leave edit mode, if the
     /// session is still on that page.
     void apply_layout_template(int page, const std::string& name);
@@ -304,6 +303,25 @@ class HomePanel : public PanelBase {
     /// and land on it through on_edit_pages_changed() on the next tick.
     void add_page_and_land(const std::string& template_name, helix::GridDimensions grid);
     void update_arrow_visibility(int page);
+    /// After swap_gated_tiles() re-created @p fresh on page @p page_index, now showing
+    /// @p ids: make them part of the page as populate_page() would have.
+    void finish_tile_swap(int page_index, std::vector<std::string> ids,
+                          const std::vector<helix::PanelWidget*>& fresh);
+    /// Build tile @p id again from its saved config, in the cell it holds, and select
+    /// it again in an edit session. No other tile is touched.
+    void recreate_tile(const std::string& id);
+    /// Tile @p id was configured through a settings panel the grid does not hold open
+    /// (an unconfigured tile tapped outside edit mode): the next on_activate() builds
+    /// it again from what was saved, as for a gear's panel.
+    std::vector<std::string> tiles_to_rebuild_;
+
+  public:
+    /// Build tile @p id again from its saved config the next time Home is in front.
+    void rebuild_tile_on_return(const std::string& id) {
+        tiles_to_rebuild_.push_back(id);
+    }
+
+  private:
     /// Build page @p page_index's widgets. False when queued work run by its
     /// drain rebuilt the carousel (every page is refilled on the next tick) or
     /// freed the panel: the caller's page list is stale, and it must return

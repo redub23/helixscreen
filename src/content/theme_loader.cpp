@@ -4,6 +4,7 @@
 #include "theme_loader.h"
 
 #include "border_radius_sizes.h"
+#include "color_utils.h"
 #include "core/data_root_resolver.h"
 #include "core/file_io.h"
 #include "exception_policy.h"
@@ -39,6 +40,12 @@ const std::array<const char*, 16>& ModePalette::color_names() {
         "screen_bg",  "overlay_bg",  "card_bg", "elevated_bg", "border",   "text",
         "text_muted", "text_subtle", "primary", "secondary",   "tertiary", "info",
         "success",    "warning",     "danger",  "focus"};
+    return names;
+}
+
+const std::array<const char*, 4>& ModePalette::temp_color_names() {
+    static const std::array<const char*, 4> names = {"temp_nozzle", "temp_bed", "temp_chamber",
+                                                     "temp_cool"};
     return names;
 }
 
@@ -130,46 +137,48 @@ ThemeData get_builtin_fallback_theme() {
 
     // Mirrors assets/config/themes/defaults/helixscreen.json. Kept in sync by
     // hand: this copy is what runs when that file cannot be read at all.
-    theme.dark.screen_bg = "#19191C";
-    theme.dark.overlay_bg = "#333338";
-    theme.dark.card_bg = "#202023";
-    theme.dark.elevated_bg = "#4A4A52";
-    theme.dark.border = "#36363C";
-    theme.dark.text = "#E8E8EC";
+    theme.dark.screen_bg = "#111113";
+    theme.dark.overlay_bg = "#2A2A2E";
+    theme.dark.card_bg = "#1F1F22";
+    theme.dark.elevated_bg = "#38383D";
+    theme.dark.border = "#55555D";
+    theme.dark.text = "#F0F0F2";
     theme.dark.text_muted = "#B8B8C0";
     theme.dark.text_subtle = "#787882";
-    theme.dark.primary = "#3A7CC8";
-    theme.dark.secondary = "#6A9CC8";
+    theme.dark.primary = "#2F7BE4";
+    theme.dark.secondary = "#78ACE4";
     theme.dark.tertiary = "#7C6CC8";
-    theme.dark.info = "#3A7CC8";
+    theme.dark.info = "#2F7BE4";
     theme.dark.success = "#5CB85C";
     theme.dark.warning = "#E8A83A";
-    theme.dark.danger = "#D94848";
-    theme.dark.focus = "#3A7CC8";
+    theme.dark.danger = "#DC4640";
+    theme.dark.focus = "#2F7BE4";
 
-    theme.light.screen_bg = "#F0F0F4";
-    theme.light.overlay_bg = "#E6E6EC";
+    theme.light.screen_bg = "#EDF0F5";
+    theme.light.overlay_bg = "#E1E6EE";
     theme.light.card_bg = "#FFFFFF";
-    theme.light.elevated_bg = "#D8D8E0";
-    theme.light.border = "#C0C0CA";
-    theme.light.text = "#2A2A2E";
-    theme.light.text_muted = "#4A4A52";
-    theme.light.text_subtle = "#6A6A74";
-    theme.light.primary = "#1B3A5C";
-    theme.light.secondary = "#4578A8";
-    theme.light.tertiary = "#5C48A8";
-    theme.light.info = "#1B3A5C";
-    theme.light.success = "#38874A";
-    theme.light.warning = "#C87A12";
+    theme.light.elevated_bg = "#DCE3EC";
+    theme.light.border = "#B4BFCD";
+    theme.light.text = "#1B222C";
+    theme.light.text_muted = "#465262";
+    theme.light.text_subtle = "#6A7787";
+    theme.light.primary = "#1A66C9";
+    theme.light.secondary = "#336AA8";
+    theme.light.tertiary = "#5B49C2";
+    theme.light.info = "#1A66C9";
+    theme.light.success = "#1D7043";
+    theme.light.warning = "#B96A00";
     theme.light.danger = "#C43030";
-    theme.light.focus = "#1B3A5C";
+    theme.light.focus = "#1A66C9";
 
-    theme.properties.border_radius_size = 3; // "Soft"
+    theme.properties.border_radius_size = 4;
     theme.properties.border_width = 1;
-    theme.properties.border_opacity = 40;
+    theme.properties.border_opacity = 45;
     theme.properties.shadow_intensity = 0;
     theme.properties.shadow_opa = 0;
     theme.properties.shadow_offset_y = 2;
+    theme.properties.button_style = ButtonStyle::Tinted;
+    theme.properties.progress_style = ProgressStyle::Sweep;
 
     return theme;
 }
@@ -199,6 +208,17 @@ static void parse_mode_palette(const nlohmann::json& palette_json, ModePalette& 
             palette.at(i) = default_palette.at(i);
         }
         return;
+    }
+
+    for (size_t i = 0; i < palette.temps.size(); ++i) {
+        const char* name = ModePalette::temp_color_names()[i];
+        const std::string value = helix::json_util::safe_string(palette_json, name);
+        if (helix::parse_hex_color(value)) {
+            palette.temps[i] = value;
+        } else if (!value.empty()) {
+            spdlog::warn("[ThemeLoader] '{}' in {}.{} is not a color, using the stock one", name,
+                         filename, mode_name);
+        }
     }
 
     for (size_t i = 0; i < 16; ++i) {
@@ -231,6 +251,21 @@ constexpr KeywordTable<ProgressStyle, 4> kProgressStyleKeywords = {{
     {ProgressStyle::Flat, "flat"},
     {ProgressStyle::Glow, "glow"},
     {ProgressStyle::Glass, "glass"},
+}};
+
+constexpr KeywordTable<BackgroundStyle, 2> kBackgroundStyleKeywords = {{
+    {BackgroundStyle::Plain, "plain"},
+    {BackgroundStyle::Paper, "paper"},
+}};
+
+constexpr KeywordTable<CardCorners, 2> kCardCornersKeywords = {{
+    {CardCorners::Plain, "plain"},
+    {CardCorners::Crossed, "crossed"},
+}};
+
+constexpr KeywordTable<SmallTextFace, 2> kSmallTextKeywords = {{
+    {SmallTextFace::Standard, "standard"},
+    {SmallTextFace::Technical, "technical"},
 }};
 
 template <typename Style, size_t N>
@@ -268,6 +303,30 @@ const char* progress_style_keyword(ProgressStyle style) {
 
 ProgressStyle progress_style_from_keyword(const std::string& keyword) {
     return style_of(kProgressStyleKeywords, keyword);
+}
+
+const char* background_style_keyword(BackgroundStyle style) {
+    return keyword_of(kBackgroundStyleKeywords, style);
+}
+
+BackgroundStyle background_style_from_keyword(const std::string& keyword) {
+    return style_of(kBackgroundStyleKeywords, keyword);
+}
+
+const char* card_corners_keyword(CardCorners corners) {
+    return keyword_of(kCardCornersKeywords, corners);
+}
+
+CardCorners card_corners_from_keyword(const std::string& keyword) {
+    return style_of(kCardCornersKeywords, keyword);
+}
+
+const char* small_text_keyword(SmallTextFace face) {
+    return keyword_of(kSmallTextKeywords, face);
+}
+
+SmallTextFace small_text_from_keyword(const std::string& keyword) {
+    return style_of(kSmallTextKeywords, keyword);
 }
 
 ThemeData parse_theme_json(const std::string& json_str, const std::string& filename) {
@@ -357,6 +416,12 @@ ThemeData parse_theme_json(const std::string& json_str, const std::string& filen
         helix::json_util::safe_string(json, "button_style", "solid"));
     theme.properties.progress_style = helix::progress_style_from_keyword(
         helix::json_util::safe_string(json, "progress_style", "sweep"));
+    theme.properties.background_style = helix::background_style_from_keyword(
+        helix::json_util::safe_string(json, "background_style", "plain"));
+    theme.properties.card_corners = helix::card_corners_from_keyword(
+        helix::json_util::safe_string(json, "card_corners", "plain"));
+    theme.properties.small_text = helix::small_text_from_keyword(
+        helix::json_util::safe_string(json, "small_text", "standard"));
     if (json.contains("button_radius_size")) {
         theme.properties.button_radius_size =
             std::clamp(helix::json_util::safe_int(json, "button_radius_size",
@@ -423,6 +488,11 @@ static nlohmann::json serialize_mode_palette(const ModePalette& palette) {
     for (size_t i = 0; i < 16; ++i) {
         result[names[i]] = palette.at(i);
     }
+    for (size_t i = 0; i < palette.temps.size(); ++i) {
+        if (!palette.temps[i].empty()) {
+            result[ModePalette::temp_color_names()[i]] = palette.temps[i];
+        }
+    }
     return result;
 }
 
@@ -451,6 +521,9 @@ nlohmann::json theme_to_json(const ThemeData& theme) {
         theme.properties.card_style == helix::CardStyle::Separate ? "separate" : "fused";
     json["button_style"] = helix::button_style_keyword(theme.properties.button_style);
     json["progress_style"] = helix::progress_style_keyword(theme.properties.progress_style);
+    json["background_style"] = helix::background_style_keyword(theme.properties.background_style);
+    json["card_corners"] = helix::card_corners_keyword(theme.properties.card_corners);
+    json["small_text"] = helix::small_text_keyword(theme.properties.small_text);
     if (theme.properties.button_radius_size) {
         json["button_radius_size"] = *theme.properties.button_radius_size;
     }

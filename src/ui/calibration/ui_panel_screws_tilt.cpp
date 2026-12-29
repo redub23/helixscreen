@@ -6,13 +6,14 @@
 #include "ui_calibration_time.h"
 #include "ui_callback_helpers.h"
 #include "ui_nav.h"
-#include "ui_screws_tilt_share_modal.h"
+#include "ui_screws_tilt_share_overlay.h"
 #include "ui_utils.h"
 
 #include "app_globals.h"
 #include "bed_mesh_gradient.h"
 #include "bed_plate_context.h"
 #include "calibration_catalog.h"
+#include "calibration_history_store.h"
 #include "calibration_intro_text.h"
 #include "core/static_panel_registry.h"
 #include "core/subject.h"
@@ -139,6 +140,13 @@ void ScrewsTiltPanel::init_subjects() {
                               subjects_);
     UI_MANAGED_SUBJECT_STRING(intro_time_, intro_time_buf_, "", "screws_tilt_intro_time",
                               subjects_);
+    UI_MANAGED_SUBJECT_INT(intro_plate_off_, 0, "screws_tilt_plate_off", subjects_);
+    UI_MANAGED_SUBJECT_STRING(intro_step_nums_[0], intro_step_num_bufs_[0], "1",
+                              "screws_tilt_step_num_0", subjects_);
+    UI_MANAGED_SUBJECT_STRING(intro_step_nums_[1], intro_step_num_bufs_[1], "2",
+                              "screws_tilt_step_num_1", subjects_);
+    UI_MANAGED_SUBJECT_STRING(intro_step_nums_[2], intro_step_num_bufs_[2], "3",
+                              "screws_tilt_step_num_2", subjects_);
 
     subjects_initialized_ = true;
     spdlog::debug("[ScrewsTilt] Subjects initialized and registered");
@@ -305,6 +313,11 @@ void ScrewsTiltPanel::probe_once_bed_clear() {
 
     spdlog::info("[ScrewsTilt] Starting probe #{}", probe_count_);
 
+    if (client_ && screws_tilt::homes_itself(client_->hardware())) {
+        start_screws_tilt_command();
+        return;
+    }
+
     ensure_homed_then(
         api_, lifetime_,
         [this]() {
@@ -406,6 +419,10 @@ void ScrewsTiltPanel::on_screws_tilt_results(const std::vector<ScrewTiltResult>&
     }
 
     set_state(State::RESULTS);
+    if (api_) {
+        helix::calibration::CalibrationHistory::instance().record(*api_, "bed_screws", "",
+                                                                  nlohmann::json::object());
+    }
     // Only once the results view is shown does the diagram have a size to render at.
     if (!suspended()) {
         create_tilt_surface();
@@ -424,6 +441,10 @@ void ScrewsTiltPanel::on_screws_tilt_error(const std::string& message) {
         clean = lv_tr("An error occurred during probing.");
     }
     lv_subject_set_string(&error_message_subject_, clean.c_str());
+    // A run that failed produced no results, so Retry is not a second probe.
+    if (probe_count_ > 0) {
+        probe_count_--;
+    }
     set_state(State::ERROR);
 }
 
@@ -821,6 +842,15 @@ void ScrewsTiltPanel::refresh_intro() {
         helix::calibration::step_default_minutes(helix::calibration::StepKind::BedScrews));
     snprintf(intro_time_buf_, sizeof(intro_time_buf_), "%s", time.c_str());
     lv_subject_set_string(&intro_time_, intro_time_buf_);
+
+    // The plate step leads the list, so the steps after it count from 2.
+    const bool plate_off = client_ && screws_tilt::plate_must_be_off(client_->hardware());
+    lv_subject_set_int(&intro_plate_off_, plate_off ? 1 : 0);
+    for (int i = 0; i < 3; ++i) {
+        snprintf(intro_step_num_bufs_[i], sizeof(intro_step_num_bufs_[i]), "%d",
+                 i + (plate_off ? 2 : 1));
+        lv_subject_set_string(&intro_step_nums_[i], intro_step_num_bufs_[i]);
+    }
 }
 
 // EVENT HANDLERS
@@ -858,13 +888,7 @@ void ScrewsTiltPanel::handle_share_clicked() {
     if (screw_results_.empty()) {
         return;
     }
-    // One-shot modal owned by ModalStack: freed when its entry goes (#1382).
-    auto modal = std::make_unique<helix::ui::ScrewsTiltShareModal>(screw_results_);
-    if (modal->show_modal(nullptr)) {
-        lv_obj_t* backdrop = modal->backdrop();
-        ModalStack::instance().assume_ownership(backdrop, std::move(modal));
-    }
-    // A failed show leaves the unique_ptr to free the instance.
+    helix::ui::get_screws_tilt_share_overlay().open(screw_results_);
 }
 
 ScrewsTiltPanel& get_global_screws_tilt_panel() {

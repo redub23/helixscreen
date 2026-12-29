@@ -8,6 +8,7 @@
 #include "ui_breakpoint.h"
 #include "ui_effects.h"
 #include "ui_fonts.h"
+#include "ui_work_counter.h"
 
 #include "border_radius_sizes.h"
 #if !defined(HELIX_PLATFORM_ESP32)
@@ -15,6 +16,7 @@
 #endif
 #include "active_theme.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "helix/ui/text_metrics.h"
 #include "lvgl/lvgl.h"
 #include "lvgl/src/draw/lv_draw_private.h" // task areas: no public setter
 #include "lvgl/src/themes/lv_theme_private.h"
@@ -24,6 +26,8 @@
 #include "theme_manager_internal.h"
 
 #include <spdlog/spdlog.h>
+
+#include <cstring>
 
 namespace helix::theme::detail {
 
@@ -122,6 +126,39 @@ static bool has_track_trim(lv_obj_t* obj) {
 }
 #endif
 
+#if LV_USE_DROPDOWN
+/**
+ * @brief End a dropdown's selected text in dots before its arrow.
+ *
+ * LVGL draws the text unclipped under the arrow. The draw task owns a heap copy
+ * of the string, so it is shortened in place.
+ */
+static void end_dropdown_text_in_dots(lv_event_t* e) {
+    lv_draw_task_t* task = lv_event_get_draw_task(e);
+    lv_draw_label_dsc_t* label = task ? lv_draw_task_get_label_dsc(task) : nullptr;
+    // Only the selected text is a task-owned copy: the arrow is not.
+    if (!label || !label->text_local) {
+        return;
+    }
+    char* text = const_cast<char*>(label->text);
+    const auto width = [label](const char* s, size_t n) {
+        return helix::ui::text_width_n(s, static_cast<uint32_t>(n), label->font,
+                                       label->letter_space);
+    };
+    const int32_t room = lv_area_get_width(&task->area);
+    const size_t length = std::strlen(text);
+    if (length < 3 || width(text, length) <= room) {
+        return;
+    }
+    const int32_t dots = width("...", 3);
+    size_t keep = length - 3;
+    while (keep > 0 && ((text[keep] & 0xC0) == 0x80 || width(text, keep) + dots > room)) {
+        --keep;
+    }
+    std::memcpy(text + keep, "...", 4);
+}
+#endif
+
 /**
  * @brief Build theme_palette_t from ModePalette
  *
@@ -199,7 +236,8 @@ static void update_handle_styles(const theme_palette_t* palette, int border_radi
     lv_style_set_bg_color(&switch_knob_checked_style, knob_color);
     lv_style_set_border_width(&switch_knob_checked_style, 0);
 
-    lv_style_set_bg_color(&slider_track_style, palette->border);
+    lv_style_set_bg_color(&slider_track_style,
+                          helix::slider_track_color(palette->border, palette->elevated_bg));
     lv_style_set_radius(&slider_track_style, border_radius);
     lv_style_set_bg_color(&slider_indicator_style, palette->primary);
 
@@ -320,6 +358,7 @@ static void init_extra_styles(const theme_palette_t* palette) {
  */
 static void helix_theme_apply(lv_theme_t* theme, lv_obj_t* obj) {
     (void)theme;
+    helix::ui::note_widget_created();
 
     // First apply LVGL default theme (provides base padding, switch tracks, etc.)
     if (default_theme_backup && default_theme_backup->apply_cb) {
@@ -364,6 +403,10 @@ static void helix_theme_apply(lv_theme_t* theme, lv_obj_t* obj) {
         // Local styles always win over added styles, so this guarantees
         // dropdowns render at the theme's border_radius.
         lv_obj_set_style_radius(obj, tm.current_palette().border_radius, LV_PART_MAIN);
+
+        lv_obj_set_send_draw_task_events(obj, true);
+        lv_obj_add_event_cb(obj, end_dropdown_text_in_dots, // DECLARATIVE_OK: draw hook
+                            LV_EVENT_DRAW_TASK_ADDED, nullptr);
     }
     if (lv_obj_check_type(obj, &lv_dropdownlist_class)) {
         lv_obj_add_style(obj, tm.get_style(StyleRole::InputBg), LV_PART_MAIN);
@@ -487,6 +530,8 @@ static ThemePalette convert_to_theme_palette(const theme_palette_t* p,
         helix::theme_button_radius_px(runtime().display, props.effective_button_radius_size());
     palette.button_style = props.button_style;
     palette.progress_style = props.progress_style;
+    palette.background_style = props.background_style;
+    palette.card_corners = props.card_corners;
     palette.border_width = props.border_width;
     palette.border_opacity = props.border_opacity;
     palette.shadow_width = props.shadow_intensity;

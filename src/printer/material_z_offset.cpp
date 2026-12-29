@@ -153,6 +153,34 @@ std::optional<std::string> helix_key(std::string_view material) {
 
 namespace {
 
+/// The linear entries among `helix_pa_<key>_model` / `helix_pa_<key>_advance` variables.
+bool merge_pa_entries(const json& vars, Table& table) {
+    constexpr std::string_view kModelSuffix = "_model";
+    const std::string_view prefix = material_pa::kVarPrefix;
+    std::map<std::string, float> linear;
+    for (auto it = vars.begin(); it != vars.end(); ++it) {
+        const std::string& name = it.key();
+        if (name.size() <= prefix.size() + kModelSuffix.size() ||
+            name.compare(0, prefix.size(), prefix) != 0 || !it->is_string() ||
+            name.compare(name.size() - kModelSuffix.size(), kModelSuffix.size(), kModelSuffix) !=
+                0 ||
+            it->get<std::string>() != pa::model_name(pa::ModelKind::Linear)) {
+            continue;
+        }
+        const std::string key =
+            name.substr(prefix.size(), name.size() - prefix.size() - kModelSuffix.size());
+        const json* advance = member(vars, material_pa::var_name(key, "advance").c_str());
+        if (advance != nullptr && advance->is_number()) {
+            linear[key] = advance->get<float>();
+        }
+    }
+    if (linear == table.pa_linear) {
+        return false;
+    }
+    table.pa_linear = std::move(linear);
+    return true;
+}
+
 bool helix_merge(const json& status, Table& table) {
     bool changed = false;
     if (const json* sv = member(status, "save_variables")) {
@@ -168,6 +196,7 @@ bool helix_merge(const json& status, Table& table) {
                 changed |= table.pa_enabled != on;
                 table.pa_enabled = on;
             }
+            changed |= merge_pa_entries(*vars, table);
             for (auto it = vars->begin(); it != vars->end(); ++it) {
                 const std::string& name = it.key();
                 if (name.rfind(kHelixVarPrefix, 0) != 0 || !it->is_number()) {
@@ -340,10 +369,13 @@ std::string helper_call_macro(const PrinterDiscovery& hw) {
 }
 
 SetupSteps setup_steps(bool supported, const std::string& helper_call,
-                       std::optional<bool> print_start_calls, bool slicer_done) {
+                       std::optional<bool> print_start_calls, bool slicer_done,
+                       bool start_managed) {
     SetupSteps steps;
     steps.install = !supported;
-    if (!helper_call.empty()) {
+    if (!helper_call.empty() && start_managed) {
+        steps.managed = !slicer_done;
+    } else if (!helper_call.empty()) {
         // Unread counts as not done: the line is shown until the macro proves it.
         steps.print_start = !print_start_calls.value_or(false);
         steps.slicer = !slicer_done;

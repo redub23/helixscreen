@@ -34,7 +34,7 @@ Nothing needs to be turned on.
 HelixScreen keeps no private copy of your lanes. A lane shows, in this order of priority:
 
 1. **What your filament system holds.** AFC, Happy Hare, the CFS, the ACE, the QIDI Box, the AD5X and the Snapmaker U1 each remember some details of a spool themselves, at least color and material.
-2. **The lane record on the printer.** Brand, spool name, weights and, where the system cannot hold it, the Spoolman link are kept in a record that OrcaSlicer, Mainsail, Fluidd and other screens read too. OrcaSlicer 2.3.2 and later keeps its filament panel in step with it. See [Syncing with OrcaSlicer](filament.md#syncing-with-orcaslicer-232-and-later).
+2. **The lane record on the printer.** Brand, spool name, weights and, where the system cannot hold it, the Spoolman link are kept in a record that OrcaSlicer, Mainsail, Fluidd and other screens read too. See [Filament Sync with OrcaSlicer](orca-filament-sync.md).
 3. **Spoolman**, for the spool the lane is linked to. It fills in only what the first two leave blank. Remaining weight is the exception: for a linked spool, Spoolman's weight comes first.
 
 Because everything lives on the printer:
@@ -86,9 +86,9 @@ Every setting on that page is described in [Settings > Printing > Spoolman](sett
 
 With Spoolman connected, HelixScreen does not subtract weight itself for linked spools. Spoolman does, against the **active spool**, as the print runs. HelixScreen reads the new weight back so the screen stays current:
 
-- **Sync with Spoolman**, under **Settings > Printing > Spoolman > Weight Sync**, is on by default. In 1.1 the switch is saved but does not stop the reading: the Home, Filament and Filament Management screens still read weights while they are open, and the switch only affects the reading while the Spoolman settings page itself is open.
+- **Sync with Spoolman**, under **Settings > Printing > Spoolman**, is on by default. In 1.1 the switch is saved but does not stop the reading: the Home, Filament and Filament Management screens still read weights while they are open, and the switch only affects the reading while the Spoolman settings page itself is open.
 - Weights are also read again whenever a print starts, pauses or completes.
-- **Refresh Interval** offers 30 s, 1 min, 2 min and 5 min. In 1.1 the choice is saved but the screen still checks every 30 seconds whichever you pick.
+- **Refresh Interval**, shown while **Sync with Spoolman** is on, offers 30 s, 1 min, 2 min and 5 min. In 1.1 the choice is saved but the screen still checks every 30 seconds whichever you pick.
 - On a printer with several tools or lanes, HelixScreen switches the active spool at each tool change, so each tool's filament is charged to that tool's spool. Nothing to turn on; see [Spool switching at each tool change](settings/printing.md#spool-switching-at-each-tool-change).
 
 HelixScreen writes to Spoolman only when you make a change (linking a spool, editing a spool, creating one, saving a pressure advance value), and when it switches the active spool as described below.
@@ -106,8 +106,8 @@ HelixScreen writes to Spoolman only when you make a change (linking a spool, edi
 
 With Spoolman connected, **Advanced > Filament Management** opens the spool inventory:
 
-- **The list.** Every spool in your Spoolman database, each with a color-coded spool picture, its weight and the percentage left. A warning icon marks any spool under 100 g. The title shows how many spools there are.
-- **Search and filter.** Type in **Search spools...** to find a spool by vendor, material, filament name, location or ID number. When any spool has a storage location, a location dropdown appears beside the search box.
+- **The list.** Every spool in your Spoolman database, each with a color-coded spool picture, its weight and the percentage left. The name ends with the color: the one saved in a Spoolman extra field called `color_name` (Bambuddy's own field works too), or else one worked out from the swatch. A warning icon marks any spool under 100 g. The title shows how many spools there are.
+- **Search and filter.** Type in **Search spools...** to find a spool by vendor, material, filament name, color, location or ID number. When any spool has a storage location, a location dropdown appears beside the search box.
 - **Header buttons.** **+** creates a spool (below), the refresh button reloads the list, and the gear opens [Spoolman settings](settings/printing.md#spoolman).
 - **The spool menu.** Tap a spool for **Set Active**, **Edit**, **Print Label** (which asks you to set up a label printer first if you have none), **Duplicate**, **Archive** and **Delete**, plus **Use for Next Load** on Happy Hare and AFC (see [Next load](filament-ams-panel.md#sidebar)). Archive asks you to confirm and can be undone from Spoolman's own web page. It is not offered for the active spool.
 - **Set Active** tells Spoolman and HelixScreen that this is the spool feeding the printer. The Home panel's **Active Spool** widget shows it.
@@ -129,8 +129,8 @@ On a slot, the same spool controls work with local spools:
 
 - **Select Spool** in the slot menu, or the spool page of the slot's editor, lists the local spools. Tap **Use** to link one. A spool already in another slot moves to this one.
 - Editing a slot that holds a local spool changes that spool. A new weight is written as is. A different material, brand or name asks first, and you can update the spool or unlink it and keep the slot as it is.
-- **Not Listed? Add New Spool** in the editor makes a local spool from the slot's material, brand, name, color and weight. It needs a material and a color, and a full spool counts as 1000 g unless you set another weight.
-- **Clear** on the slot offers to archive the spool when it is empty.
+- **New Spool** in the editor makes a local spool from the slot's material, brand, name, color and weight. It needs a material and a color, and a full spool counts as 1000 g unless you set another weight.
+- **Remove** on the slot offers to archive the spool when it is empty.
 
 #### Copying local spools to Spoolman
 
@@ -150,19 +150,19 @@ HelixScreen creates the vendor, filament and spool in Spoolman together, so the 
 
 A slot you set up by hand, or one whose spool came from a tag, isn't in Spoolman until you add it. When Spoolman is set up, the slot's spool editor offers this in one tap:
 
-1. Tap the slot and choose **Edit Spool**.
-2. Tap **Add to Spoolman** (**Track this spool's weight there**).
-3. HelixScreen adds the spool to Spoolman with the slot's brand, material, color and weight, and links the slot to it. If Spoolman already has that brand's filament in a close color, it asks whether to use it or add a new one.
+1. Tap the slot and choose **Edit Spool**, then start a new spool (**New Spool**), or change the slot's spool.
+2. Leave **Add to Spoolman** ticked (**Track this spool's weight there**) and tap **Save**.
+3. HelixScreen adds the spool to Spoolman with the slot's brand, material, color and weight, and links the slot to it. If Spoolman already has an unused spool of that filament, it asks **Use an existing spool?**: **Use #N** puts that spool in the slot, **New spool** adds a new one. In the color view, the product's Spoolman colors show as chips, and the external spool offers colors and multi-color like any lane.
 
-From then on Spoolman tracks the spool's weight. Spoolman needs a brand, a material and a color; if one is missing, a message says which, so you can pick it on the editor's Filament page and try again. See [Adding a slot's spool to Spoolman](filament-ams-panel.md#adding-a-slots-spool-to-spoolman).
+From then on Spoolman tracks the spool's weight. Spoolman needs a brand, a material and a color; if one is missing, a message says which, so you can pick it in the editor and try again. See [Adding a slot's spool to Spoolman](filament-ams-panel.md#adding-a-slots-spool-to-spoolman).
 
-Putting a new spool in an empty slot adds it to Spoolman too: **Same Filament, New Spool** on the empty slot does it in one tap, and **Not Listed? Add New Spool** in the spool list does it while **Add to Spoolman** is ticked. The spool tiles there start with your [favorite filaments](filament-ams-panel.md#favorite-filaments), so a spool you buy often is one tap to describe.
+Putting a new spool in an empty slot adds it to Spoolman too: **Same Filament, New Spool** on the empty slot starts it in one tap, and **New Spool** does it from a blank one, in both cases while **Add to Spoolman** is ticked when you tap **Save**. The brand list there starts with your [favorite filaments](filament-ams-panel.md#favorite-filaments), so a spool you buy often is one tap to describe.
 
 ### Archiving a spool when you clear its slot
 
 When a Spoolman spool runs out, clearing its slot can archive it in Spoolman at the same time:
 
-1. Tap the slot, choose **Edit Spool**, and tap **Clear Lane**.
+1. Tap the slot, choose **Edit Spool**, and tap **Remove**.
 2. Leave **Spool is empty, archive it in Spoolman** ticked. It is ticked for you when the spool ran out or has less than 20 g left; untick it to keep the spool in your inventory.
 3. Tap **Clear**.
 
@@ -192,11 +192,32 @@ Pairings need Spoolman. With Spoolman 0.27.0 or newer they live in Spoolman's ow
 
 ### Pressure advance per filament
 
-> Added in 1.1.
+A printer can get its pressure advance from five places. When more than one has a value, the first one in this list wins:
 
-When you finish a [pressure advance test tower](calibration.md#pressure-advance-tuning-test-tower), **Save to Spool** stores the value on that spool's **filament** in Spoolman, in an extra field named `pressure_advance` (HelixScreen creates the field the first time). Every spool of that filament shares it.
+1. **Your print file.** If your slicer's filament profile has pressure advance turned on (OrcaSlicer: **Enable pressure advance**), the file sets it, and that value is used for the whole print.
+2. **The lane.** The value saved on the lane the spool is in: **Save to Spool** after a calibration, or **Edit Spool > Lane Settings > Pressure advance**.
+3. **The spool's filament in Spoolman.** Saved by **Save to Spool** when you use Spoolman. Every spool of that filament shares it.
+4. **The material.** Saved with **Save for PLA** (or your material) after a calibration.
+5. **The printer's config.** Saved with **Save to Config**. This is the default for every filament.
 
-Afterwards, when a spool of that filament becomes active, HelixScreen sets that pressure advance on the extruder the spool feeds (on a tool changer, the tool the spool is assigned to). It does this only when nothing is printing, so a pressure advance your slicer sets at the start of a print wins for that print.
+HelixScreen sets the lane or Spoolman value when a spool starts feeding. With a print file that leaves pressure advance alone, it also sets it during a print:
+
+- At the start, for the loaded lane. **Pressure advance by material** decides only whether the material's value is used when the lane has none.
+- At each filament change, including a runout or endless-spool swap to a backup lane, within about 2 seconds.
+- Only with the HelixPrint plugin and its pressure advance helper installed.
+- Only on AFC, Happy Hare, klipper-toolchanger, Anycubic ACE, and a Creality CFS running the community box firmware. Stock CFS, IFS and ZMOD keep the start's value for the whole print.
+
+**Why didn't my saved value apply?**
+
+- Your print file sets pressure advance. Turn it off in the slicer's filament profile to use saved values.
+- The value was saved for a different nozzle size. Calibrate again on this nozzle.
+- A spool tag reader is set to control pressure advance.
+- Your printer uses a nonlinear pressure advance model (Kalico). Saved values are single numbers and are not used there.
+- The pressure advance helper is not installed. Then a lane value is not used during a print.
+- Your filament system has no change during a print (stock CFS, IFS, ZMOD). Then each lane prints with the start's value.
+- A higher entry in the list has a value. A lane value hides the Spoolman one.
+
+**Which one is in use?** Open **Tune** while printing. The **PA** row says where the current value came from, for example "From Lane 2" or "From the print file". **Edit Spool > Lane Settings** shows what applies while a lane has no value of its own.
 
 **Getting it into OrcaSlicer.** OrcaSlicer does not read Spoolman directly. [spoolman2slicer](https://github.com/bofh69/spoolman2slicer) turns your Spoolman filaments into OrcaSlicer profiles, and its templates already read the `pressure_advance` field. HelixScreen also keeps the latest results in Moonraker's database for slicer plugins to read.
 

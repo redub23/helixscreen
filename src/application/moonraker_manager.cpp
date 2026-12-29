@@ -14,6 +14,7 @@
 #include "moonraker_manager.h"
 
 #include "ui_change_host_modal.h"
+#include "ui_change_host_overlay.h"
 #include "ui_emergency_stop.h"
 #include "ui_error_reporting.h"
 #include "ui_modal.h"
@@ -78,6 +79,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace helix;
@@ -238,6 +240,9 @@ void MoonrakerManager::shutdown() {
             m_notification_queue.pop();
         }
     }
+    while (!m_notification_batch.empty()) {
+        m_notification_batch.pop();
+    }
 
     m_initialized = false;
     spdlog::info("[MoonrakerManager] Shutdown complete");
@@ -329,6 +334,8 @@ MoonrakerManager::connection_callbacks() {
     helix::SharedCallback<void()> on_disconnected = [client, alive, tok]() {
         if (!alive->load())
             return;
+        // Nothing reported since the drop proves the printer idle.
+        get_printer_state().mark_status_unproven();
         // Disconnected - state changes are handled via notification queue.
         // A refused connect to this machine's Moonraker over loopback may mean it
         // listens only on the LAN address; the main thread checks and falls back.
@@ -341,12 +348,21 @@ MoonrakerManager::connection_callbacks() {
 }
 
 void MoonrakerManager::process_notifications() {
-    std::lock_guard<std::mutex> lock(m_notification_mutex);
+    // Applied outside the lock: the WebSocket thread takes it for every frame and must not
+    // wait out the observers a frame fires, and one of those may itself change the
+    // connection state, which queues from this thread. A frame that arrives meanwhile
+    // waits for the next pass, behind this batch.
+    if (m_notification_batch.empty()) {
+        std::lock_guard<std::mutex> lock(m_notification_mutex);
+        m_notification_batch.swap(m_notification_queue);
+    }
 
-    while (!m_notification_queue.empty()) {
-        const uint64_t klippy_epoch = m_notification_queue.front().klippy_epoch;
-        json notification = std::move(m_notification_queue.front().body);
-        m_notification_queue.pop();
+    const auto alive = m_alive;
+    while (alive->load() && !m_notification_batch.empty()) {
+        const uint64_t klippy_epoch = m_notification_batch.front().klippy_epoch;
+        const helix::NotificationPtr body = std::move(m_notification_batch.front().body);
+        const json& notification = *body;
+        m_notification_batch.pop();
 
         if (notification.contains("_connection_state")) {
             apply_held_status();
@@ -367,6 +383,10 @@ void MoonrakerManager::process_notifications() {
             spdlog::trace("[MoonrakerManager] Processing connection state change: {}",
                           messages[new_state]);
             get_printer_state().set_printer_connection_state(new_state, messages[new_state]);
+            // Frames queued before this edge were sent by the link that just ended.
+            if (new_state != static_cast<int>(ConnectionState::CONNECTED)) {
+                get_printer_state().mark_status_unproven();
+            }
 
             // Subscribe to power device events as soon as WebSocket connects.
             // Power devices are Moonraker-managed and don't need Klipper.
@@ -417,6 +437,10 @@ void MoonrakerManager::process_notifications() {
         }
     }
 
+    // Applying a frame can have shut the session down, and this object with it.
+    if (!alive->load()) {
+        return;
+    }
     if (m_status_coalescer.due(lv_tick_get(), helix::kAsleepStatusIntervalMs)) {
         apply_held_status();
     }
@@ -804,7 +828,25 @@ void MoonrakerManager::present_event(const MoonrakerEvent& evt) {
             return;
         }
         helix::ui::modal_confirm(title, message, ModalSeverity::Warning, lv_tr("Enter API Key"),
-                                 [] { helix::ui::show_change_host_modal(); });
+                                 [] { helix::ui::show_change_host_page(); });
+        return;
+    }
+
+    case helix::MoonrakerEventRoute::HistoryWarning: {
+        // Once per text while one printer stays active, across reconnects and Klipper
+        // restarts; the cap bounds a server whose warnings carry changing text. Main
+        // thread only.
+        constexpr size_t kMaxShownWarnings = 20;
+        static std::unordered_set<std::string> shown;
+        static std::string shown_for;
+        if (auto printer = Config::get_instance()->get_active_printer_id(); printer != shown_for) {
+            shown.clear();
+            shown_for = std::move(printer);
+        }
+        if (shown.size() < kMaxShownWarnings && shown.insert(evt.message).second) {
+            helix::ui::notification_history_only(ToastSeverity::WARNING, lv_tr(decision.title_tag),
+                                                 evt.message.c_str());
+        }
         return;
     }
 
@@ -853,12 +895,12 @@ void MoonrakerManager::register_callbacks() {
             state_change["_connection_state"] = true;
             state_change["old_state"] = static_cast<int>(old_state);
             state_change["new_state"] = static_cast<int>(new_state);
-            m_notification_queue.push({std::move(state_change), 0});
+            m_notification_queue.push({std::make_shared<const json>(std::move(state_change)), 0});
             helix::main_loop_wake::notify();
         });
 
     // Register notification callback to queue updates for main thread
-    m_client->register_notify_update([this, alive](const json& notification) {
+    m_client->register_notify_frame([this, alive](const helix::NotificationPtr& notification) {
         if (!alive->load())
             return;
 

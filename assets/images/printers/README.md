@@ -5,7 +5,7 @@ first-run configuration wizard (`src/ui/wizard/ui_wizard_printer_identify.cpp`),
 Image picker overlay (`src/ui/printers/ui_overlay_printer_image.cpp`), and the home panel's
 printer widget (`src/ui/panel_widgets/printer_image_widget.cpp`).
 
-90 PNGs, ~29 MB. PNG is the only format here; nothing loads a `.jpg` or `.webp` from
+92 PNGs, ~30 MB. PNG is the only format here; nothing loads a `.jpg` or `.webp` from
 this directory.
 
 ## Which printer gets which image
@@ -98,10 +98,11 @@ magick input.jpg -resize 800x800 -background none -gravity center output.png
 2. Resize per above, save here with a `vendor-model` filename
 3. Point the `printer_database.json` entry's `image` field at it
 4. `scripts/trim_printer_images.py` to crop it to its content
-5. `scripts/check_printer_images.py` to confirm it resolves
+5. `.venv/bin/python scripts/palette_png.py <file>` to shrink it to 256 colors
+6. `scripts/check_printer_images.py` to confirm it resolves
 
 For a variant (the printer with optional hardware attached), save the art as
-`<plain image>-<hardware>.png` (`creality-k2-cfs.png`), run steps 4 and 5, tag it in
+`<plain image>-<hardware>.png` (`creality-k2-cfs.png`), run steps 4 to 6, tag it in
 `regions.json` under its own name (below), and add it to the entry's `image_variants`
 instead of replacing `image`:
 

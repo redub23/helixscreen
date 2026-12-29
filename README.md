@@ -22,19 +22,6 @@ Fast, beautiful, and frugal enough to run on hardware you already own — your p
 
 Run it right on your printer, or on a separate device — a spare Pi, a mini PC, even your desktop — as a remote screen pointed at your printer's Moonraker over the network. Great for a floor-standing printer with a screen up on your desk.
 
-<!-- 1.0-ANNOUNCEMENT: remove this block when 1.1 ships -->
-> [!IMPORTANT]
-> ### HelixScreen 1.0 is out
->
-> The first stable release, eleven months and 203 builds after the first commit.
-> Nine printer platforms, nine languages, and the stable update channel now points
-> at it.
->
-> Running a 0.99 build? The in-app updater will offer 1.0, or just re-run the
-> installer. Everything that changed is in the [changelog](CHANGELOG.md), and the
-> people who made it happen are in [THANKS](THANKS.md).
-<!-- /1.0-ANNOUNCEMENT -->
-
 ---
 
 **Quick Links:** [Website](https://helixscreen.org) · [Features](#features) · [Screenshots](#screenshots) · [Installation](#installation) · [User Guide](docs/user/USER_GUIDE.md) · [FAQ](#faq) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/RZCT2StKhr)
@@ -49,9 +36,9 @@ Run it right on your printer, or on a separate device — a spare Pi, a mini PC,
 - **Over 100 printers in the database** — Auto-detects your hardware and configures itself
 - **Multi-material ready** — 11 filament systems: AFC, Happy Hare, ACE, AD5X IFS, CFS, Snapmaker U1, QIDI Box, OpenAMS, Bondtech INDX (early support), any system publishing the Lane Status Surface (Lane Status), and tool changers including MedusaHC hotend changers, all with Spoolman
 - **Exclude objects** — Tap-to-exclude overhead map view with object outlines during prints
-- **Looks great** — Light/dark themes with 20 presets, responsive layouts, GPU-accelerated blur
+- **Looks great** — Light/dark theme presets, responsive layouts, GPU-accelerated blur
 - **First-run wizard** — Guided setup discovers your printer's capabilities
-- **9 languages** — English, German, Spanish, French, Italian, Japanese, Portuguese, Russian, and Chinese
+- **Translated** — English (US and UK), German, Spanish, French, Italian, Portuguese, Russian, Polish, Turkish, Dutch, Chinese, Japanese, and Korean. Ukrainian can be chosen and is waiting for its translation
 
 <details>
 <summary><strong>Technical comparison</strong></summary>
@@ -65,8 +52,8 @@ Run it right on your printer, or on a separate device — a spare Pi, a mini PC,
 | Multi-Material | 11 filament systems | Limited | Basic |
 | Printer Database | 100+ models | — | Manual config |
 | Display Layouts | Auto-detecting (480x320 to 1024x600, plus ultrawide and portrait) | Fixed | Configurable |
-| Internationalization | 9 languages | — | 40+ languages |
-| Status | Pre-1.0, actively developed | Inactive | Mature (maintenance) |
+| Internationalization | 14 languages | — | 40+ languages |
+| Status | Stable, actively developed | Inactive | Mature (maintenance) |
 | Language | C++17 | C | Python 3 |
 
 RAM is resident memory measured on an Elegoo Centauri Carbon in December 2026, plus the median our telemetry reports across the AD5M, CC1 and K1. KlipperScreen's figure includes its X server and was measured on a FlashForge Adventurer 5M Pro in February 2026. GuppyScreen's was measured on GrumpyScreen, the actively developed fork of the same code. The method and raw numbers are in [docs/devel/PERFORMANCE.md](docs/devel/PERFORMANCE.md#memory-measured-on-the-cc1-2026-12-17).
@@ -77,7 +64,7 @@ RAM is resident memory measured on an Elegoo Centauri Carbon in December 2026, p
 
 <img src="docs/images/readme-themes.png" alt="The home screen mid-print in the Bamboo, Tokyo Night, Catppuccin light and Gruvbox themes" width="800"/>
 
-The home screen mid-print in four of the 19 built-in themes: Bamboo, Tokyo Night, Catppuccin light and Gruvbox.
+The home screen mid-print in four of the built-in themes: Bamboo, Tokyo Night, Catppuccin light and Gruvbox.
 
 ### Print Status
 <img src="docs/images/readme-print-status.png" alt="Print Status with a live 3D render of the model" width="800"/>
@@ -135,9 +122,9 @@ See [docs/devel/GALLERY.md](docs/devel/GALLERY.md) for the full gallery.
 
 **Integrations** — HelixPrint plugin, power devices with quick-toggle, print history, timelapse (Moonraker plugin), exclude objects with tap-to-exclude map view, LED control (5 backends), sound alerts (SDL/PWM/M300), Bluetooth label printing (Brother QL/PT, Niimbot, MakeID).
 
-**Display** — Auto-detecting layout system (480x320 through 1024x600, plus ultrawide and portrait — see below), display rotation (0/90/180/270) with auto-detection, light/dark themes with 20 presets and live theme editor, GPU-accelerated backdrop blur, screensavers.
+**Display** — Auto-detecting layout system (480x320 through 1024x600, plus ultrawide and portrait — see below), display rotation (0/90/180/270) with auto-detection, light/dark theme presets and live theme editor, GPU-accelerated backdrop blur, screensavers.
 
-**System** — First-run wizard with guided hardware discovery, over 100 printer models with auto-detection, 9 languages, opt-in crash reporting with debug bundles, KIAUH installer, versioned config migration.
+**System** — First-run wizard with guided hardware discovery, over 100 printer models with auto-detection, translated interface, opt-in crash reporting with debug bundles, KIAUH installer, versioned config migration.
 
 ## Supported Platforms
 
@@ -155,6 +142,7 @@ See [docs/devel/GALLERY.md](docs/devel/GALLERY.md) for the full gallery.
 | Snapmaker U1 (SnapSwap toolchanger) | aarch64 | Tested³ |
 | WonderMaker ZR Ultra-S (four-head tool changer, [guide](docs/user/guide/install-zr-ultra-s.md)) | aarch64 | Community, from 1.2 |
 | Sovol SV06 / SV08 | Pi build | Tested |
+| Sovol M1D Essential and Advanced (fixed head plus six swappable nozzles) | Pi build | Preliminary: screen, touch and tool changes work on a real one, the rest is tested in simulation |
 | Elegoo Centauri Carbon | armv7-a | Tested² |
 | x86 Mini PC (Debian) | x86_64 | Tested |
 | Linux desktop or laptop, in a window ([guide](docs/user/guide/install-linux-desktop.md)) | x86_64 | Beta, from the next 1.1 release |
@@ -175,6 +163,8 @@ See [docs/devel/GALLERY.md](docs/devel/GALLERY.md) for the full gallery.
 > **Run these commands on whatever machine will drive the display.**
 > For an on-printer screen, that's your printer's host — SSH into your Raspberry Pi, BTT board, or (for all-in-one printers like Creality K1/K2, Flashforge AD5M/Pro) directly into the printer.
 > For a **remote screen** on a separate device (a spare Pi, mini PC, etc.), run them there instead, then point it at your printer's Moonraker (IP + port `7125`) in the setup wizard. See [Remote screen setup](docs/user/INSTALL.md#remote-screen-setup-run-on-a-separate-device).
+
+**Without a terminal:** the [HelixScreen Installer](https://helixscreen.org/installer/) is a desktop app for Windows, macOS and Linux. It finds your printer on the network and installs or updates HelixScreen on the printers it handles. The [Installation Guide](docs/user/INSTALL.md#easy-installer-desktop-app) lists what it can do for each one.
 
 **One-line install:**
 ```bash
@@ -313,9 +303,10 @@ If you're interested, join the [Discord](https://discord.gg/RZCT2StKhr) and intr
 GPL v3 — See [LICENSE](LICENSE) for details. Third-party components and their licenses are listed
 in [COPYRIGHT](COPYRIGHT).
 
-HelixScreen also carries an [additional permission](LICENSE-EXCEPTIONS.md) under GPL section 7 that
-allows it to be distributed through app stores such as Apple's App Store and TestFlight, whose terms
-would otherwise conflict with the GPL. Contributions are assigned to 356C LLC: see
+HelixScreen also carries [additional permissions](LICENSE-EXCEPTIONS.md) under GPL section 7. They
+allow distributing it through app stores such as Apple's App Store and TestFlight, and combining it
+with OpenSSL and with Google's Play In-App Updates library, whose terms would otherwise conflict with
+the GPL. Contributions are assigned to 356C LLC: see
 [CONTRIBUTING.md](CONTRIBUTING.md#license).
 
 One exception: **[`lib/helix-xml/`](lib/helix-xml/) is MIT**, not GPL. It is a permanent fork of the

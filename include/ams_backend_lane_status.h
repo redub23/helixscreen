@@ -51,10 +51,15 @@ class AmsBackendLaneStatus : public AmsSubscriptionBackend {
     [[nodiscard]] std::string lane_name(int global_slot) const override;
 
     [[nodiscard]] bool can_unload_from_toolhead(int slot_index) const override;
+    [[nodiscard]] AmsError can_load_lane(int slot_index) const override;
+    /// Load and unload are unavailable where the producer does not list them.
+    [[nodiscard]] HeadFilamentOps head_filament_ops(int head) const override;
     [[nodiscard]] std::optional<helix::ErrorEvent> current_error() const override;
 
     AmsError recover() override;
     AmsError reset() override;
+    /// Sends nothing: only the producer can end the error it reports.
+    AmsError clear_fault(int slot_index) override;
     /// The spec defines no reset or recovery command: both always refuse.
     [[nodiscard]] bool reset_available() const override {
         return false;
@@ -78,16 +83,12 @@ class AmsBackendLaneStatus : public AmsSubscriptionBackend {
   public:
     /// The producer owns every record; an edit here would be a second writer.
     AmsError apply_user_edit(int slot_index, const SlotInfo& info) override;
+    /// Only the spool link is written, so only it has an echo to wait for.
+    void narrow_edit_to_echoes(helix::ams::Observation& edit) const override;
     void clear_slot_override(int slot_index) override;
     [[nodiscard]] std::string clear_spool_refusal(int slot_index) const override;
 
     [[nodiscard]] AmsError can_set_tool_mapping(int tool_number, int slot_index) const override;
-
-    AmsError enable_bypass() override;
-    AmsError disable_bypass() override;
-    [[nodiscard]] bool is_bypass_active() const override {
-        return false;
-    }
 
     /// The last status read, for tests and the device view.
     [[nodiscard]] lane_status::Status status() const;

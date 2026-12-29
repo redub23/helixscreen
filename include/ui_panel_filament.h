@@ -21,7 +21,7 @@
 #include "filament_op_execute.h"
 #include "filament_op_heater.h"
 #include "heater_type.h"
-#include "macro_param_modal.h"
+#include "macro_param_overlay.h"
 #include "moonraker_types.h"
 #include "standard_macros.h"
 #include "subject_managed_panel.h"
@@ -85,7 +85,7 @@ struct FilamentPanelOutcome {
 
     /// The BACKEND-op arm ran: begin_operation_guard() + backend_op_active_ +
     /// op_started(). Tier 1 only. The macro tier arms its guard inside
-    /// run_filament_macro(), after any param modal is answered, and the
+    /// run_filament_macro(), after any param panel is answered, and the
     /// raw-gcode tier arms operation_guard_ but never backend_op_active_ (which
     /// is what gates ams_action_observer_ to backend ops) -- so neither is the
     /// arm this describes. False on every refusal: a refused op must leave the
@@ -139,7 +139,9 @@ struct FilamentPanelOutcome {
  * - `filament_status` - Status message (e.g., "✓ Ready to load")
  * - `filament_material_selected` - Selected material ID (-1=none, 0-3)
  * - `filament_extrusion_allowed` - Boolean: 1=hot enough, 0=too cold
- * - `filament_safety_warning_visible` - Boolean: 1=show warning, 0=hide
+ * - `filament_safety_warning_visible` - Boolean: 1=too cold to purge, extrude or retract
+ * - `filament_change_needs_heat` - Boolean: 1=too cold to load or unload, and neither
+ *   heats the nozzle itself
  * - `filament_warning_temps` - Warning card temp text
  *
  * ## Key Features:
@@ -148,8 +150,8 @@ struct FilamentPanelOutcome {
  * - Keypad integration for custom temperature input
  * - Visual preset selection feedback (LV_STATE_CHECKED)
  *
- * ## Migration Notes:
- * Phase 4 panel - demonstrates hybrid reactive/imperative state management.
+ * ## State management
+ * Hybrid reactive/imperative.
  * Temperature updates are pushed externally via set_temp(), not observed.
  *
  * @see PanelBase for base class documentation
@@ -184,7 +186,7 @@ class FilamentPanel : public PanelBase {
      *
      * Registers: filament_temp_display, filament_status, filament_material_selected,
      *            filament_extrusion_allowed, filament_safety_warning_visible,
-     *            filament_warning_temps
+     *            filament_change_needs_heat, filament_warning_temps
      */
     void init_subjects() override;
 
@@ -197,6 +199,11 @@ class FilamentPanel : public PanelBase {
     void deinit_subjects();
 
     void on_activate() override;
+
+    /// The Load, Unload or Purge button's own path (@p slot names which), for the
+    /// panel itself (no @p host) or for another screen that asks: @p host is that
+    /// screen, and @p still_allowed is asked before the macro is sent.
+    void run_for_host(StandardMacroSlot slot, lv_obj_t* host, std::function<bool()> still_allowed);
 
     /// On ultrawide the AMS panel can fill the side band beside the content.
     [[nodiscard]] bool uses_full_content_width() const override {
@@ -404,6 +411,8 @@ class FilamentPanel : public PanelBase {
     helix::Subject material_selected_subject_{};
     helix::Subject extrusion_allowed_subject_{};
     helix::Subject safety_warning_visible_subject_{};
+    helix::Subject change_needs_heat_subject_{};
+    helix::Subject manual_heat_text_subject_{}; ///< "Heat to X°C to purge or extrude"
     helix::Subject warning_temps_subject_{};
     helix::Subject
         safety_warning_text_subject_{}; ///< "Heat to at least X°C to load/unload" with dynamic temp
@@ -433,7 +442,7 @@ class FilamentPanel : public PanelBase {
     // Operation state
     OperationTimeoutGuard operation_guard_;
 
-    // LIVE load-state gating for Load/Unload/Purge (Task 5). For the SELECTED
+    // LIVE load-state gating for Load/Unload/Purge. For the SELECTED
     // tool: Load disabled when that tool is already loaded; Unload + Purge
     // disabled when it is NOT loaded. Re-evaluated on tool-selector change and
     // when live AMS state changes (observers below).
@@ -441,6 +450,7 @@ class FilamentPanel : public PanelBase {
     helix::Subject unload_disabled_subject_{}; ///< 1 = Unload/Purge buttons disabled
     ObserverGuard ams_loaded_observer_;        ///< Re-eval gating on live load change
     ObserverGuard ams_current_slot_observer_;  ///< Re-eval gating on active-slot change
+    ObserverGuard ams_slots_observer_;         ///< Re-eval gating on slot presence or material
     ObserverGuard print_active_observer_;      ///< Re-eval gating on print start/pause/end
     void update_filament_op_buttons(); ///< Recompute Load/Unload/Purge gating from live state
 
@@ -462,6 +472,7 @@ class FilamentPanel : public PanelBase {
     void handle_target_tool_action();
     /// Drops a pickup's waiting step when the panel leaves the screen.
     void on_deactivating(DeactivateReason reason) override;
+    void on_fault_raised() override;
     /// Deactivating withdraws a step waiting on a tool pickup; otherwise the
     /// hosted guest decides.
     [[nodiscard]] bool rebuild_safe() const override {
@@ -551,6 +562,8 @@ class FilamentPanel : public PanelBase {
     /// This load takes the macro tier on an unhomed toolhead, so execute_load()
     /// homes right before the macro is sent, after any preheat. Consumed there.
     bool home_before_load_macro_ = false;
+    lv_obj_t* op_host_ = nullptr;
+    std::function<bool()> op_still_allowed_;
 
     lv_subject_t* op_state_subject(FilamentOp op);
     void set_op_state(FilamentOp op, int state); ///< main-thread: set state subject
@@ -565,27 +578,24 @@ class FilamentPanel : public PanelBase {
     /// Whether the purge started before its preamble is still the op on screen.
     [[nodiscard]] bool purge_still_running() const;
     void handle_operation_timeout(); ///< main-thread: toast + tear down the stalled op
-    /// main-thread: the backend reported the firmware answered the op without
-    /// starting it (AmsState's ams_operation_ignored ticked).
-    void handle_backend_not_started();
 
     // Extrude length state
     int extrude_length_index_ = 1; ///< length button chosen; its length is a setting
 
     // Preset slot identity and the name/temps label subjects now live in
-    // helix::presets (include/preset_materials.h). They used to be panel-scoped
-    // here, which meant the nozzle/bed/chamber temp panels — a different XML
-    // scope — physically could not bind them and grew their own hardcoded
-    // copies instead. They are globally scoped and slot-indexed now.
+    // helix::presets (include/preset_materials.h), globally scoped and
+    // slot-indexed: the nozzle/bed/chamber temp panels are a different XML scope
+    // and cannot bind panel-scoped subjects.
 
     // Offline branded-filament catalog picker shown on preset long-press.
-    helix::ui::FilamentCatalogPickerModal catalog_picker_;
+    helix::ui::FilamentCatalogPickerOverlay catalog_picker_;
 
     // Subject storage buffers
     char temp_display_buf_[32];
     char status_buf_[64];
     char warning_temps_buf_[64];
     char safety_warning_text_buf_[128]; ///< "Heat to at least X°C for filament operations"
+    char manual_heat_text_buf_[128] = {};
     char material_nozzle_buf_[16];
     char material_bed_buf_[16];
 
@@ -723,8 +733,7 @@ class FilamentPanel : public PanelBase {
     ObserverGuard ams_type_observer_;       ///< Adjusts temp card size when AMS hidden
     ObserverGuard chamber_temp_observer_;   ///< Chamber temperature observer
     ObserverGuard chamber_target_observer_; ///< Chamber target temperature observer
-    ObserverGuard ams_action_observer_;  ///< Ends operation guard when AMS action returns to idle
-    ObserverGuard ams_ignored_observer_; ///< Fails a backend op the firmware never started
+    ObserverGuard ams_action_observer_; ///< Ends operation guard when AMS action returns to idle
     ObserverGuard
         orientation_observer_; ///< Rebinds widgets after the portrait/landscape <if> rebuild
     ObserverGuard breakpoint_observer_; ///< Rebinds widgets after the ui_breakpoint <if> rebuilds
@@ -797,6 +806,9 @@ class FilamentPanel : public PanelBase {
     /// Whether every slot a cold-nozzle op would preheat for names a material:
     /// the selected slot (Load/Unload) and the loaded lane (Purge/Extrude/Retract).
     bool has_known_op_material() const;
+    /// Load and Unload each heat the nozzle themselves (the filament system or the macro),
+    /// so a cold nozzle holds back neither.
+    bool filament_change_heats_itself() const;
 
     //
     // Instance Handlers

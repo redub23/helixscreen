@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "connection_state.h"
+
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -127,6 +130,33 @@ struct StepSkip {
 /// result means there is nothing to offer and the prompt must not be shown.
 std::vector<wizard::StepId> wizard_deferred_hardware_steps(const std::vector<StepSkip>& skips);
 
+/// Whether leaving the Appearance page must restart the app: the UI scale the
+/// stored pick resolves to differs from the one the app is drawing at, and this
+/// platform can restart itself. A pick changed and changed back resolves to the
+/// running scale and needs nothing.
+bool wizard_ui_scale_needs_restart(double running_scale, double pending_scale,
+                                   bool can_self_restart);
+
+/// Root config key holding the step the wizard reopens on after the restart the
+/// Appearance page asked for. -1 means none.
+inline constexpr const char* kWizardResumeStep = "/wizard_resume_step";
+
+/// The step a stored resume value names, or nullopt when there is none: the value
+/// is outside the step list (unset is -1), or the wizard is no longer required.
+std::optional<wizard::StepId> wizard_resume_step(int stored, bool wizard_required);
+
+/// Read the stored resume step and clear it in the same call, so a crash on the
+/// resumed step cannot loop. Saves the config when it clears something.
+std::optional<wizard::StepId> wizard_take_resume_step(Config* config, bool wizard_required);
+
+/// Store @p step as the one to reopen on after a restart, and save the config.
+/// @return false when it could not be saved: no restart may rely on it then.
+bool wizard_store_resume_step(Config* config, wizard::StepId step);
+
+/// The step the wizard opens on: an explicit --wizard-step (@p cli_step >= 0) wins,
+/// then a step stored for a restart, else the first (0).
+int wizard_initial_step(int cli_step, std::optional<wizard::StepId> resume);
+
 /// Count of non-skipped entries.
 int wizard_visible_count(const std::vector<StepSkip>&);
 
@@ -159,6 +189,25 @@ std::optional<wizard::StepId> wizard_next(wizard::StepId, const std::vector<Step
 
 /// First non-skipped entry before `current`, or nullopt if none.
 std::optional<wizard::StepId> wizard_prev(wizard::StepId, const std::vector<StepSkip>&);
+
+/// How long a move across the Connection step waits for a local Moonraker.
+inline constexpr uint32_t kWizardConnectionWaitMs = 30000;
+
+/// What a Next that lands on the Connection step does.
+enum class ConnectionMove {
+    Show, ///< show the host and port form
+    Skip, ///< go past it
+    Wait, ///< stay on the current screen and ask again
+};
+
+/// @param nothing_to_ask Preset first run or printer-embedded build: a live
+///        connection answers everything the form would ask
+/// @param hardware_known What the steps after this one read is there: a preset answers
+///        for it, or discovery has finished on this connection
+/// @param local The Moonraker being dialed runs on this machine
+/// @param waited_ms How long the move has been waiting
+ConnectionMove wizard_connection_move(bool nothing_to_ask, bool hardware_known, bool local,
+                                      ConnectionState state, uint32_t waited_ms);
 
 /// True if there is no visible entry after `current`.
 bool wizard_is_last(wizard::StepId, const std::vector<StepSkip>&);

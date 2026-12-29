@@ -143,11 +143,14 @@ static const TimezoneEntry kTimezoneEntries[] = {
     {"Pacific (-8:00)", "America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0"},
     {"Mountain (-7:00)", "America/Denver", "MST7MDT,M3.2.0,M11.1.0"},
     {"Arizona (-7:00)", "America/Phoenix", "MST7"},
+    {"British Columbia (-7:00)", "America/Vancouver", "MST7"},
     {"Central (-6:00)", "America/Chicago", "CST6CDT,M3.2.0,M11.1.0"},
     {"Mexico City (-6:00)", "America/Mexico_City", "CST6"},
     {"Saskatchewan (-6:00)", "America/Regina", "CST6"},
+    {"Alberta (-6:00)", "America/Edmonton", "CST6"},
     {"Eastern (-5:00)", "America/New_York", "EST5EDT,M3.2.0,M11.1.0"},
     {"Colombia/Peru (-5:00)", "America/Bogota", "<-05>5"},
+    {"Manitoba (-5:00)", "America/Winnipeg", "EST5"},
     {"Atlantic (-4:00)", "America/Halifax", "AST4ADT,M3.2.0,M11.1.0"},
     {"Venezuela (-4:00)", "America/Caracas", "<-04>4"},
     {"Chile (-4:00)", "America/Santiago", "<-04>4<-03>,M9.1.6/24,M4.1.6/24"},
@@ -254,8 +257,9 @@ using settings::Scope;
 static constexpr settings::PersistedSetting kDisplaySettings[] = {
     {"settings_sleep_while_printing", "/display/sleep_while_printing", Scope::Global, true, 1, 0, 1,
      "sleep_while_printing"},
-    // Minimum 10% prevents a black screen; DisplayManager drives the hardware.
-    {"settings_brightness", "/brightness", Scope::Global, false, 80, 10, 100, "brightness"},
+    // Minimum 10% prevents a black screen; DisplayManager drives the hardware. Starts at full:
+    // a panel with its own brightness buttons can be black at anything less (#2340).
+    {"settings_brightness", "/brightness", Scope::Global, false, 100, 10, 100, "brightness"},
     {"settings_use_system_keyboard", "/display/use_system_keyboard", Scope::Global, true, 0, 0, 1,
      "use_system_keyboard"},
     // Opt-in: an unlisted barcode scanner is a HID keyboard too.

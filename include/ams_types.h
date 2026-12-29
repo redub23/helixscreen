@@ -335,31 +335,6 @@ inline SlotStatus slot_status_from_happy_hare(int hh_status) {
 }
 
 /**
- * @brief Convert SlotStatus enum to Happy Hare gate_status integer
- * @param status Our SlotStatus enum value
- * @return Happy Hare gate_status value (-1, 0, 1, or 2)
- */
-inline int slot_status_to_happy_hare(SlotStatus status) {
-    switch (status) {
-    case SlotStatus::UNKNOWN:
-        return -1;
-    case SlotStatus::EMPTY:
-        return 0;
-    case SlotStatus::AVAILABLE:
-        return 1;
-    case SlotStatus::FROM_BUFFER:
-        return 2;
-    // LOADED and BLOCKED don't have direct HH equivalents
-    case SlotStatus::LOADED:
-        return 1; // Treat as available
-    case SlotStatus::BLOCKED:
-        return -1; // Treat as unknown
-    default:
-        return -1;
-    }
-}
-
-/**
  * @brief Current AMS action/operation
  *
  * Maps to Happy Hare's action strings:
@@ -416,6 +391,11 @@ inline bool ams_action_is_busy(AmsAction action) {
     default:
         return false;
     }
+}
+
+/// Is @p action taking filament out of the path (unloading, or forming the tip first)?
+inline bool ams_action_is_unload(AmsAction action) {
+    return action == AmsAction::UNLOADING || action == AmsAction::FORMING_TIP;
 }
 
 /**
@@ -847,28 +827,6 @@ inline PathSegment path_segment_from_happy_hare_pos(int filament_pos) {
 }
 
 /**
- * @brief Infer PathSegment from AFC sensor states
- *
- * AFC uses binary sensor states to determine filament position.
- * Logic: filament is at or past the last sensor that detects it.
- *
- * @param prep_sensor Prep sensor triggered (filament at lane entry)
- * @param hub_sensor Hub sensor triggered (filament in hub)
- * @param toolhead_sensor Toolhead sensor triggered (filament at extruder)
- * @return Inferred PathSegment based on sensor states
- */
-inline PathSegment path_segment_from_afc_sensors(bool prep_sensor, bool hub_sensor,
-                                                 bool toolhead_sensor) {
-    if (toolhead_sensor)
-        return PathSegment::NOZZLE;
-    if (hub_sensor)
-        return PathSegment::TOOLHEAD; // Past hub, approaching toolhead
-    if (prep_sensor)
-        return PathSegment::HUB; // Past prep, approaching hub
-    return PathSegment::SPOOL;   // Not yet at prep
-}
-
-/**
  * @brief Per-slot error state
  *
  * Populated by backends when a slot/lane enters an error condition.
@@ -1197,8 +1155,11 @@ struct SlotInfo {
     bool material_required = false;
 
     // Tool mapping
-    int mapped_tool = -1;               ///< Which tool this slot maps to (-1=none)
-    bool tool_mapping_override = false; ///< True if user manually remapped this slot's tool
+    int mapped_tool = -1; ///< Which tool this slot maps to (-1=none)
+    /// Every tool the lane carries, in the firmware's order, when it carries more than one
+    /// (AFC multiple tool mapping); empty otherwise. mapped_tool is the one in use and the
+    /// only tool tool changes resolve through: this list is for display.
+    std::vector<int> lane_tools;
     std::string
         extruder_name; ///< Physical extruder name (e.g., "extruder2") for shared-extruder dedup
 
@@ -1215,6 +1176,13 @@ struct SlotInfo {
     std::string spool_name;        ///< Spool name from the linked spool's record
     float remaining_weight_g = -1; ///< Remaining filament weight in grams (-1=unknown)
     float total_weight_g = -1;     ///< Total spool weight in grams (-1=unknown)
+
+    /// The linear pressure advance K (seconds) found for the spool in this lane; unset = none
+    std::optional<float> pressure_advance;
+    /// Nozzle diameter the K was found with; unset = unknown, and the K applies
+    std::optional<double> pressure_advance_nozzle_mm;
+    /// Where the K came from: "spoolman", "calibration", "tag" or "user"; empty with no K
+    std::string pressure_advance_source;
 
     // Endless spool support (Happy Hare)
     int endless_spool_group = -1; ///< Endless spool group (-1=not grouped)
@@ -1349,7 +1317,15 @@ struct SlotInfo {
         return std::tie(s.color_rgb, s.color_name, s.material, s.brand, s.catalog_id,
                         s.product_name, s.spool_name, s.spoolman_id, s.local_spool_id,
                         s.spoolman_filament_id, s.spoolman_vendor_id, s.spoolman_orca_filament_id,
-                        s.remaining_weight_g, s.total_weight_g);
+                        s.remaining_weight_g, s.total_weight_g, s.pressure_advance,
+                        s.pressure_advance_nozzle_mm, s.pressure_advance_source);
+    }
+
+    /// identity_fields() and the rest of what an edit or an identity sync carries
+    template <class S> static auto filament_fields(S& s) {
+        return std::tuple_cat(identity_fields(s),
+                              std::tie(s.multi_color_hexes, s.color_mode, s.translucent,
+                                       s.nozzle_temp_min, s.nozzle_temp_max, s.bed_temp));
     }
 
     /**
@@ -1362,13 +1338,8 @@ struct SlotInfo {
      * @return Whether any of them changed
      */
     bool assign_filament_fields(const SlotInfo& other) {
-        auto fields = [](auto& s) {
-            return std::tuple_cat(identity_fields(s),
-                                  std::tie(s.multi_color_hexes, s.color_mode, s.translucent,
-                                           s.nozzle_temp_min, s.nozzle_temp_max, s.bed_temp));
-        };
-        const bool changed = fields(*this) != fields(other);
-        fields(*this) = fields(other);
+        const bool changed = filament_fields(*this) != filament_fields(other);
+        filament_fields(*this) = filament_fields(other);
         return changed;
     }
 
@@ -1396,6 +1367,13 @@ struct SlotInfo {
         return product_name.empty() ? spool_name : product_name;
     }
 
+    /// Drop the lane's pressure advance K with the nozzle and source it came with
+    void clear_pressure_advance() {
+        pressure_advance.reset();
+        pressure_advance_nozzle_mm.reset();
+        pressure_advance_source.clear();
+    }
+
     void clear_spoolman_link() {
         set_spool_link(*this, LinkedSpool{});
         spoolman_filament_id = 0;
@@ -1414,6 +1392,7 @@ struct SlotInfo {
      */
     void unlink_as_different_filament(const SlotInfo& before) {
         clear_spoolman_link();
+        clear_pressure_advance();
         constexpr float kEditedEpsilonG = 0.1f;
         if (std::abs(remaining_weight_g - before.remaining_weight_g) <= kEditedEpsilonG) {
             remaining_weight_g = -1.0f;
@@ -1499,6 +1478,18 @@ struct SlotInfo {
             return {};
         }
         return std::to_string(static_cast<int>(remaining_length_m)) + "m";
+    }
+
+    /**
+     * @brief The line under a lane's material: the measured length, else the grams
+     *        left on a Spoolman-linked spool, "" when neither is known.
+     */
+    [[nodiscard]] std::string remaining_lane_text() const {
+        const std::string length = remaining_length_display();
+        if (!length.empty() || spoolman_id <= 0) {
+            return length;
+        }
+        return helix::format_spool_grams(remaining_weight_g);
     }
 
     /**
@@ -2044,16 +2035,6 @@ struct AmsSystemInfo {
     }
 
     /**
-     * @brief Get the currently active slot info
-     * @return Pointer to active slot or nullptr if none selected
-     */
-    [[nodiscard]] const SlotInfo* get_active_slot() const {
-        if (current_slot < 0)
-            return nullptr;
-        return get_slot_global(current_slot);
-    }
-
-    /**
      * @brief The lane an operation is feeding toward a toolhead it has not reached yet
      *
      * With nothing seated (current_slot < 0) and an operation running: the
@@ -2263,10 +2244,6 @@ struct FilamentRequirement {
     uint32_t color_rgb = kAmsDefaultSlotColor; ///< Color hint from slicer
     std::string material;                      ///< Material hint from slicer (if available)
     int mapped_slot = -1;                      ///< Which slot is mapped to this tool
-
-    [[nodiscard]] bool is_satisfied() const {
-        return mapped_slot >= 0;
-    }
 };
 
 struct PrintColorInfo {
@@ -2438,7 +2415,7 @@ struct EndlessSpoolCapabilities {
  */
 struct EndlessSpoolGroup {
     /// The backend's own group id when it has one (a Happy Hare group number),
-    /// otherwise -1 for a group we synthesised from directed edges.
+    /// otherwise -1 for a group we synthesized from directed edges.
     int id = -1;
 
     /// Global slot indices. For an `ordered` group this IS the succession
@@ -2446,8 +2423,8 @@ struct EndlessSpoolGroup {
     std::vector<int> members;
 
     /// true  - members[i] hands off to members[i+1]; the last member has no
-    ///         successor. AFC's `SET_RUNOUT` edge and the AD5X firmware match
-    ///         are directed, and become two-member ordered groups.
+    ///         successor. AFC's `SET_RUNOUT` edge is directed, and
+    ///         becomes a two-member ordered group.
     /// false - any member substitutes for any other. Happy Hare's gate group is
     ///         an undirected clique of arbitrary size.
     bool ordered = false;

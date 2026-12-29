@@ -8,7 +8,7 @@
 #pragma once
 
 #include "ui_ams_device_operations_overlay.h"
-#include "ui_batch_filament_modal.h"
+#include "ui_head_picker_overlay.h"
 
 #include "../busy_guard_fixture.h"
 #include "../lvgl_test_fixture.h"
@@ -17,9 +17,7 @@
 #include "ams_backend_toolchanger.h"
 #include "ams_state.h"
 #include "app_globals.h"
-#include "cleanup_hold.h"
 #include "config.h"
-#include "connection_state.h"
 #include "core/update_queue.h"
 #include "filament_op_slot_resolver.h"
 #include "macro_param_cache.h"
@@ -30,18 +28,11 @@
 #include "test_helpers/step_operation_helpers.h"
 #include "test_helpers/toolchanger_test_access.h"
 #include "test_helpers/toolchanger_test_helper.h"
-#include "test_helpers/zero_lane_numbering.h"
 #include "toolchanger_addon.h"
 #include "wizard_config_paths.h"
 
-#include <algorithm>
 #include <chrono>
-#include <functional>
-#include <future>
-#include <memory>
 #include <string>
-#include <thread>
-#include <unordered_set>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
@@ -197,18 +188,6 @@ inline void start_load_to_mount(AckingChanger& tc) {
     ToolChangerTestAccess::feed_operator_reply(tc, mf::Reply::Continue);
     REQUIRE(tc.sent_.back() == mf::prompt_end_gcode() + "\nSELECT_TOOL TOOL=\"tool T1\"");
 }
-
-struct ScopedGcodeToolStyle {
-    ScopedGcodeToolStyle() {
-        auto& settings = helix::SettingsManager::instance();
-        settings.init_subjects();
-        settings.set_tool_number_style_setting(helix::ui::ToolNumberStyleSetting::Gcode);
-    }
-    ~ScopedGcodeToolStyle() {
-        helix::SettingsManager::instance().set_tool_number_style_setting(
-            helix::ui::ToolNumberStyleSetting::Auto);
-    }
-};
 
 struct PrintableChanger : AckingChanger {
     explicit PrintableChanger(int tools) : AckingChanger(tools) {}

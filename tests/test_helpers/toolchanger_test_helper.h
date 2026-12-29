@@ -61,7 +61,9 @@ template <typename Base> class GcodeCaptureBackend : public Base {
         sent_.push_back(gcode);
         acks_.push_back(std::move(on_complete));
         (void)silent;
-        last_on_error_ = std::move(on_error);
+        if (on_error) {
+            on_errors_.push_back(std::move(on_error));
+        }
         if (fail_gcode_) {
             return AmsErrorHelper::command_failed(gcode, "simulated send failure");
         }
@@ -71,13 +73,23 @@ template <typename Base> class GcodeCaptureBackend : public Base {
     /// Answer the last send that asked for an error callback with Klipper's
     /// rejection, then run what the backend queued for the main thread.
     void reject_last_send(MoonrakerErrorType type, const std::string& message) {
-        if (!last_on_error_) {
+        if (!on_errors_.empty()) {
+            reject_send(on_errors_.size() - 1, type, message);
+        }
+    }
+
+    /// The same for the Nth such send (0-based).
+    void reject_send(size_t index, MoonrakerErrorType type, const std::string& message) {
+        const auto on_error = std::exchange(on_errors_.at(index), nullptr);
+        if (!on_error) {
             return;
         }
         MoonrakerError err;
         err.type = type;
         err.message = message;
-        last_on_error_(err);
+        on_error(err);
+        // The dispatch and then the job each hand the answer to the main thread.
+        helix::ui::UpdateQueue::instance().drain();
         helix::ui::UpdateQueue::instance().drain();
     }
 
@@ -89,6 +101,9 @@ template <typename Base> class GcodeCaptureBackend : public Base {
         }
         acks_[index]();
         helix::ui::UpdateQueue::instance().drain();
+    }
+    void ack_last() {
+        ack(acks_.size() - 1);
     }
     [[nodiscard]] size_t ack_count() const {
         return acks_.size();
@@ -115,7 +130,7 @@ template <typename Base> class GcodeCaptureBackend : public Base {
     std::vector<std::string> sent_;
     bool fail_gcode_ = false;
     std::vector<helix::SharedCallback<void()>> acks_;
-    helix::SharedCallback<void(const MoonrakerError&)> last_on_error_;
+    std::vector<helix::SharedCallback<void(const MoonrakerError&)>> on_errors_;
 };
 
 class ToolChangerHelper : public GcodeCaptureBackend<AmsBackendToolChanger> {

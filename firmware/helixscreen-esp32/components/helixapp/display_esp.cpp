@@ -9,11 +9,14 @@
 
 #include "display_esp.h"
 
+#include "ui_lock_reason.h"
+
 #include "app_boot.h"
 #include "cfg_erase_ahead.h"
 #include "config.h"
 #include "display_manager.h"
 #include "helix_psram_attr.h"
+#include "image_cache_env.h"
 #include "ledc_backlight.h"
 
 #include <spdlog/spdlog.h>
@@ -69,6 +72,7 @@ void DisplayManager::adopt_board_display(lv_display_t* display, lv_indev_t* poin
     // backlight at 0.
     m_sleep.configure(read_idle_config(*helix::Config::get_instance()));
     install_sleep_aware_input_wrapper();
+    helix::ui::explain_locked_taps(m_pointer);
     m_initialized = true;
     set_active_instance(this);
 }

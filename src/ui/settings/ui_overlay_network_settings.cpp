@@ -718,20 +718,22 @@ std::array<StepState, 3>
 NetworkSettingsOverlay::test_step_states(NetworkTester::TestState state,
                                          const NetworkTester::TestResult& result) {
     using TS = NetworkTester::TestState;
+    const StepState gateway = result.gateway_ok        ? StepState::Completed
+                              : result.gateway_unknown ? StepState::Pending
+                                                       : StepState::Failed;
     switch (state) {
     case TS::IDLE:
         return {StepState::Pending, StepState::Pending, StepState::Pending};
     case TS::TESTING_GATEWAY:
         return {StepState::Completed, StepState::Active, StepState::Pending};
     case TS::TESTING_INTERNET:
-        return {StepState::Completed, result.gateway_ok ? StepState::Completed : StepState::Failed,
-                StepState::Active};
+        return {StepState::Completed, gateway, StepState::Active};
     case TS::COMPLETED:
     case TS::FAILED:
         if (result.gateway_ip.empty()) {
             return {StepState::Failed, StepState::Pending, StepState::Pending};
         }
-        return {StepState::Completed, result.gateway_ok ? StepState::Completed : StepState::Failed,
+        return {StepState::Completed, gateway,
                 result.internet_ok ? StepState::Completed : StepState::Failed};
     }
     return {StepState::Pending, StepState::Pending, StepState::Pending};
@@ -772,6 +774,9 @@ std::string NetworkSettingsOverlay::test_result_message(NetworkTester::TestState
     }
     if (result.gateway_ip.empty()) {
         return lv_tr("No default gateway found");
+    }
+    if (result.gateway_unknown) {
+        return lv_tr("No reply from the internet");
     }
     return result.gateway_ok ? lv_tr("Internet unreachable (gateway OK)")
                              : lv_tr("No reply from the gateway or the internet");
@@ -965,6 +970,17 @@ void NetworkSettingsOverlay::clear_network_list() {
     spdlog::debug("[NetworkSettingsOverlay] Network list cleared");
 }
 
+std::string NetworkSettingsOverlay::join_failure_text(WiFiResult result, const std::string& error,
+                                                      const std::string& auth_message) const {
+    const std::string message = helix::connect_failure_message(result, error, auth_message);
+    if (!wifi_manager_) {
+        return message;
+    }
+    return helix::ui::wifi::wifi_with_join_hint(
+        message, helix::ui::wifi::wifi_join_failure_hint(result, cached_networks_, current_ssid_,
+                                                         wifi_manager_->radio_known_24ghz_only()));
+}
+
 void NetworkSettingsOverlay::show_password_status(const std::string& text) {
     lv_subject_set_string(&password_status_, text.c_str());
     lv_subject_set_int(&password_status_shown_, text.empty() ? 0 : 1);
@@ -1139,7 +1155,13 @@ void NetworkSettingsOverlay::finish_wlan_toggle(bool requested, bool success, bo
     // switch. This save also flushes the expectation WiFiManager stages for the
     // same toggle: it queues that write ahead of this callback, so the pair
     // still costs one write.
-    SystemSettingsManager::instance().set_wifi_enabled(outcome.enabled);
+    // A switch-on whose backend never started reached no radio, so the stored
+    // setting stands: saving "off" would block the radio at the next start.
+    const bool unstarted =
+        requested && !success && !(wifi_manager_ && wifi_manager_->is_backend_running());
+    if (!unstarted) {
+        SystemSettingsManager::instance().set_wifi_enabled(outcome.enabled);
+    }
 
     update_any_network_connected();
 }
@@ -1292,7 +1314,7 @@ void NetworkSettingsOverlay::handle_add_other_clicked() {
     }
 
     auto token = lifetime_.token();
-    helix::ui::show_hidden_network_modal(
+    helix::ui::show_hidden_network_overlay(
         wifi_manager_, [this, token](helix::ui::HiddenJoin event, const std::string&) {
             token.defer([this, event]() { on_hidden_join_event(event); });
         });
@@ -1422,9 +1444,9 @@ void NetworkSettingsOverlay::join_without_password(const std::string& ssid, bool
             // surface this branch has. Without it the user taps a network and
             // nothing whatsoever happens. NOTIFY_ERROR logs what it shows, so
             // the toast carries the scrubbed reason too.
-            NOTIFY_ERROR("{}", helix::connect_failure_message(
-                                   result, helix::redact::names_in_text(error, current_ssid_),
-                                   lv_tr("Connection failed. Check credentials.")));
+            NOTIFY_ERROR("{}", join_failure_text(result,
+                                                 helix::redact::names_in_text(error, current_ssid_),
+                                                 lv_tr("Connection failed. Check credentials.")));
             // The join's start dropped any status answer in flight.
             update_wifi_status();
         });
@@ -1660,7 +1682,7 @@ void NetworkSettingsOverlay::handle_password_connect_clicked() {
                     // gets the canned password text - everything else carries a
                     // reason the user has to read.
                     if (password_modal_) {
-                        show_password_status(helix::connect_failure_message(
+                        show_password_status(join_failure_text(
                             result, error, lv_tr("Connection failed. Check password.")));
                     }
                     // The join's start dropped any status answer in flight.

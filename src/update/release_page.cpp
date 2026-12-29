@@ -7,7 +7,11 @@ namespace helix {
 
 namespace {
 
-constexpr const char* kReleasesUrl = "https://github.com/prestonbrown/helixscreen/releases";
+#ifndef HELIX_UPDATE_REPO
+#define HELIX_UPDATE_REPO "prestonbrown/helixscreen"
+#endif
+
+constexpr const char* kReleasesUrl = "https://github.com/" HELIX_UPDATE_REPO "/releases";
 
 /// The version reaches us from a remote manifest and lands in a URL path, so
 /// only the characters a release tag uses are accepted.

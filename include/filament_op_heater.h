@@ -177,7 +177,7 @@ struct PreheatRequest {
  * when that target is taken away, when it runs past kPreheatTimeout, when the
  * extruder it heats goes away, for a request made while no job held the
  * machine when a job takes it, and for a request made during a pause when the
- * pause ends. Heat it commanded for a preheat that ends unrun is put back the
+ * pause ends or a Resume is sent. Heat it commanded for a preheat that ends unrun is put back the
  * way it found it, except while a print holds the machine, which then owns the
  * heater.
  */
@@ -379,9 +379,6 @@ class FilamentOpHeater {
     /// ended (resumed, cancelled, finished).
     [[nodiscard]] bool lifecycle_lost() const;
     void on_ams_action(int action);
-    /// AmsState's ams_operation_ignored ticked: the firmware answered a backend
-    /// op without starting it, so a watch that never saw busy has its end.
-    void on_operation_ignored(int count);
     void check_deadlines();
     /// Take the pending preheat out, stop watching the nozzle, then report @p phase
     /// to its surface: the report runs with the heater already idle, so it may
@@ -432,11 +429,8 @@ class FilamentOpHeater {
     ObserverGuard temp_observer_;
     ObserverGuard target_observer_;
     ObserverGuard lifecycle_observer_;
+    ObserverGuard pending_action_observer_;
     ObserverGuard action_observer_;
-    /// ams_operation_ignored, watched alongside action_observer_; the value it
-    /// read at subscription, so the subscription's own first call is no report.
-    ObserverGuard ignored_observer_;
-    int ignored_seen_ = 0;
     lv_timer_t* deadline_timer_ = nullptr;
 };
 

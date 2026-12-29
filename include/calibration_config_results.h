@@ -6,10 +6,12 @@
 // tuning, saved meshes and shaper in its config; the Calibration screen shows
 // those, without a date, for steps that have no history entry.
 
+#include "core/text_io.h"
 #include "json_fwd.h"
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,8 +20,16 @@ namespace helix::calibration {
 
 /// Step id to a short summary of the value found ("-1.250 mm", "PID").
 using ConfigResults = std::map<std::string, std::string>;
+/// Heater names in any case: Klipper lowercases section names in configfile.settings and
+/// keeps the config's own case in the object names the app looks up.
+struct HeaterNameLess {
+    bool operator()(const std::string& a, const std::string& b) const {
+        return text_io::to_lower(a) < text_io::to_lower(b);
+    }
+};
 /// Heater name ("extruder", "heater_bed") to its tuned control: "pid" or "mpc".
-using HeaterControls = std::map<std::string, std::string>;
+using HeaterControls = std::map<std::string, std::string, HeaterNameLess>;
+using HeaterNames = std::set<std::string, HeaterNameLess>;
 
 /// The results in a configfile.settings object. Section names arrive
 /// lowercased. A step whose value is unset, or at the value a stock config
@@ -28,6 +38,9 @@ using HeaterControls = std::map<std::string, std::string>;
 /// Every heater in a configfile.settings object that runs a tuned control;
 /// watermark has nothing to tune and is absent.
 [[nodiscard]] HeaterControls heater_controls_in_config(const nlohmann::json& settings);
+/// Heaters whose section sets `allow_pid_calibrate: False`, which the firmware
+/// refuses to PID tune (Snapmaker's Klipper fork). A missing key means allowed.
+[[nodiscard]] HeaterNames pid_locked_heaters(const nlohmann::json& settings);
 
 // One spelling per measured value, shared by the config results above and the
 // guided run's results, so a tile reads the same before and after a run.

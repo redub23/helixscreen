@@ -7,12 +7,14 @@
 // the move changes nothing about how the friend resolves).
 #pragma once
 
+#include "../../src/printer/ams_backend_ad5x_ifs_internal.h"
 #include "ams_backend_ad5x_ifs.h"
 #include "ams_error.h"
 #include "ams_types.h"
 #include "core/update_queue.h"
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
+#include "test_helpers/ams_job_test_access.h"
 #include "test_helpers/seeded_override.h"
 
 #include <array>
@@ -101,12 +103,12 @@ class Ad5xIfsTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.system_info_.action;
     }
+    /// The firmware reports @p a on its own, with no job of ours.
     static void set_action(AmsBackendAd5xIfs& b, AmsAction a) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        b.system_info_.action = a;
-        b.action_start_time_ = std::chrono::steady_clock::now();
+        b.report_firmware_locked(a);
     }
-    // Flip running_ so check_preconditions() passes without a live Moonraker
+    // Flip running_ so ready_for_locked() passes without a live Moonraker
     // connection (mirrors TestableAfcBackend::set_running). Required by any test
     // exercising a public action method (load/unload/eject) that runs the
     // precondition gate first.
@@ -149,23 +151,13 @@ class Ad5xIfsTestAccess {
     static void set_zcolor_supported(AmsBackendAd5xIfs& b, bool supported) {
         b.zcolor_silent_supported_.store(supported);
     }
-    static void check_action_timeout(AmsBackendAd5xIfs& b, std::chrono::seconds elapsed) {
-        b.action_start_time_ = std::chrono::steady_clock::now() - elapsed;
-        b.check_action_timeout();
+    /// The firmware has been at its own action for @p elapsed.
+    static void age_reported(AmsBackendAd5xIfs& b, std::chrono::seconds elapsed) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.reported_since_ = std::chrono::steady_clock::now() - elapsed;
+        AmsJobTestAccess::since(b.job_) = b.reported_since_;
     }
-    // Age the action clock WITHOUT running the timeout check — lets a test age the
-    // clock, fire an event that may reset it, then check separately.
-    static void set_action_age(AmsBackendAd5xIfs& b, std::chrono::seconds elapsed) {
-        b.action_start_time_ = std::chrono::steady_clock::now() - elapsed;
-    }
-    // Run the timeout check against the current (possibly event-reset) clock.
-    static void run_action_timeout(AmsBackendAd5xIfs& b) {
-        b.check_action_timeout();
-    }
-    // Age the indeterminate ("Working…") no-progress clock WITHOUT running the
-    // detector, so a test can simulate a stalled progress feed then check
-    // separately. Distinct from set_action_age (which ages the ERROR-timeout
-    // clock); the indeterminate detector reads last_phase_progress_time_.
+    // Age the no-progress clock behind "Working…".
     static void set_progress_age(AmsBackendAd5xIfs& b, std::chrono::seconds elapsed) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.last_phase_progress_time_ = std::chrono::steady_clock::now() - elapsed;
@@ -174,10 +166,6 @@ class Ad5xIfsTestAccess {
     static bool operation_indeterminate(const AmsBackendAd5xIfs& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.system_info_.operation_indeterminate;
-    }
-    static std::string var_prefix(const AmsBackendAd5xIfs& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.var_prefix_;
     }
     static bool has_per_port_sensors(const AmsBackendAd5xIfs& b) {
         return b.has_per_port_sensors_;
@@ -239,22 +227,6 @@ class Ad5xIfsTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.port_presence_[idx] = val;
         b.update_slot_from_state(static_cast<int>(idx));
-    }
-    // Mirror eject_lane()'s optimistic clear (#1065): drop presence and stamp the
-    // eject instant so the settling-suppression window is active. Used to test that
-    // a lagging follow-up Ports read can't resurrect the just-ejected lane.
-    static void mark_ejected(AmsBackendAd5xIfs& b, int slot) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.port_presence_[static_cast<size_t>(slot)] = false;
-        b.last_eject_time_[static_cast<size_t>(slot)] = std::chrono::steady_clock::now();
-        b.update_slot_from_state(slot);
-    }
-    // Age a lane's eject stamp past the suppression window so a genuine
-    // re-insertion (false->true presence) is honored again.
-    static void expire_eject_window(AmsBackendAd5xIfs& b, int slot) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.last_eject_time_[static_cast<size_t>(slot)] =
-            std::chrono::steady_clock::now() - std::chrono::hours(1);
     }
     static bool zcolor_silent_supported(const AmsBackendAd5xIfs& b) {
         return b.zcolor_silent_supported_.load();
@@ -351,9 +323,9 @@ class Ad5xIfsTestAccess {
         b.refresh_lane_records();
     }
     // A status frame through the subscription's own entry point.
-    static void status_frame(AmsBackendAd5xIfs& b) {
-        b.handle_status_update(
-            nlohmann::json{{"params", nlohmann::json::array({nlohmann::json::object()})}});
+    static void status_frame(AmsBackendAd5xIfs& b,
+                             const nlohmann::json& status = nlohmann::json::object()) {
+        b.handle_status_update(nlohmann::json{{"params", nlohmann::json::array({status})}});
     }
     static helix::ams::FilamentSlotOverrideStore* override_store(AmsBackendAd5xIfs& b) {
         return b.override_store_.get();
@@ -369,11 +341,6 @@ class Ad5xIfsTestAccess {
         if (it == b.overrides_.end())
             return std::nullopt;
         return it->second;
-    }
-    // Moves the clock past the timeout of the edit waiting for its echo.
-    static void time_out_edit(AmsBackendAd5xIfs& b, int slot_index) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.edit_awaiting_echo_.at(slot_index).deadline -= helix::ams::kPendingWriteTimeout;
     }
     // Inject an override store so apply_user_edit has somewhere to
     // write. Production creates the store inside on_started(); tests that
@@ -430,15 +397,6 @@ class Ad5xIfsTestAccess {
         if (it == b.last_firmware_material_.end())
             return std::nullopt;
         return it->second;
-    }
-    // Listener feedback fix (v0.99.51 spam loop) + JSON-poll watcher hooks.
-    // The two burst counters the coalesced re-read reports. Counted apart
-    // because an edit and a menu render mean opposite things.
-    static int external_change_burst_count(const AmsBackendAd5xIfs& b) {
-        return b.external_change_burst_count_;
-    }
-    static int menu_render_burst_count(const AmsBackendAd5xIfs& b) {
-        return b.menu_render_burst_count_;
     }
     static bool on_gcode_response_line(AmsBackendAd5xIfs& b, const std::string& line) {
         return b.on_gcode_response_line(line);
@@ -502,9 +460,6 @@ class Ad5xIfsTestAccess {
     static void set_local_adventurer_json_path(AmsBackendAd5xIfs& b, const std::string& p) {
         b.local_adventurer_json_path_ = p;
     }
-    static const std::string& local_adventurer_json_path(const AmsBackendAd5xIfs& b) {
-        return b.local_adventurer_json_path_;
-    }
     // Drive the local read-modify-write path directly so tests can assert
     // file content without going through the full apply_user_edit pipeline.
     // The values are the caller's own, as production passes them: the writer
@@ -512,7 +467,9 @@ class Ad5xIfsTestAccess {
     static AmsError write_adventurer_json_local(AmsBackendAd5xIfs& b, int slot_index,
                                                 const std::string& hex,
                                                 const std::string& material) {
-        return b.write_adventurer_json_local(slot_index, hex, material);
+        return b.write_adventurer_json_local(
+            slot_index,
+            ams_backend_ad5x_ifs_detail::ffm_fields_for_slot(slot_index, hex, material));
     }
     // tool_map snapshot: copy out for comparison without holding mutex_.
     static std::array<int, AmsBackendAd5xIfs::kToolMapSize> tool_map(const AmsBackendAd5xIfs& b) {
@@ -549,42 +506,26 @@ class Ad5xIfsTestAccess {
         return b.system_info_.operation_phase;
     }
 
-    // Activate the phase tracker directly, bypassing load_filament/unload_filament's
-    // check_preconditions() (which fails with the null api/client used in tests).
-    // Mirrors what those entry points do: sets HEATING + begins phase tracking +
-    // applies the initial synthesized action/detail under mutex_.
+    // Take a load or unload as the job under way without sending anything.
     static void begin_phase(AmsBackendAd5xIfs& b, bool is_unload) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        b.system_info_.action = AmsAction::HEATING;
-        b.action_start_time_ = std::chrono::steady_clock::now();
-        b.begin_phase_tracking_locked(is_unload);
-        b.apply_phase_action_locked();
+        JobPlan plan;
+        plan.action = AmsAction::HEATING;
+        plan.firmware_phases = true;
+        b.job_.begin(plan);
+        b.on_job_started_locked({is_unload ? JobKind::Unload : JobKind::Load, 0}, plan);
     }
 
-    static bool phase_active(const AmsBackendAd5xIfs& b) {
+    /// The script of begin_phase()'s job ran to its end.
+    static void end_phase(AmsBackendAd5xIfs& b, bool is_unload) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.phase_tracker_.active;
+        b.job_.end(AmsJobTestAccess::id(b.job_), JobOutcome::Ran, {});
+        b.on_job_ended_locked(is_unload ? JobKind::Unload : JobKind::Load, {}, JobOutcome::Ran);
     }
 
-    // Flip swap_expected — mirrors what load_filament does at dispatch when
-    // another lane is currently seated (seated_chan_ != target). Lets tests
-    // exercise check_action_timeout's swap-aware LOADING budget without
-    // driving the full load_filament dispatch (which needs the gcode API).
-    static void set_swap_expected(AmsBackendAd5xIfs& b, bool val) {
+    static bool job_running(const AmsBackendAd5xIfs& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        b.phase_tracker_.swap_expected = val;
-    }
-    static bool swap_expected(const AmsBackendAd5xIfs& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.phase_tracker_.swap_expected;
-    }
-
-    static void finalize_op_after_macro(AmsBackendAd5xIfs& b, bool is_unload) {
-        b.finalize_op_after_macro(is_unload);
-    }
-    static void fail_op_after_macro(AmsBackendAd5xIfs& b, bool is_unload,
-                                    const MoonrakerError& err) {
-        b.fail_op_after_macro(is_unload, err);
+        return b.job_.running();
     }
 
     // --- Unattended runout detection (#1250 / #1247) ---
@@ -609,12 +550,8 @@ class Ad5xIfsTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.last_filament_op_dispatch_ = std::chrono::steady_clock::now() - age;
     }
-    static std::chrono::steady_clock::time_point op_dispatch_stamp(const AmsBackendAd5xIfs& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.last_filament_op_dispatch_;
-    }
-    // Run the predicate against the current clock, exactly as handle_status
-    // does after check_action_timeout(). Returns whether it changed state.
+    // Run the predicate against the current clock, as handle_status does.
+    // Returns whether it changed state.
     static bool evaluate_runout(AmsBackendAd5xIfs& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.evaluate_runout_locked();
@@ -632,10 +569,6 @@ class Ad5xIfsTestAccess {
     static int find_backup_slot(const AmsBackendAd5xIfs& b, int runout_slot) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.find_backup_slot_locked(runout_slot);
-    }
-    static std::chrono::seconds runout_confirm_delay(const AmsBackendAd5xIfs& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.runout_confirm_delay_locked();
     }
 
     // --- Plugin visibility (#1250 B1-4) ---

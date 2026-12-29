@@ -90,20 +90,6 @@ std::optional<PendingTag> parse_pending(const json& pending) {
     return p;
 }
 
-/// Each of `readers`, `lanes` and `pending` that @p fields carries replaces
-/// that part of @p tags.
-void fold_parts(Tags& tags, const json& fields) {
-    if (const auto* readers = json_util::find_member(fields, "readers")) {
-        tags.readers = parse_readers(*readers);
-    }
-    if (const auto* lanes = json_util::find_member(fields, "lanes")) {
-        tags.lanes = parse_lanes(*lanes);
-    }
-    if (const auto* pending = json_util::find_member(fields, "pending")) {
-        tags.pending = parse_pending(*pending);
-    }
-}
-
 } // namespace
 
 bool is_reader_object(std::string_view object_name) {
@@ -123,44 +109,66 @@ std::vector<std::string> reader_objects(const std::vector<std::string>& printer_
 
 Tags parse_tags(const json& tags) {
     Tags out;
-    if (tags.is_object()) {
-        fold_parts(out, tags);
+    if (const auto* readers = json_util::find_member(tags, "readers")) {
+        out.readers = parse_readers(*readers);
+    }
+    if (const auto* lanes = json_util::find_member(tags, "lanes")) {
+        out.lanes = parse_lanes(*lanes);
+    }
+    if (const auto* pending = json_util::find_member(tags, "pending")) {
+        out.pending = parse_pending(*pending);
     }
     return out;
 }
 
-bool Board::fold(const std::string& source, const json& fields) {
-    if (!fields.is_object()) {
-        return false;
+void Board::fold_switcher(const std::string& source, const json& fields) {
+    if (!fields.is_object() || !fields.contains(kSwitchesActiveSpoolKey)) {
+        return;
     }
-    const auto existing = parsed_.find(source);
-    Tags next = existing != parsed_.end() ? existing->second : Tags{};
-    fold_parts(next, fields);
-    if (existing != parsed_.end() && existing->second == next) {
-        return false;
+    if (strict_bool(fields, kSwitchesActiveSpoolKey)) {
+        switchers_.insert(source);
+    } else {
+        switchers_.erase(source);
     }
-    parsed_[source] = std::move(next);
-    return true;
+}
+
+bool Board::retain_switchers(const std::vector<std::string>& printer_objects) {
+    const bool switched = switches_active_spool();
+    for (auto it = switchers_.begin(); it != switchers_.end();) {
+        const bool listed =
+            std::find(printer_objects.begin(), printer_objects.end(), *it) != printer_objects.end();
+        it = listed ? std::next(it) : switchers_.erase(it);
+    }
+    return switched != switches_active_spool();
+}
+
+bool Board::drop_unstated_switchers(const json& whole_status) {
+    const bool switched = switches_active_spool();
+    for (auto it = switchers_.begin(); it != switchers_.end();) {
+        const auto* object = json_util::find_object(whole_status, it->c_str());
+        const bool unstated = object != nullptr && !object->contains(kSwitchesActiveSpoolKey);
+        it = unstated ? switchers_.erase(it) : std::next(it);
+    }
+    return switched != switches_active_spool();
 }
 
 bool Board::apply(const json& status) {
     if (!status.is_object()) {
         return false;
     }
+    const bool switched = switches_active_spool();
     bool changed = false;
     for (auto it = status.begin(); it != status.end(); ++it) {
-        if (is_reader_object(it.key())) {
-            changed = fold(it.key(), it.value()) || changed;
+        if ((it.key() != lane_status::kObject && !is_reader_object(it.key())) ||
+            !it.value().is_object()) {
             continue;
         }
-        if (it.key() != lane_status::kObject || !it.value().is_object()) {
-            continue;
-        }
-        const auto* tags = json_util::find_member(it.value(), kLaneStatusKey);
+        fold_switcher(it.key(), it.value());
+        const auto* tags = json_util::find_member(it.value(), kTagsKey);
         if (tags == nullptr) {
             continue;
         }
-        // The producer's `tags` arrives whole; null means it has no readers.
+        // `tags` arrives whole; null means the source has no readers.
         const auto existing = parsed_.find(it.key());
         if (!tags->is_object()) {
             if (existing != parsed_.end()) {
@@ -175,7 +183,7 @@ bool Board::apply(const json& status) {
             changed = true;
         }
     }
-    return changed;
+    return changed || switched != switches_active_spool();
 }
 
 std::optional<LaneTag> Board::lane(std::string_view lane) const {
@@ -220,6 +228,7 @@ std::map<std::string, PendingTag> Board::pending() const {
 
 void Board::clear() {
     parsed_.clear();
+    switchers_.clear();
 }
 
 } // namespace helix::lane_tags

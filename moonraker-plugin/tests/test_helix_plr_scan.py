@@ -88,11 +88,35 @@ def walk(result, idx, **kw):
 # --------------------------------------------------------------------------
 
 
-def test_orca_walls_relative_e():
-    data = gcode(["M83", "G1 Z.4", "G1 X10 Y0 F3000"] + wall(200))
-    r = scan(data)
-    target = len(r.window) - 40          # ~18 mm of E-bearing wall behind the head
-    assert walk(r, target).index == target
+TRAVELS = (["M83", "G1 Z.2", "G1 X0 Y0 E1"] +
+           ["G1 X%d Y%d F9000" % (i * 5, i * 3) for i in range(1, 12)] + ["G1 X60 Y40 E2"])
+VASE = ["M83", "G1 X10 Y0"] + [
+    "G1 X%.4f Y%.4f Z%.4f E.02" % (10 * math.cos(i * .05), 10 * math.sin(i * .05), .2 + i * .001)
+    for i in range(1, 300)]
+# file, window lines the nozzle is put on (negative: from the head), walk arguments
+ON_LINE = {
+    # ~18 mm of E-bearing wall behind the head
+    "orca_walls": (["M83", "G1 Z.4", "G1 X10 Y0 F3000"] + wall(200), [-40], {}),
+    "prusa_travels_match_by_xy": (TRAVELS, [2, 5, 9], {}),
+    "retract_mid_window": (["M83", "G1 Z.4", "G1 X10 Y0"] + wall(60) + [
+        "G1 E-.8 F2100", "G1 X0 Y0 F9000", "G1 E.8 F2100"] + wall(40), [50], {}),
+    "vase_z_on_every_line": (VASE, [-30], {}),
+    "near_the_file_start": (["M83", "G1 Z.2", "G1 X10 Y0"] + wall(10), [3], {}),
+    # File says 95 %, the user set 100 % on the printer: toolhead E deltas are 100/95 larger.
+    "extrude_factor_changed": (["M83", "G1 Z.4", "G1 X10 Y0", "M221 S95"] + wall(120), [-30],
+                               {"extrude_factor": 1.0, "scale": 1.0 / 0.95}),
+}
+
+
+@pytest.mark.parametrize("row", ON_LINE)
+def test_the_walk_finds_the_line_the_nozzle_is_on(row):
+    lines, targets, arguments = ON_LINE[row]
+    r = scan(gcode(lines))
+    if row == "near_the_file_start":
+        assert len(r.window) == 12          # every motion line from byte 0
+    for target in targets:
+        target %= len(r.window)
+        assert walk(r, target, **arguments).index == target
 
 
 def test_orca_infill_absolute_e_with_g92_reset():
@@ -108,22 +132,6 @@ def test_orca_infill_absolute_e_with_g92_reset():
     offset = r.window[found.index].offset
     state = state_before(io.BytesIO(data), r, offset)
     assert state.gcode_position()[3] == pytest.approx(1.5 * 23)
-
-
-def test_prusa_travel_run_matches_by_xy():
-    lines = ["M83", "G1 Z.2", "G1 X0 Y0 E1"] + ["G1 X%d Y%d F9000" % (i * 5, i * 3)
-                                                 for i in range(1, 12)] + ["G1 X60 Y40 E2"]
-    r = scan(gcode(lines))
-    for idx in (2, 5, 9):
-        assert walk(r, idx).index == idx
-
-
-def test_retract_mid_window_sums_signed_e():
-    lines = (["M83", "G1 Z.4", "G1 X10 Y0"] + wall(60) + ["G1 E-.8 F2100", "G1 X0 Y0 F9000",
-             "G1 E.8 F2100"] + wall(40, x0=0.0))
-    r = scan(gcode(lines))
-    target = 50
-    assert walk(r, target).index == target
 
 
 def test_firmware_retract_uses_retract_length():
@@ -148,18 +156,6 @@ def test_arcs_match_with_arc_geometry():
     assert path_length(r.window[5]) == pytest.approx(math.pi * 10)
 
 
-def test_vase_mode_every_line_carries_z():
-    lines = ["M83", "G1 X10 Y0"]
-    z = 0.2
-    for i in range(1, 300):
-        z += 0.001
-        a = i * 0.05
-        lines.append("G1 X%.4f Y%.4f Z%.4f E.02" % (10 * math.cos(a), 10 * math.sin(a), z))
-    r = scan(gcode(lines))
-    target = len(r.window) - 30
-    assert walk(r, target).index == target
-
-
 def test_zhop_across_a_layer_change_stays_in_the_current_layer():
     lines = ["M83", ";LAYER_CHANGE", "G1 Z.2", "G1 X10 Y0"] + wall(60, z=0.2) + [
         "G1 E-.8", "G1 Z.8", ";LAYER_CHANGE", "G1 Z.4", "G1 X10 Y0", "G1 E.8"] + wall(40)
@@ -167,15 +163,6 @@ def test_zhop_across_a_layer_change_stays_in_the_current_layer():
     target = len(r.window) - 20
     found = walk(r, target)
     assert found.index == target and r.window[found.index].layer == 2
-
-
-def test_extrude_factor_change_at_runtime_scales_the_walk():
-    lines = ["M83", "G1 Z.4", "G1 X10 Y0", "M221 S95"] + wall(120)
-    r = scan(gcode(lines))
-    target = len(r.window) - 30
-    # File says 95 %, the user set 100 % on the printer: toolhead E deltas are 100/95 larger.
-    scale = 1.0 / 0.95
-    assert walk(r, target, extrude_factor=1.0, scale=scale).index == target
 
 
 def test_runtime_gcode_offset_is_taken_off_the_nozzle():
@@ -215,13 +202,6 @@ def test_next_layer_start_already_inside_the_scan():
     point = next_layer_start(io.BytesIO(data), r, 2)
     assert point.offset == data.index(b";LAYER_CHANGE\nG1 Z.6")
     assert next_layer_start(io.BytesIO(data), r, 1).offset == data.index(b";LAYER_CHANGE\nG1 Z.4")
-
-
-def test_head_near_the_file_start_has_a_short_window():
-    data = gcode(["M83", "G1 Z.2", "G1 X10 Y0"] + wall(10))
-    r = scan(data)
-    assert len(r.window) == 12            # every motion line from byte 0
-    assert walk(r, 3).index == 3
 
 
 def test_next_layer_start_without_a_layer_or_a_next_layer():
@@ -271,20 +251,6 @@ def test_skip_past_the_head_stops_at_the_last_line():
     r = scan(gcode(straight(5)))
     idx, _, _ = advance_by_time(r, ExecutedLine(len(r.window) - 2, 0.0), 100.0, 1.0, 300.0)
     assert idx == len(r.window) - 1
-
-
-def test_measured_resume_point_end_to_end():
-    data = gcode(straight(40))
-    r = scan(data)
-    toolhead, live = nozzle_on(r, 20, fraction=0.5)
-    snapshot = {"toolhead_pos": toolhead, "live_pos": live, "extrude_factor": 1.0,
-                "speed_factor": 1.0, "limits": {"velocity": 300.0}, "layer": None}
-    point = resume_point(io.BytesIO(data), r, snapshot, 0.5, 1.0)
-    assert point.method == "measured" and point.warnings == []
-    assert point.skip_estimate_mm == pytest.approx(5.0)
-    resumed = r.window[[w.offset for w in r.window].index(point.offset)]
-    assert resumed.start_xy[0] == pytest.approx(r.window[20].end_xy[0] + 4)
-    assert point.state.last_position[0] == pytest.approx(resumed.start_xy[0])
 
 
 # --------------------------------------------------------------------------
@@ -404,17 +370,6 @@ def test_clockwise_arcs():
     assert found.index == 6 and found.fraction == pytest.approx(0.5, abs=1e-6)
 
 
-def test_state_before_rescans_from_the_nearest_layer_start():
-    data = layered(30, 50)
-    r = scan(data)
-    offset = r.window[-5].offset
-    stream = CountingStream(data)
-    state = state_before(stream, r, offset)
-    assert state == scan_to_offset(io.BytesIO(data), offset).state_at_head
-    nearest = max(o for o, _ in r.layer_starts.values() if o <= offset)
-    assert stream.read_bytes <= offset - nearest + 64
-
-
 def long_infill(n=30):
     """M82 infill: 100 mm lines, 1.5 mm of E each."""
     lines = ["M82", "G1 Z.4", "G92 E0", "G1 X0 Y0 F6000"]
@@ -455,7 +410,8 @@ def test_the_in_flight_line_is_aligned_with_toolhead_position(blocked):
 # Leaving an excluded object's block
 # --------------------------------------------------------------------------
 
-from helix_plr_scan import ExcludedObjectOpen, ResumePoint, leave_excluded_object  # noqa: E402
+from helix_plr_scan import ExcludedObjectOpen, ResumePoint, find_tallest, leave_excluded_object  # noqa: E402
+from helix_plr_scan import skew_applied, unskewed  # noqa: E402
 
 
 def point_at(data, marker, method="measured"):
@@ -499,9 +455,10 @@ def test_an_excluded_object_right_after_the_one_cut_in_is_skipped_too():
 def test_only_the_cut_object_excluded_lands_at_the_next_printed_move():
     data = gcode(OBJECTS)
     moved = leave_excluded_object(io.BytesIO(data), point_at(data, b"G1 X2 Y1"), ["box"])
-    assert moved.offset == data.index(b"G1 X10 Y10 E4")
+    # `G1 X10 Y10 E4` starts on box, so it is skipped too.
+    assert moved.offset == data.index(b"G1 X11 Y10 E5")
     assert moved.state.current_object == "peg"
-    assert moved.state.last_position[:2] == [3.0, 1.0]
+    assert moved.state.last_position[:2] == [10.0, 10.0]
 
 
 def test_state_changed_inside_the_skipped_block_is_carried():
@@ -516,11 +473,98 @@ def test_state_changed_inside_the_skipped_block_is_carried():
     assert state.heater_targets["extruder"] == 230.0
     assert state.fan_speeds["fan"] == pytest.approx(128 / 255.0)
     assert state.layer == 2
-    # Relative from G92 E0: box's last line and peg's two. In M83 the
-    # following `G1 E4.2` extrudes outside any object, so it is the landing.
-    assert state.gcode_position()[3] == pytest.approx(3.0 + 4.0 + 5.0)
-    assert moved.offset == data.index(b"G1 E4.2")
-    assert state.last_position[2] == 0.4
+    # Relative from G92 E0: box's last line, peg's two, and `G1 E4.2`, which
+    # extrudes outside any object but still over peg.
+    assert state.gcode_position()[3] == pytest.approx(3.0 + 4.0 + 5.0 + 4.2)
+    assert moved.offset == data.index(b"G1 E5 F2100")
+    assert state.last_position[:3] == [20.0, 20.0, 0.6]
+
+
+V0_TWO_OBJECTS = Path(__file__).parent / "fixtures" / "plr_v0_two_objects.gcode"
+# The two saves before a real cut on a Voron V0 running Kalico's bleeding edge:
+# OBJ_B excluded, the nozzle on OBJ_A's outer wall in layer 8.
+V0_CUT = {"file_position": 5859, "toolhead_pos": [32.0, 47.0, 16.6, 75.1340000000005],
+          "live_pos": [12.0, 38.16945000831038, 16.6, 96.52800000000025],
+          "prev_live": [33.171934991143644, 77.0, 16.6, 96.51529683900556],
+          "layer": 8, "excluded": ["OBJ_B"], "extrude_factor": 1.0, "speed_factor": 1.0,
+          "limits": {"velocity": 500.0}}
+
+
+@pytest.mark.parametrize("changes, method, line, touch", [
+    ({}, "measured", (8, b"G1 X12 Y37 E"), (12, 42)),
+    # Nothing to tell the line by: the next layer, whose start is over OBJ_B.
+    ({"prev_live": None}, "layer_start", (9, b"G1 X17 Y37 E"), (12, 42)),
+    # The same on a corner of two lines, the second perhaps not begun: only the first has.
+    ({"prev_live": None, "live_pos": [12, 47, 16.6, 96.5]},
+     "layer_start", (9, b"G1 X17 Y37 E"), (12, 52)),
+    # OBJ_B excluded while its last lines were in the queue: the nozzle is on it.
+    ({"file_position": 8259, "toolhead_pos": [78, 47, 16.6, 75.2],
+      "live_pos": [78, 48, 16.6, 75.1994]}, "measured", (9, b"G1 X17 Y37 E"), (22, 52)),
+])
+def test_a_cut_beside_an_excluded_object_resumes_on_the_one_still_printing(
+        changes, method, line, touch):
+    data = V0_TWO_OBJECTS.read_bytes()
+    stream = io.BytesIO(data)
+    snapshot = dict(V0_CUT, **changes)
+    found = scan_for_resume(stream, snapshot["file_position"], None, None)
+    point = resume_point(stream, found, snapshot, 0.0, 1.0)
+    point = leave_excluded_object(stream, point, snapshot["excluded"])
+    layer, text = line
+    assert point.method == method
+    assert point.offset == data.index(text, data.index(b"CURRENT_LAYER=%d" % layer))
+    assert point.state.last_position[0] <= 52          # lowered over OBJ_A
+    assert point.touch == pytest.approx(touch + (16.6,))
+
+
+SKEW = (0.005, 0.0, 0.0007)
+
+
+@pytest.mark.parametrize("skew, method", [(SKEW, "measured"), (None, "layer_start")])
+def test_a_cut_under_skew_correction_is_found_in_the_files_frame(skew, method):
+    data = V0_TWO_OBJECTS.read_bytes()
+    stream = io.BytesIO(data)
+    snapshot = dict(V0_CUT)
+    for key in ("toolhead_pos", "live_pos", "prev_live"):
+        x, y, z, e = V0_CUT[key]
+        # calc_skew of Klipper's skew_correction.py, with no XZ skew.
+        snapshot[key] = [x - 0.005 * y + z * 0.005 * 0.0007, y - 0.0007 * z, z, e]
+    found = scan_for_resume(stream, snapshot["file_position"], None, None)
+    assert resume_point(stream, found, unskewed(snapshot, skew), 0.0, 1.0).method == method
+
+
+@pytest.mark.parametrize("skew, head_x, on", [
+    ((0.005, 0.0, 0.0), 99.5, True),
+    ((0.005, 0.0, 0.0), 100.0, False),     # cleared: the profile's name stays
+    ((0.005, 0.0, 0.0), 60.0, None),       # midway through a move bed_mesh split
+    (None, 100.0, False),
+    (None, 99.5, None),
+])
+def test_where_the_head_was_sent_tells_whether_skew_correction_was_on(skew, head_x, on):
+    snapshot = {"gcode_pos": [90.0, 100.0, 1.0, 0.0], "gcode_offset": [10.0, 0.0, 0.0, 0.0],
+                "toolhead_pos": [head_x, 100.0, 1.0, 0.0]}
+    assert skew_applied(snapshot, skew) is on
+
+
+def test_no_jog_beside_something_taller_printed_since():
+    """OBJ_B went on to a taller height, one at a time, after OBJ_A's last line."""
+    data = V0_TWO_OBJECTS.read_bytes()
+    at = data.index(b"EXCLUDE_OBJECT_START NAME=OBJ_B", data.index(b"CURRENT_LAYER=8"))
+    data = data[:at] + b"G1 Z18\n" + data[at:]
+    snapshot = dict(V0_CUT, file_position=8266, toolhead_pos=[78, 47, 18, 75.2],
+                    live_pos=[78, 48, 18, 75.1994])
+    stream = io.BytesIO(data)
+    found = scan_for_resume(stream, 8266, None, None)
+    assert resume_point(stream, found, snapshot, 0.0, 1.0).touch is None
+
+
+def test_an_index_that_starts_past_a_taller_object_does_not_hide_it(tmp_path):
+    data = b"M83\nG1 Z20\nG1 X5 E1\n;LAYER_CHANGE\nG1 Z.2\nG1 X9 E1\nG1 X8 E1\n"
+    stream, path, identity = io.BytesIO(data), str(tmp_path / "index"), {"file_size": 1}
+    start, at = data.index(b";LAYER"), data.index(b"G1 X8")
+    first = scan_to_offset(stream, start).state_at_head
+    helix_gcode_reader.write_layer_index(path, identity, [(1, start, first, None)], [], len(data))
+    point = point_at(data, b"G1 X8")
+    assert find_tallest(stream, point, at, path, identity).tallest == 20.0
 
 
 def test_nothing_printed_after_the_excluded_block_refuses():

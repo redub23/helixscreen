@@ -25,6 +25,7 @@
 #include "display_manager.h"
 #include "first_run_tour.h"
 #include "helix_features.h"
+#include "home_layout_picker_overlay.h"
 #include "input_settings_manager.h"
 #include "lock_manager.h"
 #include "panel_widget_config.h"
@@ -141,14 +142,6 @@ void HomePanel::init_subjects() {
         {"on_add_page_clicked", [](lv_event_t*) { get_global_home_panel().add_page_from_slot(); }},
         {"on_edit_layout_clicked",
          [](lv_event_t*) { get_global_home_panel().open_layout_picker(/*adding=*/false); }},
-        {"on_home_layout_chosen",
-         [](lv_event_t* e) {
-             if (const auto choice = helix::ui::event_user_int(e)) {
-                 get_global_home_panel().on_layout_chosen(*choice);
-             }
-         }},
-        {"on_home_layout_cancel",
-         [](lv_event_t*) { get_global_home_panel().close_layout_picker(); }},
         {"on_home_arrow_left",
          [](lv_event_t*) {
              auto& panel = get_global_home_panel();
@@ -326,12 +319,12 @@ void HomePanel::apply_edit_swipe_policy() {
         return;
     }
     using helix::ui::CarouselSwipe;
-    // A gesture or the open widget catalog holds the page. Outside edit mode,
+    // A gesture or an overlay edit mode opened holds the page. Outside edit mode,
     // shown paging arrows are the only way to turn a page, so a press on a
     // tile never drifts into a page change (prestonbrown/helixscreen#1978).
     // Otherwise the pages swipe by their count.
     const bool edit_holds_page =
-        grid_edit_mode_.owns_gesture() || grid_edit_mode_.is_catalog_open();
+        grid_edit_mode_.owns_gesture() || grid_edit_mode_.is_overlay_open();
     const bool arrows_page =
         arrow_left_ != nullptr && pages_.size() > 1 && !grid_edit_mode_.is_active();
     helix::ui::carousel_set_swipe(
@@ -339,8 +332,12 @@ void HomePanel::apply_edit_swipe_policy() {
     // The next-page slot carries the + that adds a page and stays a drag's drop
     // target, so its tile is within reach whenever the slot exists. A drop that
     // creates a page leaves the session scoped to it, and the carousel resting
-    // on it, until the page-set rebuild on the next tick.
-    helix::ui::carousel_set_trailing_tiles_reachable(carousel_, next_page_container_ != nullptr);
+    // on it, until the page-set rebuild on the next tick. With home editing not
+    // allowed no page can be added, so the slot is out of reach.
+    const bool can_add_page = grid_edit_mode_.is_active() ||
+                              helix::InputSettingsManager::instance().get_home_edit_mode_enabled();
+    helix::ui::carousel_set_trailing_tiles_reachable(carousel_, next_page_container_ != nullptr &&
+                                                                    can_add_page);
 }
 
 void HomePanel::build_carousel(int initial_page) {
@@ -540,6 +537,66 @@ void HomePanel::teardown_carousel() {
     subjects_.deinit_all();
 }
 
+void HomePanel::finish_tile_swap(int page_index, std::vector<std::string> ids,
+                                 const std::vector<helix::PanelWidget*>& fresh) {
+    CarouselPage& page = pages_[static_cast<size_t>(page_index)];
+    set_event_bubble_recursive(page.container);
+    if (grid_edit_mode_.is_active()) {
+        disable_widget_clicks_recursive(page.container);
+    }
+    if (panel_active_ && page_index == active_page_index_) {
+        for (auto* w : fresh) {
+            w->on_activate();
+        }
+    }
+    page.built_configs = configs_for(page_index, ids);
+    page.config_saves = helix::PanelWidgetManager::instance().widget_config_saves();
+    page.visible_ids = std::move(ids);
+    page.widget_gen = helix::runtime_widget_generation();
+}
+
+void HomePanel::recreate_tile(const std::string& id) {
+    for (size_t i = 0; i < pages_.size() && !populating_widgets_; ++i) {
+        if (!pages_[i].container || !pages_[i].visible_ids) {
+            continue;
+        }
+        std::vector<std::string> ids = *pages_[i].visible_ids;
+        const auto at = std::find(ids.begin(), ids.end(), id);
+        if (at == ids.end()) {
+            continue;
+        }
+        const auto page = static_cast<int>(i);
+        populating_widgets_ = true;
+        {
+            // Queued work may hold the instance the swap frees.
+            auto freeze = helix::ui::UpdateQueue::instance().scoped_freeze();
+            const auto panel_alive = lifetime_.token();
+            const bool kept = drain_keeps_carousel();
+            if (panel_alive.expired()) { // L081_OK: a next-tick job, on the main thread
+                return;
+            }
+            if (!kept) {
+                // The rebuilt carousel skipped its population while this held it.
+                populating_widgets_ = false;
+                helix::ui::run_next_tick(lifetime_.token(), [this]() { populate_widgets(true); });
+                return;
+            }
+        }
+        const helix::PanelWidgetManager::GateFlip in_place{static_cast<size_t>(at - ids.begin()),
+                                                           false};
+        auto fresh = helix::PanelWidgetManager::instance().swap_gated_tiles(
+            "home", pages_[i].container, page, ids, {in_place}, pages_[i].widgets);
+        if (fresh) {
+            finish_tile_swap(page, std::move(ids), *fresh);
+        }
+        populating_widgets_ = false;
+        if (fresh || populate_page(page, /*force=*/true)) {
+            grid_edit_mode_.reselect_tile(id);
+        }
+        return;
+    }
+}
+
 bool HomePanel::populate_page(int page_index, bool force) {
     if (populating_widgets_) {
         spdlog::debug("[{}] populate_page: already in progress, skipping", get_name());
@@ -610,20 +667,7 @@ bool HomePanel::populate_page(int page_index, bool force) {
                 auto fresh = helix::PanelWidgetManager::instance().swap_gated_tiles(
                     "home", container, page_index, snapshot_ids, *flips, pages_[idx].widgets);
                 if (fresh) {
-                    set_event_bubble_recursive(container);
-                    if (grid_edit_mode_.is_active()) {
-                        disable_widget_clicks_recursive(container);
-                    }
-                    if (panel_active_ && page_index == active_page_index_) {
-                        for (auto* w : *fresh) {
-                            w->on_activate();
-                        }
-                    }
-                    pages_[idx].built_configs = configs_for(page_index, snapshot_ids);
-                    pages_[idx].config_saves =
-                        helix::PanelWidgetManager::instance().widget_config_saves();
-                    pages_[idx].visible_ids = std::move(snapshot_ids);
-                    pages_[idx].widget_gen = gen;
+                    finish_tile_swap(page_index, std::move(snapshot_ids), *fresh);
                     populating_widgets_ = false;
                     return true;
                 }
@@ -1114,6 +1158,37 @@ void HomePanel::repopulate() {
 void HomePanel::on_activate() {
     panel_active_ = true;
 
+    // A tile whose settings panel was open is built again from what the panel saved.
+    // Told its config now, so the activation below starts nothing from the old one, and
+    // re-created on the next tick, outside the navigation that is bringing this back.
+    std::vector<std::string> rebuild = std::move(tiles_to_rebuild_);
+    tiles_to_rebuild_.clear();
+    if (std::string id = grid_edit_mode_.end_tile_settings(); !id.empty()) {
+        rebuild.push_back(std::move(id));
+    }
+    for (const std::string& id : rebuild) {
+        const auto config =
+            helix::PanelWidgetManager::instance().get_widget_config("home").get_widget_config(id);
+        for (auto& page : pages_) {
+            for (auto& w : page.widgets) {
+                if (w && id == w->id())
+                    w->set_config(config);
+            }
+        }
+        helix::ui::run_next_tick(lifetime_.token(), [this, id]() { recreate_tile(id); });
+    }
+
+    // The home editing setting changes while Home is hidden. A carousel resting
+    // on the + slot leaves it before the slot goes out of reach.
+    if (carousel_ && !pages_.empty()) {
+        const int last = static_cast<int>(pages_.size()) - 1;
+        if (!grid_edit_mode_.is_active() && ui_carousel_get_current_page(carousel_) > last &&
+            !helix::InputSettingsManager::instance().get_home_edit_mode_enabled()) {
+            ui_carousel_goto_page(carousel_, last, false);
+        }
+        apply_edit_swipe_policy();
+    }
+
     // Notify only the active page's widgets that the panel is visible
     if (active_page_index_ >= 0 && active_page_index_ < static_cast<int>(pages_.size())) {
         for (auto& w : pages_[static_cast<size_t>(active_page_index_)].widgets) {
@@ -1130,12 +1205,15 @@ void HomePanel::on_activate() {
 }
 
 void HomePanel::on_deactivating(DeactivateReason reason) {
-    panel_active_ = false;
-    // Leave edit mode. Pushing the widget catalog deactivates this panel, and
-    // the session outlives that push, since the catalog places into it. A
-    // hot-reload rebuild replaces every object the session points into, so it
-    // ends the session whether the catalog is open or not.
-    if (reason == DeactivateReason::Rebuild || !grid_edit_mode_.is_catalog_open()) {
+    // Deactivated again while an overlay already covers it: another panel takes
+    // its place.
+    const bool leaving = !std::exchange(panel_active_, false);
+    // Leave edit mode. Pushing the widget catalog or a tile's settings panel
+    // deactivates this panel, and the session outlives that push, since both come
+    // back to it. A hot-reload rebuild replaces every object the session points
+    // into, so it ends the session whatever is open.
+    if (reason == DeactivateReason::Rebuild || !grid_edit_mode_.is_overlay_open() ||
+        (leaving && grid_edit_mode_.is_tile_settings_open())) {
         exit_grid_edit_mode();
     }
 
@@ -1485,25 +1563,26 @@ constexpr int kLayoutChoiceEmpty = 3;
 } // namespace
 
 void HomePanel::open_layout_picker(bool adding) {
-    // A backdrop tap or Escape closes the dialog without a callback; the
-    // reference clears when it is deleted, and only an open one is on top.
-    if (layout_picker_ && Modal::get_top() == layout_picker_.get()) {
-        return;
-    }
     // Replacing works on the edit session's page; adding, from either mode, on
     // the page in view, whose grid the new page shares.
     if (!adding && !grid_edit_mode_.is_active()) {
         return;
     }
-    layout_picker_page_ =
+    // One picker at a time: the open one keeps its page and its mode.
+    auto& picker = helix::ui::get_home_layout_picker_overlay();
+    if (picker.is_visible()) {
+        return;
+    }
+    const int page_index =
         grid_edit_mode_.is_active() ? grid_edit_mode_.page_index() : active_page_index_;
     // A session resting on the next-page slot has no grid of its own: a page
     // added from there takes the last page's.
+    int picked_page = page_index;
     if (adding && !pages_.empty()) {
-        layout_picker_page_ = std::min(layout_picker_page_, static_cast<int>(pages_.size()) - 1);
+        picked_page = std::min(picked_page, static_cast<int>(pages_.size()) - 1);
     }
     auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
-    const auto page = static_cast<size_t>(layout_picker_page_);
+    const auto page = static_cast<size_t>(picked_page);
     int checked = -1;
     if (!adding && page < config.page_count() && config.page_is_unedited(page)) {
         const std::string current = config.page_template(page);
@@ -1514,6 +1593,18 @@ void HomePanel::open_layout_picker(bool adding) {
             }
         }
     }
+    helix::ui::HomeLayoutPickerOverlay::Handlers handlers;
+    handlers.build_maps = [this, picked_page](lv_obj_t* root) {
+        build_layout_maps(root, picked_page);
+    };
+    handlers.size_maps = [this, picked_page](lv_obj_t* root) {
+        size_layout_maps(root, picked_page);
+    };
+    handlers.on_chosen = [this](int choice) { on_layout_chosen(choice); };
+    if (!picker.prepare(std::move(handlers))) {
+        return;
+    }
+    layout_picker_page_ = picked_page;
     lv_subject_t* bp = theme_manager_get_breakpoint_subject();
     const UiBreakpoint breakpoint =
         bp ? as_breakpoint(lv_subject_get_int(bp)) : UiBreakpoint::Medium;
@@ -1524,29 +1615,23 @@ void HomePanel::open_layout_picker(bool adding) {
                                helix::PanelWidgetConfig::template_available("pro")
                            ? 1
                            : 0);
-    layout_picker_ = helix::ui::ComponentModal::show_owned("home_layout_picker_modal");
-    if (layout_picker_) {
-        fill_layout_maps(layout_picker_, static_cast<int>(page));
+    // Over an edit session the panel holds it on its page; a page added outside one just
+    // covers Home.
+    if (!grid_edit_mode_.open_held_page(picker)) {
+        picker.show(lv_screen_active());
     }
 }
 
-void HomePanel::fill_layout_maps(lv_obj_t* dialog, int page) {
+void HomePanel::build_layout_maps(lv_obj_t* root, int page) {
     const helix::GridDimensions grid = page_grid(page);
     if (grid.cols <= 0 || grid.rows <= 0 || grid.cols > helix::GridLayout::kMaxTracks ||
         grid.rows > helix::GridLayout::kMaxTracks) {
-        return;
-    }
-    lv_obj_t* container = pages_[static_cast<size_t>(page)].container;
-    const int page_w = lv_obj_get_width(container);
-    const int page_h = lv_obj_get_height(container);
-    if (page_w <= 0 || page_h <= 0) {
         return;
     }
     std::fill_n(layout_map_cols_.begin(), grid.cols, LV_GRID_FR(1));
     layout_map_cols_[static_cast<size_t>(grid.cols)] = LV_GRID_TEMPLATE_LAST;
     std::fill_n(layout_map_rows_.begin(), grid.rows, LV_GRID_FR(1));
     layout_map_rows_[static_cast<size_t>(grid.rows)] = LV_GRID_TEMPLATE_LAST;
-    lv_obj_update_layout(dialog);
 
     struct Card {
         const char* obj_name;
@@ -1558,14 +1643,11 @@ void HomePanel::fill_layout_maps(lv_obj_t* dialog, int page) {
                                       {"layout_card_empty", nullptr}};
     const auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
     for (const Card& card : kCards) {
-        lv_obj_t* card_obj = lv_obj_find_by_name(dialog, card.obj_name);
+        lv_obj_t* card_obj = lv_obj_find_by_name(root, card.obj_name);
         lv_obj_t* map = card_obj ? lv_obj_find_by_name(card_obj, "layout_map") : nullptr;
-        if (!map || lv_obj_is_hidden(card_obj)) {
+        if (!map) {
             continue;
         }
-        // DECLARATIVE_OK: measured layout; the map takes the page's proportions
-        // and the page's track grid, which only the live page knows.
-        lv_obj_set_height(map, lv_obj_get_content_width(map) * page_h / page_w);
         lv_obj_set_layout(map, LV_LAYOUT_GRID);
         lv_obj_set_grid_dsc_array(map, layout_map_cols_.data(), layout_map_rows_.data());
         if (!card.template_name) {
@@ -1585,16 +1667,30 @@ void HomePanel::fill_layout_maps(lv_obj_t* dialog, int page) {
     }
 }
 
-void HomePanel::close_layout_picker() {
-    lv_obj_t* dialog = layout_picker_.get();
-    layout_picker_ = nullptr;
-    if (dialog && Modal::get_top() == dialog) {
-        Modal::hide(dialog);
+void HomePanel::size_layout_maps(lv_obj_t* root, int page) {
+    if (page < 0 || static_cast<size_t>(page) >= pages_.size()) {
+        return;
+    }
+    lv_obj_t* container = pages_[static_cast<size_t>(page)].container;
+    const int page_w = container ? lv_obj_get_width(container) : 0;
+    const int page_h = container ? lv_obj_get_height(container) : 0;
+    if (page_w <= 0 || page_h <= 0) {
+        return;
+    }
+    for (const char* name :
+         {"layout_card_glance", "layout_card_balanced", "layout_card_pro", "layout_card_empty"}) {
+        lv_obj_t* card = lv_obj_find_by_name(root, name);
+        lv_obj_t* map = card ? lv_obj_find_by_name(card, "layout_map") : nullptr;
+        if (!map || lv_obj_is_hidden(card)) {
+            continue;
+        }
+        // DECLARATIVE_OK: measured layout; the map takes the page's proportions at the
+        // width its card has now, which only the live page and the live card know.
+        lv_obj_set_height(map, lv_obj_get_content_width(map) * page_h / page_w);
     }
 }
 
 void HomePanel::on_layout_chosen(int choice) {
-    close_layout_picker();
     if (choice < 0 || choice > kLayoutChoiceEmpty) {
         return;
     }
@@ -1648,8 +1744,6 @@ void HomePanel::apply_layout_template(int page, const std::string& name) {
 #else
 
 void HomePanel::open_layout_picker(bool /*adding*/) {}
-
-void HomePanel::close_layout_picker() {}
 
 void HomePanel::on_layout_chosen(int /*choice*/) {}
 

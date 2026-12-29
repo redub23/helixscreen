@@ -5,7 +5,9 @@
 #include "config.h"
 #include "display_backend.h"
 #include "helix_display_telemetry.h"
+#include "lvgl/src/indev/lv_indev_private.h" // pointer.act_obj has no getter outside dispatch
 #include "pointer_frame_hook.h"
+#include "touch_hold_gesture.h"
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
@@ -33,8 +35,8 @@ namespace {
 CalibrationContext* s_active_ctx = nullptr; // ACTIVE_INSTANCE_OK: indev callback context
 
 // Guards s_active_ctx and the diagnostics state behind it (pipeline, observed,
-// range_violation_reported, capture_active, transposed_guess_votes). The span
-// check has its own mutex in touch_calibration.cpp.
+// range_violation_reported, capture_active, transposed_guess_votes,
+// range_violation_votes). The span check has its own mutex in touch_calibration.cpp.
 //
 // Everything that writes those runs on the LVGL main thread, but a debug bundle
 // snapshots them from the collect worker (DebugBundleCollector::collect() runs on
@@ -64,8 +66,8 @@ void correct_transposed_guess(CalibrationContext& ctx, const TouchRangeSettings&
 }
 
 /// Fold one CHANGED raw digitizer reading into the observed extremes, correct a
-/// DisplaySize range the reading disproves, and otherwise raise telemetry the
-/// first time one of them proves the configured range wrong.
+/// DisplaySize range the reading disproves, and otherwise raise telemetry once
+/// several readings of one press prove the configured range wrong.
 ///
 /// Out-of-range is the only signal that fires telemetry. A compressed span is
 /// reported in the debug bundle and never judged here: a user who simply never
@@ -107,8 +109,9 @@ void note_raw_sample(CalibrationContext& ctx, int raw_x, int raw_y) {
             pipe.max_y = corrected.max_y;
             pipe.stored = corrected;
         } else if (!ctx.range_violation_reported) {
-            const TouchRangeViolation violation = touch_range_violation(ctx.observed, pipe);
-            if (!violation.any()) {
+            const TouchRangeViolation violation =
+                touch_range_violation(sample, pipe, kAbsRangeTolerance);
+            if (!violation.any() || ++ctx.range_violation_votes < kRangeViolationCorroboration) {
                 return;
             }
             ctx.range_violation_reported = true;
@@ -148,7 +151,33 @@ Point calibrate_panel_point(const CalibrationContext& ctx, Point panel_point) {
                                             ctx.screen_width, ctx.screen_height);
 }
 
+// The hold-to-recalibrate gesture (set_calibration_hold_handler). LVGL thread only.
+std::function<bool(lv_obj_t*, uint32_t)> s_hold_handler;
+TouchHoldGesture s_hold_gesture;
+
+/// Time this reading for the hold gesture. Runs ahead of LVGL's processing of it,
+/// so ending the press here keeps the release from reaching a widget as a click.
+void track_calibration_hold(lv_indev_t* indev, const lv_indev_data_t* data,
+                            const CalibrationContext& ctx) {
+    if (!s_hold_handler) {
+        return;
+    }
+    s_hold_gesture.set_screen(ctx.screen_width, ctx.screen_height);
+    // capture_active is written on this thread too, so it is read without the lock.
+    if (s_hold_gesture.feed(data->state == LV_INDEV_STATE_PRESSED, data->point.x, data->point.y,
+                            lv_tick_get(), ctx.capture_active) &&
+        s_hold_handler(indev->pointer.act_obj, indev->pr_timestamp)) {
+        lv_indev_wait_release(indev);
+    }
+}
+
 } // namespace
+
+void set_calibration_hold_handler(
+    std::function<bool(lv_obj_t* pressed, uint32_t press_start)> handler) {
+    s_hold_handler = std::move(handler);
+    s_hold_gesture = TouchHoldGesture{};
+}
 
 void calibrated_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
     CalibrationContext* ctx = s_active_ctx;
@@ -160,11 +189,13 @@ void calibrated_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
         ctx->original_read_cb(indev, data);
     }
 
-    // Corroboration against a DisplaySize range counts within one press. Only
-    // this thread writes the count, so the unlocked read cannot miss a vote.
-    if (data->state == LV_INDEV_STATE_RELEASED && ctx->transposed_guess_votes != 0) {
+    // Corroboration counts within one press. Only this thread writes the counts,
+    // so the unlocked read cannot miss a vote.
+    if (data->state == LV_INDEV_STATE_RELEASED &&
+        (ctx->transposed_guess_votes != 0 || ctx->range_violation_votes != 0)) {
         std::lock_guard<std::mutex> lock(s_diag_mutex);
         ctx->transposed_guess_votes = 0;
+        ctx->range_violation_votes = 0;
     }
 
     // Stash the pre-swap, pre-scale digitizer reading behind the coordinate we
@@ -193,6 +224,9 @@ void calibrated_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
             }
         }
     }
+
+    // The driver's point, ahead of the affine below.
+    track_calibration_hold(indev, data, *ctx);
 
     // Apply affine calibration if valid (for both PRESSED and RELEASED states)
     if (ctx->calibration.valid) {
@@ -256,6 +290,7 @@ void set_touch_configured_range(bool swap_axes, int min_x, int min_y, int max_x,
     // programmed.
     s_active_ctx->observed = TouchObservedExtremes{};
     s_active_ctx->range_violation_reported = false;
+    s_active_ctx->range_violation_votes = 0;
 }
 
 void set_touch_capture_active(bool active) {
@@ -352,11 +387,23 @@ void save_touch_range(const TouchRangeSettings& range) {
                  range.capture_rotation);
 }
 
-TouchCalibration load_touch_calibration() {
+TouchCalibration load_touch_calibration(const TouchRangeSettings& uncalibrated) {
     helix::Config* cfg = helix::Config::get_instance();
     TouchCalibration cal;
 
-    cal.valid = cfg->get<bool>("/input/calibration/valid", false);
+    // An affine saved beside an unusable range was solved over it, so neither
+    // applies. Both stay in the file until a new calibration replaces them.
+    const TouchRangeSettings stored = load_touch_range();
+    const bool unusable = stored.valid && !stored_touch_range_usable(stored, uncalibrated);
+    if (unusable) {
+        spdlog::warn("[TouchCal] Stored touch range X({}..{}) Y({}..{}) is out of the device's "
+                     "reach - ignoring it and asking for a new calibration",
+                     stored.min_x, stored.max_x, stored.min_y, stored.max_y);
+        cfg->set<bool>("/input/force_calibration", true);
+        cfg->save();
+    }
+
+    cal.valid = !unusable && cfg->get<bool>("/input/calibration/valid", false);
     // Every save writes the rotation key (touch_calibration_session.cpp#write_affine),
     // so a record without one states no basis. Zero reproduces what such a record did
     // when it was written - the matrix was handed panel-space points directly - and it
@@ -372,7 +419,7 @@ TouchCalibration load_touch_calibration() {
         // the range carries the whole mapping and the residual is an identity. The
         // platform default is a whole second mapping; composing it on top of a range
         // the user just measured would undo the calibration they ran (#1259, #1276).
-        if (load_touch_range().valid) {
+        if (stored.valid && !unusable) {
             spdlog::info("[TouchCal] Stored touch range in effect with no residual affine - "
                          "platform default not applied");
             return cal;

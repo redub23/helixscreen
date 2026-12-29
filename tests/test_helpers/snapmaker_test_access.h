@@ -9,8 +9,10 @@
 #include "filament_slot_override_store.h"
 #include "json_fwd.h"
 #include "print_start_inputs.h"
+#include "test_helpers/ams_job_test_access.h"
 #include "test_helpers/seeded_override.h"
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,13 +52,6 @@ class SnapmakerTestAccess {
         // wrote only this map would leave the lane reading empty.
         helix::test::file_override_as_lane_records(b, slot_index, ovr);
     }
-    /// Replace the stored record alone, leaving the lane as it was filed: the
-    /// shape of a record that moved on after the lane loaded it.
-    static void replace_override_record(AmsBackendSnapmaker& b, int slot_index,
-                                        const helix::ams::FilamentSlotOverride& ovr) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.overrides_[slot_index] = ovr;
-    }
     static std::optional<helix::ams::FilamentSlotOverride>
     get_override(const AmsBackendSnapmaker& b, int slot_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);
@@ -89,6 +84,19 @@ class SnapmakerTestAccess {
         slot->spool_name = "Linked Spool";
         return true;
     }
+    /// Put a lane pressure advance K on the live slot (global index).
+    static bool seed_live_pressure_advance(AmsBackendSnapmaker& b, int slot_index, float k) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        if (b.system_info_.units.empty())
+            return false;
+        SlotInfo* slot = b.system_info_.units[0].get_slot(slot_index);
+        if (!slot)
+            return false;
+        slot->pressure_advance = k;
+        slot->pressure_advance_nozzle_mm = 0.4f;
+        slot->pressure_advance_source = "user";
+        return true;
+    }
     static std::optional<std::string> last_rfid_uid(const AmsBackendSnapmaker& b, int slot_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.rfid_tracker_.baseline(slot_index);
@@ -103,6 +111,20 @@ class SnapmakerTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         for (auto& at : b.record_restore_sent_at_) {
             at -= AmsBackendSnapmaker::kRecordRestoreSettle;
+        }
+    }
+    /// The action on show began @p elapsed ago.
+    static void age_action(AmsBackendSnapmaker& b, std::chrono::minutes elapsed) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        AmsJobTestAccess::since(b.job_) = std::chrono::steady_clock::now() - elapsed;
+    }
+    /// End every wait for SpoolLink to state an edit, as wall time passing does.
+    static void expire_spool_edits(AmsBackendSnapmaker& b) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        for (auto& edit : b.spool_edit_) {
+            if (edit) {
+                edit->deadline = std::chrono::steady_clock::now();
+            }
         }
     }
     /// Forget the print state, as a reconnect's on_started() does.
@@ -141,17 +163,16 @@ class SnapmakerTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.batch_macro_object_ = std::move(object);
     }
-    /// Arm a batch plan exactly as do_filament_batch would, so the
+    /// Arm a batch plan exactly as a batch's job does, so the
     /// cursor-advance parse can be driven frame by frame; the mock client
     /// delivers a whole batch's frames in one drain.
     static void set_batch_plan(AmsBackendSnapmaker& b, std::vector<int> heads, bool load,
-                               std::string direction_label, std::string of_label,
-                               uint64_t dispatch_id = 0) {
+                               std::string direction_label, std::string of_label) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        b.batch_ = AmsBackendSnapmaker::BatchPlan{std::move(heads),    load,
+        b.batch_ = AmsBackendSnapmaker::BatchPlan{std::move(heads),   load,
                                                   /*cursor=*/0,
-                                                  /*active=*/true,     std::move(direction_label),
-                                                  std::move(of_label), dispatch_id};
+                                                  /*active=*/true,    std::move(direction_label),
+                                                  std::move(of_label)};
     }
     static void set_current_slot(AmsBackendSnapmaker& b, int slot_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);

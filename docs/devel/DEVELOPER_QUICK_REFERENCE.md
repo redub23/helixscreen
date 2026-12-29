@@ -298,7 +298,7 @@ Screen-responsive switch with semantic sizes:
 
 The preset tier comes from the narrow axis, `min(width, height)`, not the height.
 
-| Size | MICRO (≤272) | TINY/SMALL (273-460) | MEDIUM (461-550) | LARGE+ (>550) |
+| Size | MICRO (≤300) | TINY/SMALL (301-460) | MEDIUM (461-550) | LARGE+ (>550) |
 |------|--------------|----------------------|------------------|---------------|
 | `tiny` | 24×12px | 32×16px | 48×24px | 64×32px |
 | `small` | 32×16px | 40×20px | 64×32px | 88×40px |
@@ -539,7 +539,7 @@ auto data = helix::calibration::parse_shaper_csv("/tmp/calibration_data_x.csv", 
 // data.shaper_curves  - per-shaper filtered responses (name, freq, values)
 ```
 
-**Header:** `include/shaper_csv_parser.h` | **Tests:** `tests/unit/test_shaper_csv_parser.cpp`
+**Header:** `include/shaper_csv_parser.h` | **Tests:** `tests/unit/test_shaper_data.cpp`
 
 ---
 

@@ -138,13 +138,15 @@ class CameraStream {
     /**
      * @brief Configure stream URLs from printer state (the auto-pick).
      *
-     * resolve_from_printer("") for callers with no camera preference.
+     * resolve_from_printer(@p source); the default has no camera preference.
      *
+     * @param source Webcam name; empty = the auto-pick
      * @param[out] stream_url Resolved stream URL (empty if no webcam)
      * @param[out] snapshot_url Resolved snapshot URL (empty if no webcam)
      * @return true if at least one URL is available
      */
-    bool configure_from_printer(std::string& stream_url, std::string& snapshot_url);
+    bool configure_from_printer(std::string& stream_url, std::string& snapshot_url,
+                                const std::string& source = "");
 
     /**
      * @brief Copy pixels to LVGL BGR format with optional flip.
@@ -187,10 +189,10 @@ class CameraStream {
         bool flip_v = false;
     };
 
-    /// The transform a camera view's per-widget config (`rotation`, `flip_h`,
-    /// `flip_v`) asks of @p feed: the user's flips XOR Moonraker's own, so
-    /// toggling a flip Moonraker already applies undoes it.
-    static Transform transform_from_config(const nlohmann::json& config, const WebcamInfo& feed);
+    /// How every view of @p feed turns it: the camera's settings on
+    /// @p printer_id ("" = the active printer), see camera_view_settings.h.
+    /// Main thread.
+    static Transform transform_for(const WebcamInfo& feed, const std::string& printer_id = {});
 
     /// Decode one JPEG through the stream's own decoder (turbojpeg with
     /// decode-time scaling when available), apply @p t, and fit the result to
@@ -237,6 +239,51 @@ class CameraStream {
     static FetchMode choose_fetch_mode(const std::string& stream_url,
                                        const std::string& snapshot_url, bool http_client_has_tls);
 
+    /// Whether snapshots may be fetched at the fast pace. Slow is the default:
+    /// fast needs a view that follows the active printer (and that printer
+    /// proven idle) or a tile that proved its own printer idle, and every
+    /// source that has spoken must agree. Nothing opted in is slow.
+    static bool fast_pace(bool follows_active_printer, bool active_printer_idle, bool tile_reported,
+                          bool tile_idle);
+
+    /// Time between snapshot requests: 500 ms at the fast pace, 2000 ms otherwise.
+    /// A positive @p max_fps (the fastest rate any view wants) stretches it to
+    /// that rate.
+    static int snapshot_interval_ms(bool fast, int max_fps);
+
+    /// How long to wait, counted from the end of a snapshot that took @p fetch_ms,
+    /// before the next one. At the fast pace requests start @p interval_ms apart
+    /// and never overlap; a picture that took over half the interval waits at
+    /// least as long as it took. At the slow pace the gap is the full interval
+    /// after the picture ended.
+    static int snapshot_wait_ms(bool fast, int interval_ms, int fetch_ms);
+
+    /// Let this stream use the fast pace while the active printer is idle. Set
+    /// by views of the active printer's camera, before start().
+    void set_follow_active_printer(bool follow) {
+        follow_active_printer_.store(follow, std::memory_order_relaxed);
+    }
+    /// A tile watching another printer says whether it has proven that printer idle.
+    void set_tile_idle(bool idle) {
+        tile_reported_.store(true, std::memory_order_relaxed);
+        tile_idle_.store(idle, std::memory_order_relaxed);
+    }
+
+    /// The camera stopped answering, so the last picture is a stale one. A new
+    /// frame ends it before that frame is delivered.
+    bool is_feed_down() const {
+        return feed_down_.load(std::memory_order_relaxed);
+    }
+
+    /// True while frames come from snapshot polling (the first choice, or a
+    /// live stream that gave up), false for a live stream or before start().
+    bool is_polling_snapshots() const {
+        return polling_snapshots_.load(std::memory_order_relaxed);
+    }
+
+    /// The interval the poll loop uses right now for the printer's state.
+    int current_snapshot_interval_ms() const;
+
     void start(const std::string& stream_url, const std::string& snapshot_url,
                FrameCallback on_frame, ErrorCallback on_error = nullptr);
     void stop();
@@ -250,13 +297,16 @@ class CameraStream {
         return thread_detached_;
     }
 
-    /// When the stream gave up on MJPEG and began polling snapshots, if it has.
-    std::optional<std::chrono::steady_clock::time_point> snapshot_fallback_since() const {
-        const int64_t ns = fallback_since_ns_.load(std::memory_order_relaxed);
-        if (ns == 0) {
-            return std::nullopt;
+    /// How long snapshots have stood in for a failed stream, all outages added up.
+    std::chrono::steady_clock::duration snapshot_fallback_time() const {
+        const std::chrono::steady_clock::duration past{
+            fallback_total_.load(std::memory_order_relaxed)};
+        const auto since = fallback_since_.load(std::memory_order_relaxed);
+        if (since == 0) {
+            return past;
         }
-        return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(ns));
+        return past + (std::chrono::steady_clock::now().time_since_epoch() -
+                       std::chrono::steady_clock::duration(since));
     }
 
     /// Compute scaled decode dimensions for a given source size and target.
@@ -278,7 +328,14 @@ class CameraStream {
 
     int process_stream_data();
     void stream_thread_func();
-    void snapshot_poll_loop();
+    /// Polls until stopped. With @p standing_in for a stream that failed, also
+    /// returns true once the camera answers again after an outage and the
+    /// stream may be tried again, so the caller can go back to it.
+    bool snapshot_poll_loop(bool standing_in);
+    /// Waits @p delay in short steps; false when the stream was stopped.
+    bool wait_running(std::chrono::milliseconds delay) const;
+    /// Report the feed as down, once per outage.
+    void note_feed_down(const helix::LifetimeToken& token, const char* reason);
     void fetch_snapshot();
     void note_snapshot_failure(const helix::LifetimeToken& token);
     bool decode_jpeg(const uint8_t* data, size_t len);
@@ -356,8 +413,22 @@ class CameraStream {
     // can detect object destruction and bail out before touching members
     helix::AsyncLifetimeGuard lifetime_;
     std::atomic<bool> running_{false};
-    std::atomic<bool> got_stream_data_{false};  // Set by http_cb when data arrives
-    std::atomic<int64_t> fallback_since_ns_{0}; // steady_clock ns; 0 = never fell back
+    std::atomic<bool> got_stream_data_{false}; // Set by http_cb when data arrives
+    // steady_clock ticks: when the fallback under way began (0 = none), and the
+    // length of the finished ones.
+    std::atomic<std::chrono::steady_clock::rep> fallback_since_{0};
+    std::atomic<std::chrono::steady_clock::rep> fallback_total_{0};
+    std::atomic<bool> polling_snapshots_{false};
+    std::atomic<bool> feed_down_{false};
+    // Worker thread only: when the stream may be tried again after snapshots
+    // stood in for it, and the wait after the next try.
+    std::chrono::steady_clock::time_point last_rx_{}; // the stream's last bytes
+    std::chrono::steady_clock::time_point next_stream_try_{};
+    std::chrono::seconds stream_retry_gap_{kStreamRetryMin};
+    std::atomic<bool> follow_active_printer_{false};
+    std::atomic<bool> tile_reported_{false};
+    std::atomic<bool> tile_idle_{false};
+    bool fast_pace_now() const;
     int stream_fail_count_ = 0;
     int snapshot_fail_count_ = 0;  // consecutive; touched only by the worker thread
     bool thread_detached_ = false; // Set by stop() if thread join times out
@@ -365,15 +436,23 @@ class CameraStream {
     std::thread stream_thread_;
 
     static constexpr int kMaxStreamFailures = 3;
-    static constexpr int kSnapshotIntervalMs = 2000;
+    static constexpr int kIdleSnapshotIntervalMs = 500;
+    static constexpr int kBusySnapshotIntervalMs = 2000;
     static constexpr int kMaxSnapshotFailures = 3;
     static constexpr std::chrono::seconds kJoinTimeout{5};
+    /// Under kJoinTimeout: a connect to a powered-off host cannot be canceled.
+    static constexpr int kConnectTimeoutSec = 4;
     // A platform-TLS snapshot cannot be cancelled by stop(); its deadline stays
     // under the join wait so stop() never has to detach the worker for it.
     static constexpr int kPlatformSnapshotTimeoutSec = 4;
     static_assert(std::chrono::seconds(kPlatformSnapshotTimeoutSec) < kJoinTimeout);
     static constexpr int kStreamConnectTimeoutSec = 5; // Initial connection attempt
     static constexpr int kStreamTimeoutSec = 300;      // Active stream — reconnects on timeout
+    static constexpr int kSnapshotTimeoutSec = 10;
+    // A stream this long without a byte is dead; slow cameras send a frame every few seconds.
+    static constexpr int kStreamSilenceMs = 30000;
+    static constexpr std::chrono::seconds kStreamRetryMin{30};
+    static constexpr std::chrono::seconds kStreamRetryMax{600};
 
     // libturbojpeg runtime loading (dlopen) — nullptr if unavailable
     void* tj_lib_ = nullptr; // dlopen handle
@@ -400,11 +479,6 @@ class CameraStream {
 
 /// @p f turned by @p t; a copy of @p f when @p t turns nothing.
 CameraFrame transform_frame(const CameraFrame& f, const CameraStream::Transform& t);
-
-/// How a camera view turns @p cam: the camera widget's rotation and flips
-/// when it shows that camera, else Moonraker's own flips. Main thread.
-/// Defined in camera_frame.cpp, beside the widget config it reads.
-CameraStream::Transform camera_view_transform(const WebcamInfo& cam);
 
 } // namespace helix
 

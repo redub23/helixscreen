@@ -15,10 +15,10 @@ in [`SCREENSAVERS.md`](SCREENSAVERS.md). They are linked here, not copied.
 | File | Role |
 |------|------|
 | `scripts/perf-farm-check.sh` | Pre-release CPU gate across the physical farm: idle, mock print with animations on, mock print with animations off |
-| `scripts/perf-farm-scheduled.sh` | The same gate run unattended: a lock, a kept log per run, one JSON record per device per run in `~/.local/state/helix-perf-farm/results.jsonl`, and `--trend [device] [N]` |
-| `scripts/perf-farm/` | A systemd user timer for the scheduled run, not installed anywhere |
-| `config/perf_budgets.json` | Per-board budgets for that gate, with the calibration each budget came from |
-| `scripts/linux_perf_check.py`, `tests/perf/linux_baseline.json` | Nightly main-thread instruction counts of scripted mock scenarios and binary sizes, against a baseline |
+| `scripts/lib/perf_measure.sh` | The measuring itself: the phases, CPU sampling and memory reads |
+| `scripts/lab-farm-nightly.sh`, `scripts/lab-farm.sh --perf` | The same CPU phases, plus memory, every night on the lab printers, and `--trend [device] [N]` |
+| `config/perf_budgets.json` | Per-board CPU and memory budgets, with the calibration each CPU budget came from |
+| `scripts/runtime_cost.py`, `tests/perf/runtime_cost_limits.tsv`, `tests/perf/cost_probe.c` | The landing gate for memory, instructions and drawing on the mock printer, and the nightly's ceilings (§ "The landing gate") |
 | `scripts/screensaver-perf/` | Screensaver and Pi 3B measurement harness (see `SCREENSAVERS.md`) |
 | `scripts/telemetry-pull.sh`, `scripts/telemetry-analyze.py` | Field memory and frame-time data from opted-in installs |
 | `include/refresh_timing.h` | Main-loop sleep caps and the timer periods that change while the display sleeps |
@@ -38,14 +38,94 @@ invalidated areas after LVGL joins overlapping ones, so two invalidations of the
 region count once. In full render mode (the DRM backend when it rotates in software)
 LVGL redraws the whole screen for any change, so the figure equals frames per second.
 
-## Keeping perf farm results
+## Measuring motion
 
-`scripts/perf-farm-scheduled.sh` runs `perf-farm-check.sh` from the host that reaches the
-farm and keeps each device's samples, status, budgets and reported version, so a cost
-that creeps up across builds shows up in `perf-farm-scheduled.sh --trend`. It takes the
-same environment as the check. The timer in `scripts/perf-farm/` is written but not
-installed: each run stops a printer's screen service for a few minutes, so which printers
-run unattended, and at what hour, waits on prestonbrown/helixscreen#1910.
+`ctl motion start`, `ctl motion flick ...`, `ctl motion stop` report how evenly the screen moves
+and how late touch arrives (`src/remote/motion_probe.cpp`). Read the gaps between frames that
+*moved the content* (`drag_step_gap_ms`, `glide_step_gap_ms`), not the frame rate: a frame can be
+drawn with the list where it was. Gaps after steps of a pixel or less are left out of the glide
+figures, since content slower than that cannot move on every frame.
+
+On DRM boards with four or more cores the display redraws at the panel's rate while someone
+touches it, and touch is read as it arrives (`include/frame_pacing.h`). Settings list, 800x480,
+idle printer, mock mode, 2026-12-23. "Off" is `HELIX_TOUCH_REFR_PERIOD_MS=0`:
+
+| | Pi 4 off | Pi 4 on (16 ms) | CB1 off | CB1 on (14 ms) |
+|---|---:|---:|---:|---:|
+| Drag, list moves every, median / p95 ms | 33.3 / 36.5 | 16.7 / 17.0 | 33.3 / 36.8 | 14.6 / 15.1 |
+| Slow flick glide, median / p95 ms | 33.4 / 37.7 | 16.7 / 17.6 | 33.4 / 37.9 | 14.6 / 23.4 |
+| Fast flick glide, median / p95 ms | 33.5 / 67.5 | 16.7 / 17.9 | 33.4 / 67.2 | 14.6 / 16.7 |
+| Touch waits to be read, median ms | 16.6 | 4.7 | 17.0 | 4.0 |
+| Touch age when its frame is drawn, median ms | 16.6 | 9.1 | 13.2 | 9.5 |
+| CPU while dragging, % of a core | 13.4 | 17.2 | 10.7 | 24.6 |
+| Idle CPU, % of a core | 1.8-2.1 | 1.4-1.8 | 2.1-2.7 | 1.9-2.3 |
+| Idle main-loop wakes per second | 102-104 | 48 | 90-99 | 48 |
+
+A Centauri Carbon forced on (`HELIX_TOUCH_REFR_PERIOD_MS=16`) draws a scrolled frame in 9.7 ms of
+CPU at 480x272 and goes back to 33 ms after 64 scrolled frames (`include/frame_pacing.h#RenderBudget`).
+
+## Nightly measurements on the lab printers
+
+`lab-farm-nightly.sh` walks a build of main on each lab printer and, inside the same stop and
+restore, measures it on fresh mock instances (`lab-farm.sh --perf`). It adds about 3 minutes a
+device. `perf-farm-check.sh` stays the by-hand CPU check against installed releases.
+
+| Measured | When |
+|---|---|
+| `cpu_idle` | idle instance, after 30 s |
+| `rss_start`, `peak_start` | the same instance, after the CPU samples |
+| `rss_tour`, `peak_tour` | the same instance, after visiting the six main screens |
+| `cpu_print`, `rss_print`, `peak_print` | mock print, animations on, after its CPU samples |
+| `cpu_print_anim_off` | mock print, animations off |
+
+`rss` is `VmRSS` and `peak` is `VmHWM`, in kB. A print phase counts only while the instance
+reports `printing`. The mock print loads the payload's own `3DBenchy.gcode`, never a file on the
+printer, so the numbers move only with the build.
+
+A board with under 128 MB of memory gets no mock print until someone has watched one there: its
+record says so, and its print budgets are not checked. To measure one, watch the printer and run
+`LAB_PERF_MIN_PRINT_KB= lab-farm.sh --perf --devices <device>`; when memory holds, set
+`"mock_print": true` in its `lab` row. The CC1 has it (peak 23.7 MB, 35 MB still available); the
+AD5M is unwatched.
+
+Each night appends one record per device (`"kind": "perf"`) to `results.jsonl` in the nightly
+state directory, with one of these verdicts:
+
+- `IN-BUDGET`: every metric was measured and is inside its budget
+- `OVER-BUDGET`: posted on #1910 with the commits since that metric was last inside
+- `NOT-MEASURED`: a metric gave no sample; posted on #1910, and not a pass
+- `NO-BUDGET`: measured, but the row has no budget for something; not posted
+- `SKIPPED`: the printer was busy with its owner's print; not posted, no effect on the exit code
+
+The night's comment also carries a line when a device has gone 7 nights with no measurement
+(offline, claimed, quarantined, busy), and one, once, when it has five measured nights and still
+no memory budget.
+
+`lab-farm-nightly.sh --trend [device] [N]` prints the last N nights, memory in MB as
+resident/peak.
+
+**When a night is over budget.** The line on #1910 names the device, the metric and the commits
+since that metric was last inside.
+
+1. Run `--trend` for the device. A single bad night that is back the next one needs no change.
+2. If it stays over, find the commit in that range. Measure the candidates on that printer with
+   `lab-farm.sh --perf --devices <device> <commit>`, once the printer is free.
+3. Fix or revert the commit. If the cost is intended, raise the budget, with the approval line
+   below.
+
+**Setting a memory budget.** After at least five nights with numbers for a device, read them with
+`--trend`, take the highest of each metric, add 10 percent, and write it in kB into the row:
+
+```json
+"mem_budget_kb": {"rss_start": 0, "peak_start": 0, "rss_tour": 0, "peak_tour": 0,
+                  "rss_print": 0, "peak_print": 0}
+```
+
+A metric that swings more than 10 percent between nights of the same code needs its cause found
+before it gets a budget. When a number drops and stays down, lower the budget with it.
+
+Raising a budget needs a commit in the same batch saying `Perf-ceiling: approved by Preston,
+<reason>` (`scripts/perf_budget_gate.py`, run by the full quality sweep).
 
 ## Units and method
 
@@ -84,59 +164,96 @@ hidden flags). Symbolize the addresses with `nm -C build/mips/bin/helix-screen.d
 Never commit the block. On x86, gdb against the full debug binary takes many minutes to
 load; `gdb --readnever` and raw struct reads are the fast path.
 
-## The nightly instruction and size trend
+## The landing gate: memory, work and drawing
 
-`scripts/linux_perf_check.py` (#2217) watches the desktop build between farm runs. CPU percent
-needs a printer and moves by a point between identical runs; instructions retired by the
-main thread over a fixed window of a fixed scenario move by a few percent, so a nightly can
-read them. Each scenario is a fresh headless `--test` instance with its own config dir and
-socket, the AD5M preset at 800x480 and `--sim-speed 3`, checked to be on its screen before a
-30 s window is counted:
+`make land-gate`'s `runtime-cost` step (`scripts/runtime_cost.py`, #2464) keeps the app's cost
+from growing without anyone deciding to accept it. It runs the real app headless on the mock
+printer at 800x480, animations on, through one fixed script, and counts. Nothing in it is a
+wall-clock time.
 
-| Scenario | What runs |
+| Phase | What runs |
 |---|---|
-| `print-status` | `HELIX_MOCK_AUTO_PRINT=1` with 3DBenchy under a long overflowing name, on Print Status, animations off |
-| `print-status-anim` | the same, animations on, so the filename scroll and the print animations are in the count |
-| `home-idle` | no print, on Home, animations on |
+| `start` | launch to a settled home screen, 10 s |
+| `tour` | six panels and nine overlays opened from them, each opened and closed |
+| `tour_again` | the same again. The first tour fills caches, so what this one keeps is a leak |
+| `idle` | the home screen, 10 s |
+| `print_start` | a second app launched into a mock print at `--sim-speed 6`, 25 s: loading the file and its preview, heating, the first layers |
+| `print` | 20 s more on Print Status. The file name is longer than its label, so it scrolls: that and the print animations are most of what a print costs |
 
-Two counters. `perf` reads the hardware `instructions:u` counter of every thread through
-`perf_event_open`, at full speed; it needs a PMU the kernel exposes and
-`perf_event_paranoid` of 2 or less, which GitHub's hosted runners are not known to give.
-`callgrind` runs the app under valgrind with instrumentation off until the window, then
-counts it. A callgrind count is only comparable to a native one while the slowed process
-keeps up with the wall-clock work (the mock's 2 Hz simulation tick, LVGL's 33 ms refresh
-timer, animations), so every result records frames drawn and process CPU percent: frames
-well below the native count, or CPU near 100, mean the run fell behind and counted less work.
-Baselines are kept per counter, and a count is only judged against its own counter's.
+Per phase: memory in use at the end and at its peak, allocations, instructions on the main thread
+and on all others (LVGL draws on a thread of its own, so drawing is in the second), tenths of a
+screen flushed, frames drawn. Memory is counted by `tests/perf/cost_probe.c`, preloaded into the
+app, so no measuring code is in any build. LVGL allocates through malloc and is in the same number.
+Five copies of each app run side by side and the median counts. When most of them outlast a
+phase's time, the machine was too busy: the step fails as not measured and keeps nothing.
 
-Run to run, on a 32-thread desktop (2026-11-29, main-thread instructions per 30 s, three to
-five runs): `perf` print-status 277-283M, print-status-anim 997-1001M, home-idle 156-157M;
-`callgrind` print-status 268-271M, print-status-anim 1058-1088M, home-idle 130-144M. The
-callgrind runs drew the same frames as the native ones within about 5% at 8-22% of a core,
-so they kept up. Home under callgrind is bimodal: runs that drew 32 frames read 130M, runs
-that drew 37-39 read 141-144M, so its tolerance is wider. What still varies is anything paced
-by the wall clock rather than by work: the mock's simulation tick, LVGL's refresh timer, and
-where a periodic update falls relative to the window.
+**The limits** are `tests/perf/runtime_cost_limits.tsv`:
 
-Sizes are text+data as `size` counts them, read from the ELF section headers so a MIPS or
-ARM binary reads on any host: the native nightly binary, and in `release.yml` each
-platform's binary and release zip.
+- **Growth**, since the nearest commit of main measured on the same kind of machine with the same
+  compiler. Over the limit it fails, unless commits since then allow it: `Memory: +500 KB, <reason>`
+  (or `allocations`), `Speed: +200 M instructions, <reason>` (or `tenths of a screen`, `frames`). The
+  amounts add up per unit, any phase may use them, and growth above their sum still fails. The
+  failure prints the line to paste. With nothing to compare with, land-gate's table shows WARN.
+- **Ceilings**, one per number, 10% above what it was when set. No reason passes one, so growth
+  under the limit adds up to a stop. Only Preston raises or adds a row, in a commit with
+  `Memory-ceiling:` or `Speed-ceiling: approved by Preston, <reason>`. A loose row is reported
+  with the number to lower it to.
+- **`tour_again/kept_kb`**, the leak check, has only its ceiling: 64 KB, against 2 KB measured.
 
 ```bash
-scripts/linux_perf_check.py --binary build/bin/helix-screen --scenario print-status
-scripts/linux_perf_check.py --binary build/bin/helix-screen --scenario all --runs 3 \
-    --counter callgrind --size native=build/bin/helix-screen --out /tmp/perf.json
+scripts/runtime_cost.py why tour                          # which functions the phase's CPU time and
+                                                          # memory go to
+scripts/runtime_cost.py why tour --against ../x/build/bin/helix-screen   # only what it costs more
+scripts/runtime_cost.py measure                           # this tree's numbers, on this machine
+scripts/runtime_cost.py judge FILE                        # numbers from anywhere, against the ceilings
+scripts/runtime_cost.py trend                             # what each gated commit cost
 ```
 
-A debug build loads slowly under valgrind; `objcopy --strip-debug` a copy and pass
-`--root <tree>` so it still finds `ui_xml/` and `assets/`.
+**How well the numbers repeat.** The same program measured six times (2026-12-25), each number a
+median of five; the spread is largest minus smallest over the six. The test host is a 72-thread
+Xeon; the desktop had a load of 40 to 80 from other builds.
 
-**Updating a baseline.** `tests/perf/linux_baseline.json` holds one median per scenario and
-counter and one byte count per size target, with `tolerance_pct` for instructions and
-`tolerance_kb` for sizes. A change that costs more on purpose raises the number in the same
-commit and says why in the body. `"mode": "warn"` reports an overrun as a warning and exits
-0; `"enforce"` fails the nightly `perf-size` job naming the scenario. It is never part of a
-landing gate.
+| Number | Test host | Loaded desktop | Growth limit |
+|---|---:|---:|---:|
+| Memory in use | 0.0-0.2%, a print 1.5% | 0.0% | 2%, 400 KB |
+| Peak memory | 0.0-0.8%, `print` 1.5% | 0.0-0.2% | 3%, 400 KB |
+| Allocations | 0.0-2.2% | 0.1-3.2% | 6%, 2,000 |
+| Main-thread instructions | 0.2-4.4% | 0.4-3.6% | 8%, 25 M |
+| Other threads' instructions | 0.3-3.3% | 0.2-5.3% | 12%, 25 M |
+| the same, `idle` | 25%, 14 M | 24%, 14 M | |
+| the same, `print_start` | 12% | 0.2% | 20%, 25 M |
+| Flushed area | 1.0-3.7% | 0.9-5.3%, `start` 14% | 15%, 1 screen |
+| the same, `print_start` | 16% | 2.6% | 25%, 1 screen |
+| Frames drawn | 0.7-2.4%, `start` and `idle` 2-3 frames | 0.9-3.7%, `start` and `idle` 2 frames | 10%, 10 frames |
+| Resident memory | 0.6-6.6% | 0.4-2.0% | not judged |
+
+Both parts of a limit have to be passed. The second covers the small numbers, where one timer
+falling inside the window or outside it is a large share: `idle` lands 14 M instructions of
+periodic work in some windows and not in others. Single runs spread far wider than the medians
+(up to 40% on a small number), which is why there are five.
+
+What the script keeps out, because it is not the app's own cost:
+
+- **An empty cache of scaled printer pictures.** One print start nobody measures fills it first.
+  Without it the first draws race the job that fills it, and a print start's drawing lands 12% apart
+  on every host.
+- **Settings > Connection.** It reads the machine's socket list, a megabyte on a busy desktop.
+
+`print_start` stays the loosest phase: in two of the six test host measurements a launch into a print
+drew the printer's picture once more than in the others. `print`, the phase after it, holds.
+
+Hardware counters need `CAP_PERFMON` in a container, so `test-host-run.sh runtime-cost` starts one
+of its own from the test image. GitHub's runners expose no counter, so the nightly `perf` job measures the
+other rows and fails over a ceiling; growth is judged only where the counter is. Held to four CPUs,
+a runner's size, the test host repeats those rows as well as with all 72 threads (memory 0.0-0.1%).
+
+Counting instructions under valgrind on a hosted runner does not repeat well enough to judge. Over
+18 nightly runs, 2026-12-10 to 12-25, print status with animations off read anywhere from 205 to
+415 M main-thread instructions and moved back and forth between them; two runs of one commit were
+up to 5% apart.
+
+What it misses: x86-64 is not a printer's processor, the mock is not a printer's traffic, and a
+screen the tour does not open is not measured. `perf-farm-check.sh` covers the first two.
 
 ## CPU, measured
 
@@ -386,11 +503,13 @@ the installed 1.2.0-alpha.8 launcher, so its `MALLOC_ARENA_MAX` was still 2.
 - **Steady code is about 11 MB** because the idle loop touches about 3.4 MB of code spread
   across the binary, and fault-around maps each touched 64 kB window whole.
 
-### With hot-code ordering (trial, not in main)
+### With hot-code ordering (1.2)
 
-`feature/hot-code-grouping` links the code the idle screen uses next to each other, so the
-64 kB windows around each touched page hold mostly code that is needed. No release has it:
-quote the figures above for a shipped build.
+The armv7 (CC1, AD5M) and mips (K1, AD5X, Creator 5) builds link the code the idle screen uses
+next to each other, so the 64 kB windows around each touched page hold mostly code that is
+needed. 1.2.0-beta.2 is the first release with it and 1.1 does not have it: quote the figures
+above for 1.1. How it works, and the K1C and Creator 5 Pro figures: `BUILD_SYSTEM.md`
+§ "Hot-code ordering".
 
 Same CC1, same commit linked both ways, steady state as defined above:
 
@@ -404,7 +523,10 @@ Same CC1, same commit linked both ways, steady state as defined above:
   System `MemAvailable` was 29,248 kB.
 - **The first minutes after a start do not improve:** startup maps nearly all of the code
   either way.
-- **Not measured:** whether Klipper and Moonraker fault less, and the AD5M.
+- **On a Creator 5 Pro held at about 25 MB available**, Klipper went back to storage for its own
+  code half as often with the hot-code build (130 against 258 times an hour), and Moonraker 39%
+  less often.
+- **Not measured:** the AD5M, and Klipper's and Moonraker's faults on the CC1.
 
 **Other boards, read-only, as found:**
 
@@ -451,8 +573,8 @@ Z-Mod, 800x480. Idle on Home, no print. For each row: stop the UI, drop the page
   idle loop needs some of it resident (about 11 MB on the CC1, above).
 - **rc.3 after 3.7 days up** read 32.4 MB `VmRSS`, 10.0 MB anonymous: no growth over a fresh
   start.
-- **Hot-code ordering is not in either build.** Its list covers armv7 only, and this kernel
-  has no `/proc/<pid>/smaps` or `pagemap` to trace a MIPS one with.
+- **Hot-code ordering is not in either build.** Releases have it from 1.2.0-beta.2 on. With this
+  much memory free it changes nothing: the kernel reclaims no code.
 - The beta.1 runs had the HelixPrint plugin prompt open over Home, so they read slightly high.
 - **During a print** (a 1.2 development build, a four-color tool-changer print, sampled every
   20 s for 4.4 min of printing): `VmRSS` 45.5-45.7 MB, `MemAvailable` 133.6-133.9 MB, CPU 9.6%

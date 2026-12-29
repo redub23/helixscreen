@@ -41,10 +41,10 @@ The file is JSON. It holds two kinds of settings:
 
 ```json
 {
-  "config_version": 37,
+  "config_version": 38,
   "active_printer_id": "default",
   "dark_mode": true,
-  "brightness": 80,
+  "brightness": 100,
   "display": { "sleep_sec": 3600 },
   "input": { "scroll_limit": 10 },
   "printers": {

@@ -49,13 +49,25 @@ cover those. The end-user view is [docs/user/guide/calibration.md](../user/guide
 | `include/ams_tip_forming.h` | `ITipForming`: the capability a filament system offers for it (AFC: `src/printer/ams_backend_afc_tip_forming.cpp`) |
 | `include/tip_forming_runner.h`, `src/ui/calibration/tip_forming_runner.cpp` | `TipFormRunner`: applies the flow's actions, owns the tune's heat, publishes `tip_form_*` |
 | `include/ui_tip_forming_overlay.h`, `src/ui/calibration/ui_tip_forming_overlay.cpp`, `ui_xml/tip_forming_overlay.xml`, `src/ui/calibration/ui_tip_forming_sketch.cpp` | Calibration -> Tip Forming, with `<hotend_side_view>` and `<tip_shape_sketch>` |
+| `include/rotation_distance.h`, `src/calibration/rotation_distance.cpp` | Rotation distance: the drive as the config reports it, the measure-and-trim formula and its verdicts, the known-extruder table. No LVGL |
+| `include/rotation_distance_flow.h`, `src/calibration/rotation_distance_flow.cpp` | `rotation_distance::Flow`: events in, actions out |
+| `include/rotation_distance_runner.h`, `src/ui/calibration/rotation_distance_runner.cpp` | `RotationDistanceRunner`: applies the flow's actions, owns the heat and the save, publishes `rot_dist_*` |
+| `include/ui_rotation_distance_overlay.h`, `src/ui/calibration/ui_rotation_distance_overlay.cpp`, `ui_xml/rotation_distance_overlay.xml`, `src/ui/calibration/ui_rotation_distance_sketch.cpp` | Calibration -> Rotation distance |
+| `include/skew_ring.h`, `src/calibration/skew_ring.cpp` | Skew ring: the ring's geometry and the arithmetic from eight lengths to skew, shrinkage and wall offset. No LVGL |
+| `include/skew_ring_session.h`, `src/calibration/skew_ring_session.cpp` | The readings: which spot is next, the third reading, what to measure again. Stored as they are typed |
+| `include/toolpath_print.h`, `src/calibration/toolpath_print.cpp` | A shipped toolpath (`toolpath::Model`) adapted to this printer. No LVGL |
+| `include/toolpath_printer.h`, `src/ui/calibration/toolpath_printer.cpp` | `ToolpathPrinter`: the filament, the refusals, and one print from file to finish. The ring and the cube each own one |
+| `include/skew_ring_print.h`, `include/test_cube_print.h` | Which toolpaths the ring and the cube ship |
+| `include/ui_test_cube_overlay.h`, `src/ui/calibration/ui_test_cube_overlay.cpp`, `ui_xml/test_cube_overlay.xml` | Calibration -> Test cube; publishes `test_cube_*` |
+| `include/skew_save.h`, `src/calibration/skew_save.cpp` | The config edits that save or remove a skew, as a plan to show first. Macro reading, `MacroEdit` and `managed_by_firmware()` are `include/macro_edit.h`; the config reader and preview wording are `include/macro_edit_ui.h` |
+| `include/skew_ring_runner.h`, `src/ui/calibration/skew_ring_runner.cpp`, `src/ui/calibration/skew_save_runner.cpp` | The run and the save; publish `skew_ring_*` |
+| `src/ui/calibration/ui_skew_ring_overlay.cpp`, `ui_xml/skew_ring_overlay.xml`, `src/ui/calibration/ui_skew_ring_sketch.cpp` | Calibration -> Skew and shrinkage |
 
 Tests: `tests/unit/test_calibration_catalog.cpp` (`[calibration_catalog]`),
 `tests/unit/test_calibration_routines.cpp` (`[calibration_routines]`),
 `tests/unit/test_calibration_run.cpp` and `tests/unit/test_calibration_run_finish.cpp`
 (`[calibration_run]`), `tests/unit/test_calibration_history.cpp` (`[calibration_history]`,
-`[calibration_hub]`), `tests/unit/test_save_config_watch.cpp` (`[save_config]`),
-`tests/unit/test_save_config_policy.cpp` (`[save_config_policy]`),
+`[calibration_hub]`), `tests/unit/test_save_config.cpp` (`[save_config]`, `[save_config_policy]`),
 `tests/unit/test_pid_calibrate_collector.cpp` (`[pid_calibrate]`),
 `tests/unit/test_z_offset_calibration_send.cpp`, and the tip forming tuner's
 `tests/unit/test_tip_forming.cpp` (`[tip_forming]`), `test_tip_forming_flow.cpp`
@@ -96,10 +108,10 @@ constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
 | `belt_tension` | Belt tension | Recommended | the same |
 | `cutter` | Cutter position | Recommended | the same |
 | `probe_scan_calibration` | Probe scan calibration | Recommended | the same |
-| `z_offset` | Z offset | Recommended | a probe, the printer does not re-apply a Z offset per head, and the tool offset calibration does not already set the reference tool's Z |
+| `z_offset` | Z offset | Recommended | a probe, the offset would hold (`z_offset_cal_refused()`: not re-applied per head, not dropped by the firmware at the next print), and the tool offset calibration does not already set the reference tool's Z |
 | `heaters` | Heaters | Recommended | always |
 | `bed_mesh` | Bed mesh | Recommended | `HasBedMesh` |
-| `input_shaper` | Input shaper | Recommended | `HasAccelerometer` |
+| `input_shaper` | Input shaper | Recommended | `HasAccelerometer`; where `firmware_measures_shapers()`, the firmware offers the routine, and the step is a `StepKind::Firmware` one |
 | `pressure_advance` | Pressure advance | Optional | `HasPaCal` (a printer that measures pressure advance itself) |
 | `belt_compare` | Belt balance | Optional | an accelerometer and `SupportsBeltCompare` |
 | `bed_screws` | Bed screws | Optional | `HasScrewsTilt` |
@@ -107,8 +119,11 @@ constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
 | `vertical_artifact` | Vertical artifact compensation | OnRequest | `HasStepperResonanceCal` |
 | `pa_tuning` | Pressure advance tuning | OnRequest | always |
 | `first_layer_coach` | First-layer coach | OnRequest | always; the screen refuses to start without a reported Z offset or `[respond]` |
-| `vibration_check` | Vertical artifact check | OnRequest | `SupportsRippleCheck` |
+| `vibration_check` | Vertical artifact check | OnRequest | `SupportsRippleCheck` (never where `firmware_measures_shapers()`: its carriages change with the tool) |
 | `tip_forming` | Tip forming | OnRequest | the filament system forms tips the screen can tune |
+| `rotation_distance` | Rotation distance | OnRequest | the config gives the active extruder a `rotation_distance` |
+| `skew_ring` | Skew and shrinkage | Optional | a shipped ring fits the bed (`skew_ring_fits`) |
+| `test_cube` | Test cube | OnRequest | the cube fits the bed (`test_cube_fits`) |
 
 The "Shown when" column is `applies()` (`src/printer/calibration_catalog.cpp#applies`), which
 mirrors the capability conditions the Advanced panel's old calibration rows used.
@@ -124,8 +139,10 @@ adjusts each kept row for this printer:
 - **Z offset is absent** when the printer's firmware sets the nozzle height from its probe
   (`probe_sets_nozzle_height()`: Creality's PRTouch on the K1 and K2 series), or from a probe set
   up to touch the bed (`ProbeSensorManager::z_probe_sets_z_by_touch()`: a Cartographer with a touch
-  model, a Beacon with `home_method: contact`). Nothing is left to calibrate there, so neither the
-  Calibration screen nor the guided run offers it.
+  model, a Beacon with `home_method: contact`), or from a nozzle touch the firmware runs itself
+  (`touch_z::firmware_touch_sets_z()`: Jacobean's K2 `[prtouch]`, whose `PRTOUCH_HOME` sets Z at
+  every `START_PRINT` while a Cartographer does the scanning). Nothing is left to calibrate there,
+  so neither the Calibration screen nor the guided run offers it.
 - **A database tier replaces the default tier** for any step the printer's entry names.
 
 `CatalogInputs` is plain data so the catalog is testable without a printer.
@@ -208,8 +225,9 @@ runs any of it.
   `RoutineRow` per routine it runs. A row's `available` predicate reads only what the printer
   exposes (config sections, `gcode_macro` objects); its `variants` builds the ways the routine runs
   on this printer ("X belt", "Y belt"), each a list of `RoutineAction`s: `Gcode`,
-  `PositionedGcode`, `Prompt` (art, text, button) and `PowerCycle` (what the owner does, and
-  what the screen says once the printer is back). A `PositionedGcode` follows the firmware's
+  `PositionedGcode`, `Prompt` (art, text, button), `PowerCycle` (what the owner does, and
+  what the screen says once the printer is back) and `SaveConfig` (`SaveConfigWatch`: done once
+  Klipper is back from the restart). A `PositionedGcode` follows the firmware's
   own console reply (`firmware_reply_begins()`, Klipper's `// ` set aside): its `waits_reply`
   sends the command once more at once, since the owner positioned the machine beforehand; it is
   done only on its `done_reply`. Any `!!` line during a command, an unrelated reply or none
@@ -222,8 +240,20 @@ runs any of it.
 | Kalico K2 port | `motor_calibration` | per motor (X, Y; Z and Z1 with a `stepper_z1`): `M84`, the hands-on prompt (printhead to the middle, bed to the bottom), `MOTOR_CALIBRATE AXIS=<m>`, and the same again at once when the firmware answers "Calibration should be run with the printhead in the middle and the bed at the bottom."; done on "MOTOR_CALIBRATE: completed" |
 | | `extruder_calibration` | `MOTOR_CALIBRATE AXIS=E STAGE=encoder`, a power cycle, Continue, `MOTOR_CALIBRATE AXIS=E STAGE=offset` |
 | | `belt_tension` | `BELT_TENSION`, or `BELT_TENSION AXES=X` / `AXES=Y` |
-| | `cutter` | `CALIBRATE_CUT_POS` |
+| | `cutter` | `CALIBRATE_CUT_POS`; its bar follows the firmware's `Cut calibration: probing X=<x>` lines between `[box] pre_cut_cal_pos_x` and `check_cut_pos_x_min` (fallbacks -5.0 and -9.5), 100% on `Cut calibration complete` |
 | | `probe_scan_calibration` | mixed probe mode (`[prtouch]` and `[cartographer]`): `G28`, `PRTOUCH_SCAN_CALIBRATE` |
+| Sovol M1D | `input_shaper` | `_INPUT_SHAPER`, then `SaveConfig` |
+
+**The input shaper as a routine.** A provider with `measures_shapers` set has heads on separate
+carriages, each with its own accelerometer and saved shapers. The Input shaper panel's X/Y test and
+`[input_shaper]` save would mix them up, so `open_input_shaper_panel()` opens the routine there, the
+guided run leaves the step out, and without the routine there is no step.
+
+**Progress inside one command.** A `RoutineAction` may carry a `ProgressSource` (its console-line
+prefix, its done prefix, and the config keys holding the two ends of the range it counts across).
+`ScriptedStep` then reports `(finished actions + fraction of this one) / actions`, with the matched
+line as `StepProgress::detail`; the fraction never moves backward. An action with none, every other
+routine and any firmware row without one, counts finished actions only.
 
 **Running one.** Every routine tile on the Calibration screen calls `on_firmware_routine_clicked`
 with its step id. `CalibrationRoutineOverlay` shows the routine's intro (`calibration_intro`: what
@@ -318,6 +348,7 @@ starts from, is absent, so the tile falls back to its tier line.
 | `z_offset` | A Beacon proximity model's `model_offset`, else a Cartographer touch model's then scan model's `z_offset`, else the first probe-type section with a nonzero `z_offset`. Zero counts as untuned |
 | `heaters` | The `[extruder]` `control` when it is `pid`, `pid_v` or `mpc` ("PID", "MPC"). A vendor's shipped values count |
 | `bed_mesh` | A saved `[bed_mesh <name>]` profile, `default` preferred ("profile default") |
+| `probe_scan_calibration` | A saved `[cartographer scan_model <name>]`, `default` preferred ("model default"): what Jacobean's `PRTOUCH_SCAN_CALIBRATE` saves |
 | `input_shaper` | `shaper_type_<axis>` and `shaper_freq_<axis>` for each axis with a frequency above 0 ("X: MZV 36.7 · Y: EI 47.6") |
 
 **The fallback probe rule.** Jacobean's K2 firmware keeps a Creality `[prtouch]` section beside a
@@ -368,6 +399,9 @@ printer's Moonraker database, namespace `helix-screen`, key `calibration_history
 ```
 
 - `summary` is ready to show; `values` keeps the numbers for later steps to estimate from.
+- **A save writes only what changed**, as a dotted key (`calibration_history.steps.<id>`,
+  `calibration_history.resume`), so two screens do not drop each other's steps. It reads the
+  document first: a failed read or a document this version cannot read is left as it is.
 - **The guided run is the only writer.** `MoonrakerRunFinisher::record()` records each finished
   step once its Save all is known to have happened. A calibration run from its own screen does
   not record; its tile keeps showing the In-config value instead.
@@ -892,6 +926,69 @@ answer first, and only a save that lands is recorded. The nozzle is turned off a
 
 ---
 
+## Rotation Distance
+
+Calibration -> Rotation distance is Klipper's measure-and-trim procedure
+(Klipper's own Rotation Distance page), guided. The user marks hand-fed filament, types the
+caliper's reading from a fixed point to the mark, the printer extrudes, and the user types what
+is left. The new value is `old * actual / requested`.
+
+**Length.** 100 mm when the mark is at least 110 mm out. Nearer marks feed less, in 10 mm steps
+down to 50 mm at 60 mm (`extrude_length_for()`), so a slightly long result still leaves a mark. It
+goes out at 1 mm/s in 10 mm commands (less when
+`max_extrude_only_distance` is smaller), each with relative E and flow at 100% inside
+`SAVE_GCODE_STATE`. Stop acts between commands.
+
+**Which value it scales.** Klipper's status does not report `rotation_distance`, and
+`configfile.settings` keeps the startup value after a live change. The runner sends
+`SET_EXTRUDER_ROTATION_DISTANCE` without `DISTANCE` and reads the console answer
+(`parse_live_reply()`), falling back to the config.
+
+**When a save is live.** Klipper answers an unknown command with an info line, not an error, so a
+Klipper without `SET_EXTRUDER_ROTATION_DISTANCE` (before 2022-01-29) would seem to accept the save.
+Only an answer to the query above proves the command (`Flow::live_command_known()`). Without one
+the value is saved for the next restart, the screen says so, and it does not offer Run again:
+the old value still runs.
+
+**Verdicts** (`rotation_distance::evaluate()`):
+
+| Off by | Verdict | Offers |
+|--------|---------|--------|
+| up to 0.5% | Accurate | nothing to save: a caliper cannot tell |
+| up to 10% | Trim | Run again, or Save, live when the command is known, through `rules::rotation_distance()` |
+| more | GearSuspect | the known extruders that fit, or Run again. With no fit, or after "None of these", Save anyway (the distance alone, as for Trim) once a second pass lands within 5% of the first (`Flow::far_off_repeated()`): a mistyped distance looks the same as a wrong gear |
+| hardly moved | NoFeed | what to check |
+| mark went inside | MarkGone | a 20 mm pass, which only rules a gear error in or out |
+
+**Correcting a distance.** The result keeps both typed distances, and `Flow::correct_mark()` and
+`Flow::measured()` work it out again from a new one without another extrusion.
+
+**The drawing.** `<rotation_distance_sketch>` follows the stage: a caliper from the tube's rim to
+the mark, the strand moving while the printer feeds, and on the result the gap between where the
+mark stopped and where it should have. Klipper reports nothing while it extrudes, so the position
+comes from the time and the commanded speed (`Flow::extruding_mm()`), held at the end of each
+command until its reply. Its parts (strand, PTFE tube, caliper, shapes, text) are
+`include/illustration_kit.h`, for any drawn instruction. `HELIX_MOCK_EXTRUDE_REALTIME=1` makes the
+mock take as long as the printer does.
+
+**A wrong gear ratio.** The formula hides one behind an odd `rotation_distance`, so a result
+over 10% off is compared as filament per motor turn (`rotation_distance / gear_ratio`, scaled by
+what was measured) with `known_extruders()`. That number does not identify an extruder by itself
+(Clockwork 2 and Orbiter 2 are 2% apart), so the screen lists the fits and the user picks.
+Extruders geared as the config already says are left out. `rules::extruder_gearing()` writes
+`gear_ratio` and the measured `rotation_distance` together and restarts Klipper, and the screen
+asks for a second measurement.
+
+A new row in `known_extruders()` needs the maker's own published Klipper values, not a user's
+config.
+
+**What it refuses.** A job, a pending preheat, an extruder with no `rotation_distance`, and a
+lane seated in the toolhead (`AmsState::lane_seated()`): a filament system's filament cannot be
+marked and fed by hand. A tool change during the run ends it, since `G1 E` moves the active
+extruder.
+
+Each extruder section is measured on its own. The firmware (ESP32) build leaves the screen out.
+
 ## The First-Layer Coach
 
 Calibration -> First-layer coach (#1840) tunes the Z offset by eye and touch on a test
@@ -1023,6 +1120,9 @@ at once.
 - `./build/bin/helix-screen --test -vv`, then Advanced > Calibration, drives the screen and the
   run against the mock printer. `HELIX_MOCK_AMS=afc` adds the Tip forming tile: the mock rig
   serves `AFC/AFC.cfg` and `[AFC_form_tip]` as AFC ships them.
+- The mock's extruder is a Clockwork 2 (22.679, 50:10) and answers
+  `SET_EXTRUDER_ROTATION_DISTANCE`. The result follows the distances you type: 120 then 23 is a
+  trim, 120 then 42 is a gear mismatch with two fits.
 - `HELIX_MOCK_KALICO=1` makes the mock report Kalico: MPC heater control, and `SAVE_CONFIG
   RESTART=0` that writes without restarting
   ([MOCK_ENVIRONMENT_VARIABLES.md](MOCK_ENVIRONMENT_VARIABLES.md#helix_mock_kalico)).
@@ -1036,3 +1136,100 @@ at once.
   `[First-Layer Coach]`.
 - Screenshot recipes: `calibration`, `pid`, `input-shaper` and `zoffset` in
   `scripts/screenshot-recipes.sh`.
+
+---
+
+## Skew and Shrinkage
+
+Calibration -> Skew and shrinkage prints a flat ring, takes caliper readings and saves an XY
+skew. Skew belongs to the printer, shrinkage to the filament.
+
+**What is measured.** The ring has flats in four directions, 112 mm outside and 88 inside (92
+and 68 on small beds). Outsides grow with over-extrusion and insides shrink, so their mean is
+free of it, and half their difference is the wall offset. Skew is the difference of the two
+diagonals, with the sign of Klipper's `xy_skew`; shrinkage is common to all four. A scale error
+common to X and Y cannot be told from shrinkage: the belts are trusted. XZ, YZ and Z need an
+upright piece and are not measured.
+
+**Doubtful readings.** Two readings more than 0.10 mm apart ask for a third and the middle one
+counts. A length far from the expected one is refused with the likely reason (inches, wrong
+jaws, the other ring). A direction whose walls are odd, or four spots that contradict each
+other, are asked for once more; after that the result is marked uneven. Save is offered only
+for a skew clear of its uncertainty.
+
+**The print.** Shipped OrcaSlicer toolpaths for 0.4 and 0.6 mm nozzles, 1.75 mm filament, moved
+to the bed's center and given this printer's start macro, temperatures and limits. The markings change color once, near the top, so a filament
+system swaps once. The ring is printed with `SET_SKEW CLEAR=1`, sent again at each layer because
+a firmware's `RESUME` may load a profile, so its result is the whole skew and replaces the saved
+one. A printer that loads skew only when Klipper starts stays without it
+until the next restart; the start dialog says so.
+
+**Saving** (`skew_save::plan()`). A named profile, `helixscreen`, because a bare `SET_SKEW` has no
+name and AFC restores by name. The start macro loads it after everything that homes, levels or
+heats; the end and cancel macros clear it before they move. An end macro covers a cancel macro
+that calls it only when it carries the clear itself. Every edit is shown first, marked with
+`# HelixScreen skew correction`, and undone by Remove. A cancel macro in a read-only file
+(`mainsail.cfg`, `fluidd.cfg`), or one its firmware resets at updates (`managed_by_firmware()`),
+is left to the user, with the lines to add. Lines typed in by hand count as saved.
+
+**A firmware with skew macros of its own** gets no line. `kFirmwareProfiles` in
+`src/calibration/skew_save.cpp` has one row per firmware: the macro its start macro calls to load
+a profile, the one its end macro calls to clear it, and the profile's name. It counts only while
+the printer's macros still make those calls, themselves or through a print macro they wrap; a
+call that names another profile (`PROFILE=`) is the user's own correction and refuses the save. COSMOS (Centauri Carbon) is the one row, with
+`my_skew_profile`. With AFC nothing is saved there: AFC loads the last profile again by name, and
+the firmware's `SET_SKEW CLEAR=1` leaves the name in place. Remove sets `xy_skew` to 0 in a
+profile Klipper saved or the user typed in, since the firmware would go on loading it.
+Remove also writes `xy_skew: 0` when the SAVE_CONFIG block holds the profile without that option:
+Klipper drops an option from its block when printer.cfg sets it too, and does not start on a
+profile that lacks one.
+
+**Filament systems** answer through `ISkewSupport`, since correction bends cutter and bin strokes:
+
+| Answer | Who | What saving does |
+|---|---|---|
+| Corrects its own moves | CFS with an `extended_zone_transform` object and box `api_revision` 6 or higher | nothing more |
+| Turns skew off and on | AFC | sets `variable_disable_skew_correction: True`; the end and cancel lines load an all-zero `helixscreen_off` profile |
+| Needs a margin | Happy Hare's Blobifier, without a toolhead cutter | sets the margin from the measured skew, up to 0.5 mm |
+| Unknown | everything else | shows the result and saves nothing |
+
+Klipper reports a profile name after `SET_SKEW CLEAR=1` too, so the name alone does not say that
+correction is on. Not in the ESP32 image.
+
+## Test Cube
+
+Calibration -> Test cube prints the HelixScreen cube: 25.00 mm on every side, the ribbon mark on
+the front, the axis letters, and marks at 5, 10, 15 and 20 mm on the Z side. Two upright edges are
+sharp: the front left one shows pressure advance and stays clear of cuts and seams, and the back
+right one holds the seam (`SHARP`, `SEAM_OUT` in `model.py`). It measures nothing
+itself and changes no calibration: an XY skew the printer has loaded stays on, unlike for the ring.
+
+**The confirmation** is every test print's own, `confirm_test_print()` (`include/pa_tower_start.h`):
+whose commands the printer will follow (`test_print_source()`), then the clear bed. Settings ->
+Safety & Alerts -> Confirm test prints turns it off, and then only a print still on the bed asks. How a test print
+starts on each printer: `docs/devel/PRINTER_MANAGER.md` § "Test Print Commands".
+
+**Slice it yourself** shows a QR code for `docs/images/user/test-cube.stl` on main (`kModelLink`,
+`include/test_cube_print.h`), so moving the file breaks the code on every installed screen. It is
+the 0.4 mm cube from `model.py --small`, and 847 KB, and no package carries it. The ring has no such button: its
+print turns skew correction off, and a ring sliced elsewhere would be measured with it on.
+
+**The toolpaths.** `assets/test_cube/` has one per nozzle (0.2, 0.4, 0.6, 0.8 mm), sliced by
+`scripts/gen_test_cube_toolpaths.py` from `tools/test_cube/model.py`, whose ribbon and letters are
+sized to each nozzle's line. `tools/test_cube/preview.py` draws a toolpath at its real line width:
+look at it before shipping a new one. OrcaSlicer's output differs from run to run, so a
+regenerated file is never byte-identical. `model.py --parts` writes the cube as four parts for a
+multicolor print from a slicer; the screen prints one color.
+
+**The print** goes through `ToolpathPrinter`, as the ring's does. `helix_test_cube.gcode` is not a
+tuner print (`is_tuner_print()`), so the usual completion message shows, and the file stays on the
+printer for a reprint. The next cube replaces it. A finished cube is dated in the calibration
+history.
+
+A print file made from a toolpath lowers the acceleration limit and puts the printer's own back in
+its last lines. `ToolpathAccelLimit` (`include/toolpath_printer.h`) covers the prints that never
+get there: it follows every print of the cube's or the ring's file, whoever started it, and restores
+the limit when that print is cut short. It takes the limit only while no job runs, since homing and
+start macros lower it for themselves; without one it restores the configured `max_accel`.
+
+Not in the ESP32 image: its flash has no room for the toolpaths.

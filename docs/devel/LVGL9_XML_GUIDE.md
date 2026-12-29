@@ -964,7 +964,7 @@ its siblings. HelixScreen closes that gap in one place:
   `lv_label_get_text()` returns the shortened string, so read the source value
   (the subject or the string you set), not the label.
 
-Regression cover: `tests/unit/test_label_one_line.cpp`.
+Regression cover: `tests/unit/test_label_text_layout.cpp`.
 
 #### Where a label wraps, and `wrap_at_spaces`
 
@@ -989,9 +989,9 @@ with one, sets `wrap_at_spaces="true"`:
 - The label measures its height with the same rule it draws with, so a card
   sized to the text fits the lines shown.
 
-Regression cover: `tests/unit/test_label_wrap_at_spaces.cpp`.
+Regression cover: `tests/unit/test_label_text_layout.cpp`.
 
-Regression cover: `tests/unit/test_setting_row_description_wrap.cpp` asserts the
+Regression cover: `tests/unit/test_settings_rows.cpp` asserts the
 wrapped label is taller than one line and never wider than the row.
 
 #### Flex Alignment (Three Properties - You Need ALL THREE to Center!)
@@ -1243,6 +1243,8 @@ Both `text="@subject"` and `bind_text="subject"` produce identical reactive bind
 
 When bound to a subject, the button label updates automatically, and a deferred invalidation ensures the button background repaints correctly (avoids partial-redraw artifacts).
 
+**Acting on the first touch:** a touch on a list that is still gliding stops it and presses nothing. `first_touch="true"` makes the button take that touch as a press as well. Set it on every button inside scrolling content that stops the machine: stop, abort, cancel a print or an operation. Leave it off everything else, or a flick can press it. From C++, `lv_obj_set_first_touch()` does the same for any widget, and covers what is inside it.
+
 **Breakpoint-conditional attributes:**
 
 Two `ui_button` attributes react to the `ui_breakpoint` subject, for the two ways a
@@ -1282,7 +1284,7 @@ and a callback, never a width, height, radius or color (the gate refuses them).
 | `text_tag` | the translation key when it differs from the English `text` (otherwise implied from `text`) |
 | `icon`, `text` | at least one. Icon only: a circle, as wide as `#header_button_height` is tall. Text, with or without an icon: a pill |
 | `role` | `primary` (the screen's one main action: Save, Start, Probe, Apply), `neutral` (default: Refresh, settings, folder, Clear All), `danger` (a destructive action that does not confirm) |
-| `collapse` | `auto` (default): icon and text where the header has room, the icon alone on micro and tiny and in portrait below the large breakpoint. A text-only action keeps its text. `never` keeps the text everywhere |
+| `collapse` | `auto` (default): icon and text where the header has room, the icon alone on micro and tiny and in portrait below the large breakpoint. A text-only action keeps its text. `narrow`: the icon alone only in portrait below the medium breakpoint. `never` keeps the text everywhere |
 | `callback` | the clicked callback; an `event_cb` child instead also works, exactly one of the two: the gate fails an action with neither and warns on both |
 | `hidden` | the initial hidden flag, for a button its own binding reveals |
 
@@ -1317,7 +1319,7 @@ it never reaches the circle's edge. The per-breakpoint values of `#header_button
 | An element in `<header_bar-actions>` / `<overlay_panel-actions>` other than `<header_action>` or a `bind_*` acting on the slot | error |
 | A `header_action` child other than `bind_*` and `event_cb` | error |
 | An attribute outside `name`, `icon`, `text`, `text_tag`, `role`, `collapse`, `callback`, `hidden` | error |
-| A `role` other than `primary` / `neutral` / `danger`, a `collapse` other than `auto` / `never` | error |
+| A `role` other than `primary` / `neutral` / `danger`, a `collapse` other than `auto` / `never` / `narrow` | error |
 | Neither `icon` nor `text` | error |
 | Neither `callback=` nor an `event_cb` child (a button that does nothing) | error |
 | Both `callback=` and an `event_cb` child (one tap, two calls) | warning |
@@ -1452,9 +1454,15 @@ The widget is registered via `ui_markdown_init()` in `xml_registration.cpp`. Thi
 
 #### moves_machine
 
-`moves_machine="true"` on any widget that commands the toolhead or starts a print makes the XML engine bind its disabled state to `machine_motion_blocked` (`lib/helix-xml/src/xml/parsers/lv_xml_obj_parser.c`). That subject is `job_holds_machine` (a print owns the machine) or the spools-on-the-bed latch ([BED_DRYING.md](BED_DRYING.md)). The attribute composes with the widget's own `bind_state_*` children, and `tests/unit/test_job_holds_machine.cpp` keeps a census of every control that should carry it. Disabling is a courtesy; the send-layer gates are the guarantee.
+`moves_machine="true"` on any widget that commands the toolhead or starts a print makes the XML engine bind its disabled state to `machine_motion_blocked` (`lib/helix-xml/src/xml/parsers/lv_xml_obj_parser.c`). That subject is `job_holds_machine` (a print owns the machine), the spools-on-the-bed latch ([BED_DRYING.md](BED_DRYING.md)), or a firmware routine moving the machine by itself (`include/firmware_activity.h`). The attribute composes with the widget's own `bind_state_*` children, and `scripts/check_toolhead_census.py` keeps a census of every control that should carry it. Disabling is a courtesy; the send-layer gates are the guarantee.
 
-**Derived guards.** A control whose toolhead risk depends on what a tap would do *now* cannot carry `moves_machine`, which always applies. It binds a C++-published guard subject instead, `<bind_state_if_eq subject="<name>" state="disabled" ref_value="1"/>`, where the subject reads 1 only while `machine_motion_blocked` does and the tap would command the machine. The census counts such a binding as a guard only when it is listed, verbatim, in `kDerivedGuards`; each entry names the `TEST_CASE` that proves its subject and the exact controls (file and widget name) allowed to carry it. The census fails an entry whose proof is missing and the binding on any control the entry does not name, so a jog or home button cannot borrow it. The one entry today is `z_offset_save_motion_blocked` on the Save Z-Offset buttons ([MATERIAL_Z_OFFSET.md](MATERIAL_Z_OFFSET.md#which-material-a-save-writes)). The C++ action must still refuse the blocked case itself.
+**Jogs.** A move the user steers by hand (a jog, a typed coordinate) stays live on a paused print, so it binds `user_jog_blocked` instead: a print Preparing or Printing, the spools latch, or a firmware routine. The send side asks `helix::user_jog_allowed()` (`include/bed_plate_context.h`).
+
+**Derived guards.** A control whose toolhead risk depends on what a tap would do *now* cannot carry `moves_machine`, which always applies. It binds a C++-published guard subject instead, `<bind_state_if_eq subject="<name>" state="disabled" ref_value="1"/>`, where the subject reads 1 only while `machine_motion_blocked` does and the tap would command the machine. The census counts such a binding as a guard only when `DERIVED` in `scripts/check_toolhead_census.py` lists it, verbatim, with the exact controls (file and widget name) allowed to carry it, so a jog or home button cannot borrow it. The one entry today is `z_offset_save_motion_blocked` on the Save Z-Offset buttons ([MATERIAL_Z_OFFSET.md](MATERIAL_Z_OFFSET.md#which-material-a-save-writes)). The C++ action must still refuse the blocked case itself.
+
+#### Why a control is locked
+
+A tap on a disabled control shows a toast that says why. The words come from the subject its `bind_state_if*` or `moves_machine` binding is held by: `src/ui/ui_lock_reason.cpp` has one row per subject, in order of priority. A control bound to a subject in that table needs nothing more. For a new condition, add a row whose function checks the condition is true right now and returns the same words the handler refuses with. A subject with no row stays silent, which is right for an incomplete form or nothing to undo. A control disabled from C++ has no binding, so the nearest container with one speaks for it (the jog pad's wrapper does).
 
 #### key_nav_start
 
@@ -1523,7 +1531,7 @@ A card of settings rows under a `setting_group_header`. When every row in it is 
 HelixScreen has a responsive design token system with 7 breakpoints, semantic spacing, responsive fonts, and more. See the **[UI Contributor Guide](UI_CONTRIBUTOR_GUIDE.md)** for the complete reference - it covers breakpoints, spacing tokens, font tokens, component tokens, color system, and how to add new tokens.
 
 Quick summary for reference:
-- **Breakpoints** are selected from the narrow axis, `min(width, height)`, not the height: MICRO (≤272), TINY (273-390), SMALL (391-460), MEDIUM (461-550), LARGE (551-700), XLARGE (701-1000), XXLARGE (>1000)
+- **Breakpoints** are selected from the narrow axis, `min(width, height)`, not the height: MICRO (≤300), TINY (301-390), SMALL (391-460), MEDIUM (461-550), LARGE (551-700), XLARGE (701-1000), XXLARGE (>1000)
 - **Spacing:** `#space_xxs` through `#space_2xl` - always use tokens, never hardcoded pixels
 - **Fonts:** Use `<text_heading>`, `<text_body>`, `<text_small>`, `<text_xs>` components
 - **Colors:** Use `#token_name` in XML (e.g., `style_bg_color="#card_bg"`)
@@ -1737,7 +1745,7 @@ setting (`src/settings/display_settings_manager.cpp#init_subjects`); with animat
 off, every duration authored in XML runs as `0` - instant - no matter what the XML
 says. `HelixTestFixture` forces that preference off suite-wide
 (`tests/helix_test_fixture.cpp#reset_all`), so a test asserting on a transition's
-timing must turn it on explicitly, as `tests/unit/test_xml_transition_pref.cpp` does.
+timing must turn it on explicitly, as `tests/unit/test_xml_engine.cpp` does.
 This is the first thing to check when a transition "does nothing": it may be doing
 exactly what it was told, at `0ms`.
 

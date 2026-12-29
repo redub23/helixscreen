@@ -105,21 +105,6 @@ std::string normalize_color_list(const std::string& csv);
 /// trimmed and joined by one space. Empty only when both are blank.
 std::string new_filament_name(const std::string& product, const std::string& color_name);
 
-/// What to call @p filament to the user: its name, or for a record with none
-/// its material and @p color_name ("ABS Gray").
-std::string filament_display_name(const FilamentInfo& filament, const std::string& color_name);
-
-/// Of @p filaments not already an exact match, the one that is most likely the
-/// same product: a material that records as @p material (filament::slicer_material()
-/// of both sides, so a record filed as "ABS+" still counts as ABS) and the
-/// nearest colour within FilamentMapper's colour tolerance. nullptr when none
-/// is near enough. Offered to the user, never taken silently. The record
-/// @p exclude_id, the one the spool already points at, is never offered:
-/// taking it would leave the spool where it is and drop the edit.
-const FilamentInfo* find_similar_filament(const std::vector<FilamentInfo>& filaments,
-                                          const std::string& material, const std::string& color_hex,
-                                          int exclude_id = 0);
-
 /// The filament in @p filaments that is this catalog product: vendor
 /// @p vendor_id, and the same name and material (case-insensitive, trimmed)
 /// and the same set of colours in any order. A multi-colour product never
@@ -128,6 +113,23 @@ const FilamentInfo* find_similar_filament(const std::vector<FilamentInfo>& filam
 const FilamentInfo* find_catalog_filament(const std::vector<FilamentInfo>& filaments, int vendor_id,
                                           const std::string& name, const std::string& material,
                                           const std::string& colors);
+
+/// One Spoolman filament record of a catalog product, as a chip on the color page.
+struct ColorChoice {
+    int filament_id = 0;
+    std::string name; ///< what follows the product in the record's name ("Galaxy Black")
+    std::vector<uint32_t> colors; ///< one color, or two or more for a multi-color record
+    std::string mode;             ///< "gradient" / "coaxial" for several colors, else empty
+    bool translucent = false;     ///< the record's color carries a translucent alpha
+};
+
+/// The records in @p filaments that are colors of the product @p product: the vendor named
+/// @p vendor_name, the same material, and a name that is @p product followed by the color's
+/// own name (or exactly @p product). Case and spacing do not matter. A product no record is
+/// named for gets none: a record of another product is not its color. In record order.
+std::vector<ColorChoice> color_choices(const std::vector<FilamentInfo>& filaments,
+                                       const std::string& vendor_name, const std::string& product,
+                                       const std::string& material);
 
 } // namespace spoolman
 } // namespace helix

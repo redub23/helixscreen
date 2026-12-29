@@ -587,9 +587,16 @@ bool PanelWidgetConfig::is_unedited_default() const {
 }
 
 bool PanelWidgetConfig::has_pending_anchors() const {
-    return std::any_of(pages_.begin(), pages_.end(), [](const PageConfig& p) {
-        return p.dflt.present && p.dflt.signature.empty();
-    });
+    for (size_t i = 0; i < pages_.size(); ++i) {
+        if (page_is_pending(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PanelWidgetConfig::page_is_pending(size_t page_index) const {
+    return page_is_unedited(page_index) && pages_[page_index].dflt.signature.empty();
 }
 
 std::string PanelWidgetConfig::page_template(size_t page_index) const {
@@ -744,21 +751,6 @@ void PanelWidgetConfig::clear_legacy_units() {
     legacy_units_ = false;
     legacy_rows_ = 0;
     save();
-}
-
-void PanelWidgetConfig::reorder(size_t from_index, size_t to_index) {
-    auto& e = pages_[0].widgets;
-    if (from_index >= e.size() || to_index >= e.size()) {
-        return;
-    }
-    if (from_index == to_index) {
-        return;
-    }
-
-    // Extract element, then insert at new position
-    auto entry = std::move(e[from_index]);
-    e.erase(e.begin() + static_cast<ptrdiff_t>(from_index));
-    e.insert(e.begin() + static_cast<ptrdiff_t>(to_index), std::move(entry));
 }
 
 void PanelWidgetConfig::set_enabled(size_t index, bool enabled) {
@@ -1496,16 +1488,6 @@ bool PanelWidgetConfig::migrate_stuck_ams_filament_swap() {
     return mutated;
 }
 
-bool PanelWidgetConfig::is_grid_format() const {
-    for (const auto& page : pages_) {
-        if (std::any_of(page.widgets.begin(), page.widgets.end(),
-                        [](const PanelWidgetEntry& e) { return e.has_grid_position(); })) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::vector<PanelWidgetEntry> PanelWidgetConfig::build_default_grid_with_seed(
     int grid_cols, int grid_rows, std::string* signature, const std::string& template_name) const {
     const auto overlay = load_preset_overlay(config_.get_preset());
@@ -1746,13 +1728,12 @@ void PanelWidgetConfig::apply_pending_anchors(int grid_cols, int grid_rows) {
     // answer for this grid is whatever build_default_grid() says for it.
     int resolved = 0;
     for (size_t i = 0; i < pages_.size(); ++i) {
-        const PageDefault& d = pages_[i].dflt;
-        if (!d.present || !d.signature.empty()) {
+        if (!page_is_pending(i)) {
             continue;
         }
         std::string signature;
-        auto rebuilt =
-            build_default_grid_with_seed(grid_cols, grid_rows, &signature, d.template_name);
+        auto rebuilt = build_default_grid_with_seed(grid_cols, grid_rows, &signature,
+                                                    pages_[i].dflt.template_name);
         if (rebuilt.empty()) {
             continue;
         }

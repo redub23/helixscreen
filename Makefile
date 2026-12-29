@@ -372,6 +372,12 @@ endif
 ifeq ($(COVERAGE),1)
     OBJ_DIR ?= $(BUILD_DIR)/obj-cov
 endif
+ifeq ($(COVMAP),1)
+    OBJ_DIR ?= $(BUILD_DIR)/obj-covmap
+endif
+ifeq ($(MUTANTS),1)
+    OBJ_DIR ?= $(BUILD_DIR)/obj-mutants
+endif
 
 BIN_DIR ?= $(BUILD_DIR)/bin
 OBJ_DIR ?= $(BUILD_DIR)/obj
@@ -426,7 +432,7 @@ ifeq ($(ENABLE_OPENGLES),yes)
   endif
 endif
 # Exclude XML and expat sources from LVGL — those are now in lib/helix-xml
-LVGL_SRCS := $(filter-out $(wildcard $(LVGL_DIR)/src/xml/*.c $(LVGL_DIR)/src/xml/parsers/*.c $(LVGL_DIR)/src/libs/expat/*.c),$(shell find $(LVGL_DIR)/src -name "*.c" 2>/dev/null))
+LVGL_SRCS := $(filter-out $(wildcard $(LVGL_DIR)/src/xml/*.c $(LVGL_DIR)/src/xml/parsers/*.c $(LVGL_DIR)/src/libs/expat/*.c),$(sort $(shell find $(LVGL_DIR)/src -name "*.c" 2>/dev/null)))
 LVGL_OBJS := $(patsubst $(LVGL_DIR)/%.c,$(OBJ_DIR)/lvgl/%.o,$(LVGL_SRCS))
 
 # When OpenGL ES is enabled, the shader asset file uses C++11 raw string literals
@@ -464,6 +470,15 @@ MONOCYPHER_INC := -isystem $(MONOCYPHER_DIR)
 MONOCYPHER_SRCS := $(wildcard $(MONOCYPHER_DIR)/*.c)
 MONOCYPHER_OBJS := $(patsubst $(MONOCYPHER_DIR)/%.c,$(OBJ_DIR)/monocypher/%.o,$(MONOCYPHER_SRCS))
 
+# ML-DSA-87 (mldsa-native) and SLH-DSA-SHAKE-128f (slhdsa-c): the post-quantum signatures on
+# release manifests. Verify only; lib/mldsa-native/helix_mldsa_config.h sets ML-DSA's options.
+MLDSA_DIR := lib/mldsa-native/mldsa
+SLHDSA_DIR := lib/slhdsa-c
+PQ_CFLAGS := -DMLD_CONFIG_FILE='"mldsa-native/helix_mldsa_config.h"' -isystem lib
+PQ_SRCS := $(MLDSA_DIR)/mldsa_native.c \
+           $(addprefix $(SLHDSA_DIR)/,slh_dsa.c slh_shake.c sha3_api.c sha3_f1600.c)
+PQ_OBJS := $(addprefix $(OBJ_DIR)/pq/,$(notdir $(PQ_SRCS:.c=.o)))
+
 # libyuv (YUV scale + convert): only the timelapse player's YUV converter uses it,
 # and only the Android app and the unit tests build that (mk/tests.mk). The C
 # row functions are enough for tests, so no SIMD files and no inline assembly.
@@ -474,7 +489,7 @@ LIBYUV_OBJS := $(patsubst $(LIBYUV_DIR)/%.cc,$(OBJ_DIR)/libyuv/%.o,$(LIBYUV_SRCS
 LIBYUV_COMPILE = $(CXX) $(SUBMODULE_CXXFLAGS) -DLIBYUV_DISABLE_ASM $(1) $(LIBYUV_INC)
 
 # ThorVG sources (.cpp files for SVG support)
-THORVG_SRCS := $(shell find $(LVGL_DIR)/src/libs/thorvg -name "*.cpp" 2>/dev/null)
+THORVG_SRCS := $(sort $(shell find $(LVGL_DIR)/src/libs/thorvg -name "*.cpp" 2>/dev/null))
 THORVG_OBJS := $(patsubst $(LVGL_DIR)/%.cpp,$(OBJ_DIR)/lvgl/%.o,$(THORVG_SRCS))
 
 # cpp-terminal (modern TUI library)
@@ -990,8 +1005,7 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
         # No system library path: these toolchains are self-contained.
         # The unified MIPS build (mips/k1/ad5x) uses the ct-ng musl toolchain
         # and links fully static, so nothing resolves from a host or chroot at runtime.
-        # -latomic: Required for 64-bit atomics on 32-bit MIPS (std::atomic<int64_t>)
-        LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -latomic -ldl -lz -lm -lpthread
+        LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -ldl -lz -lm -lpthread
     else ifeq ($(PLATFORM_TARGET),k2)
         # K2 uses musl - fully static, no system library paths needed (same as K1)
         LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -ldl -lz -lm -lpthread
@@ -1015,6 +1029,12 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
         else
             LDFLAGS += -lssl -lcrypto
         endif
+    endif
+    # 32-bit MIPS has no 64-bit atomic instructions: std::atomic<int64_t> and OpenSSL's
+    # reference counts and counters call libatomic, a static archive that has to follow
+    # everything using it.
+    ifneq ($(filter mips k1 ad5x,$(PLATFORM_TARGET)),)
+        LDFLAGS += -latomic
     endif
     # Add target-specific linker flags (e.g., -lstdc++fs for GCC 8)
     LDFLAGS += $(TARGET_LDFLAGS)
@@ -1173,6 +1193,19 @@ ifeq ($(COVERAGE),1)
     CFLAGS += $(COVERAGE_FLAGS)
     CXXFLAGS += $(COVERAGE_FLAGS)
     LDFLAGS += --coverage
+endif
+
+# Per-case coverage, for scripts/test_covmap.py -- which app code each test case
+# reaches. Clang only. The allowlist limits the counters to src/, and
+# tests/unit/test_covmap_listener.cpp reads them between cases.
+ifeq ($(COVMAP),1)
+    CXXFLAGS += -DHELIX_COVMAP=1 -fsanitize-coverage=inline-8bit-counters,pc-table \
+        -fsanitize-coverage-allowlist=$(CURDIR)/scripts/covmap_allowlist.txt
+endif
+# The switchable breaks of scripts/mutant_switches.py, in a tree it rewrote. The
+# same listener records which of them each case reaches.
+ifeq ($(MUTANTS),1)
+    CXXFLAGS += -DHELIX_COVMAP=1 -DHELIX_MUTANTS=1 -include $(CURDIR)/tests/mutant_switch.h -w
 endif
 
 # Fast linker for host builds. helix-tests links 18 GB of objects into a 5 GB
@@ -1655,6 +1688,8 @@ PRINT_COMPILE_RULES := \
 	$(LV_MARKDOWN_DIR)/%.c=LV_MARKDOWN_COMPILE \
 	$(QUIRC_DIR)/%.c=QUIRC_COMPILE \
 	$(MONOCYPHER_DIR)/%.c=MONOCYPHER_COMPILE \
+	$(MLDSA_DIR)/%.c=PQ_COMPILE \
+	$(SLHDSA_DIR)/%.c=PQ_COMPILE \
 	$(LIBYUV_DIR)/%.cc=LIBYUV_COMPILE \
 	$(VTERM_DIR)/%.c=VTERM_COMPILE \
 	$(LUA_DIR)/%.c=LUA_COMPILE \
@@ -1747,6 +1782,9 @@ install: translation-packs
 	@if [ -d assets/images ]; then cp -a assets/images "$(DESTDIR)/opt/helixscreen/assets/"; fi
 	@if [ -d assets/sounds ]; then cp -a assets/sounds "$(DESTDIR)/opt/helixscreen/assets/"; fi
 	@if [ -d assets/config ]; then cp -a assets/config "$(DESTDIR)/opt/helixscreen/assets/"; fi
+	@# the shipped toolpaths of the skew ring and the test cube
+	@if [ -d assets/skew_ring ]; then cp -a assets/skew_ring "$(DESTDIR)/opt/helixscreen/assets/"; fi
+	@if [ -d assets/test_cube ]; then cp -a assets/test_cube "$(DESTDIR)/opt/helixscreen/assets/"; fi
 	@# filaments.json: unified filament catalog, loaded on demand by FilamentCatalog
 	@if [ -f assets/filaments.json ]; then cp -a assets/filaments.json "$(DESTDIR)/opt/helixscreen/assets/"; fi
 	@echo "  → assets/"

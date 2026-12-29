@@ -66,8 +66,16 @@ _remote_screen_firmware_serves() {
 # proxy_pass to port 7125 or to an upstream in the same file that points there.
 # The auth subrequest goes where that block already sends Moonraker traffic
 # (its /websocket proxy_pass first), else 127.0.0.1:7125. A block that already
-# carries the tag gets only the mount's trailing-slash redirect, if it lacks it.
+# carries the tag gets only what it lacks: the mount's trailing-slash redirect
+# and the auth subrequest's Host header.
 # With $1 "upgrade" (then the config is $2), untagged blocks are left alone.
+#
+# The auth subrequest forwards the browser's Host: Moonraker's trusted-client
+# check refuses a Host that is not one of its own names or addresses, and
+# nginx would otherwise send the upstream's name. Our line is the only Host line
+# the block may hold, so one added by hand gives way to it: nginx can send both,
+# Moonraker answers a request with two Host headers 400, and auth_request turns
+# that into a 500 for every browser.
 #
 # The redirect is relative ("screen/"): nginx's own redirect for the mount
 # without its slash names this server's scheme, host and root path, which sends
@@ -80,6 +88,7 @@ _remote_screen_filter() {
     fi
     awk -v tag="$NGINX_REMOTE_SCREEN_TAG" -v mount="$REMOTE_SCREEN_MOUNT" -v only_tagged="$only_tagged" '
         BEGIN {
+            depth = 0  # busybox awk compares a copy of an unset variable as a string
             bare = mount; sub(/\/$/, "", bare)
             leaf = bare; sub(/.*\//, "", leaf)
         }
@@ -110,6 +119,13 @@ _remote_screen_filter() {
             if (in_srv) {
                 if (index($0, tag)) tagged[n] = 1
                 if (index($0, "location = " bare " {")) redirected[n] = 1
+                if (index($0, "location = /helixscreen/screen-auth {")) in_auth = 1
+                else if (in_auth && l ~ /^[[:space:]]*}/) in_auth = 0
+                if (in_auth && !index($0, tag) && l ~ /^[[:space:]]*proxy_set_header[[:space:]]+Host[[:space:]]/) hand_host[FNR] = n
+                if (in_auth && index($0, tag)) {
+                    if (l ~ /proxy_set_header[[:space:]]+Host[[:space:]]/) auth_has_host[n] = 1
+                    if (l ~ /proxy_set_header[[:space:]]+X-Real-IP[[:space:]]/) { xr_line[n] = FNR; xr_indent[n] = $0; match(xr_indent[n], /^[[:space:]]*/); xr_indent[n] = substr(xr_indent[n], 1, RLENGTH) }
+                }
                 if (l ~ /^[[:space:]]*location[[:space:]]+(=[[:space:]]*)?\/websocket/) { ws[n] = 1; want_ws = 1 }
                 h = pp_host(l)
                 if (h != "") {
@@ -123,9 +139,11 @@ _remote_screen_filter() {
             next
         }
         FNR == 1 {
+            for (f in hand_host) if (!auth_has_host[hand_host[f]] && !xr_line[hand_host[f]]) delete hand_host[f]
             for (i = 1; i <= n; i++) {
                 if (!close_line[i]) continue
                 if (tagged[i]) {
+                    if (xr_line[i] && !auth_has_host[i]) host_at[xr_line[i]] = i
                     if (!redirected[i]) { ins_at[close_line[i]] = i; redirect_only[i] = 1 }
                     continue
                 }
@@ -144,6 +162,8 @@ _remote_screen_filter() {
                 ins_up[i] = target
             }
         }
+        FNR in hand_host { next }
+        FNR in host_at { print; print xr_indent[host_at[FNR]] "proxy_set_header Host $http_host;" " # " tag; next }
         FNR in ins_at {
             i = ins_at[FNR]; p = indent[i]; q = p "    "; c = " # " tag
             if (!redirect_only[i]) {
@@ -160,6 +180,7 @@ _remote_screen_filter() {
                 print q "proxy_pass_request_body off;" c
                 print q "proxy_set_header Content-Length \"\";" c
                 print q "proxy_set_header X-Real-IP $remote_addr;" c
+                print q "proxy_set_header Host $http_host;" c
                 print p "}" c
             }
             # Last, so an upgrade that adds only this line matches a fresh install.
@@ -249,8 +270,8 @@ EOF
 }
 
 # Bring a route an older installer added up to date (the relative trailing-slash
-# redirect). Best effort: a file nginx refuses is put back as it was, and the
-# route keeps working without the redirect.
+# redirect, the auth subrequest's Host header). Best effort: a file nginx refuses
+# is put back as it was, and the route keeps working as before.
 _remote_screen_upgrade_route() {
     local conf
     while IFS= read -r conf; do

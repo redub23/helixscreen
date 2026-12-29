@@ -19,6 +19,7 @@
 #include "filament_temperature_source.h"
 #include "hardware_setup_prompter.h"
 #include "hardware_validator.h"
+#include "lane_pa_applier.h"
 #include "nozzle_size.h"
 #include "power_device_state.h"
 #include "printer_calibration_state.h"
@@ -121,6 +122,9 @@ void telemetry_step(DiscoveryContext& ctx) {
 // now and whenever it changes.
 void spoolman_sync_step(DiscoveryContext& ctx) {
     spoolman_sync::attach(ctx.client, ctx.api.spoolman());
+    // The lane's own pressure advance applies where a lane starts feeding, with or without
+    // Spoolman.
+    helix::lane_pa::applier().attach();
 }
 
 // Start automatic update checks (15s initial delay, then every 24h).
@@ -147,9 +151,10 @@ void manual_probe_autoopen_step(DiscoveryContext& ctx) {
             lv_subject_get_int(ps.calibration_state().get_manual_probe_active_subject());
         spdlog::info("[Application] Checking manual_probe at startup: is_active={}", probe_active);
         if (probe_active == 1 && ps.profile_state().z_offset_cal_refused()) {
-            // Accepting there ends in an absolute offset on the mounted head.
+            // Accepting there ends in an offset the printer drops or mixes up between
+            // heads; the firmware's own calibration can be what is probing.
             spdlog::info("[Application] Manual probe active at startup, not opening Z-Offset "
-                         "Calibration: this printer applies each head's own Z offset at pickup");
+                         "Calibration: a calibrated offset would not hold on this printer");
             return;
         }
         if (probe_active == 1) {

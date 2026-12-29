@@ -179,15 +179,6 @@ std::vector<AfcExtruderInfo> parse_system_extruders(const nlohmann::json& extrud
         if (auto lanes = read_string_list(ext, "lanes")) {
             info.available_lanes = std::move(*lanes);
         }
-        if (auto v = ams::read_field<float>(ext, "tool_stn")) {
-            info.tool_stn = *v;
-        }
-        if (auto v = ams::read_field<float>(ext, "tool_stn_unload")) {
-            info.tool_stn_unload = *v;
-        }
-        if (auto v = ams::read_field<float>(ext, "tool_sensor_after_extruder")) {
-            info.tool_sensor_after_extruder = *v;
-        }
         out.push_back(std::move(info));
     }
     return out;
@@ -388,8 +379,8 @@ std::vector<LaneDataRecord> parse_lane_data(const nlohmann::json& lane_data) {
         }
         // HelixScreen's bypass spool record describes no lane of AFC's, though
         // its key can match one: AFC names lanes from 0 and the record sits at
-        // `lane1`.
-        if (ams::is_bypass_record(value)) {
+        // `lane1`. A firmware copy left by another filament system is no more so.
+        if (ams::is_bypass_record(value) || ams::is_firmware_copy(value)) {
             return;
         }
         LaneDataRecord r;
@@ -533,8 +524,7 @@ StateDelta parse_state(const nlohmann::json& afc) {
     d.maps = read_string_list(afc, "maps");
     // Virtual-tools firmware (#832) publishes this whatever the opt-in's value;
     // presence alone is the signal.
-    d.multiple_tool_mapping = json_util::has_member(afc, "multiple_tool_mapping");
-    d.multiple_tool_mapping_on = ams::read_field<bool>(afc, "multiple_tool_mapping");
+    d.multiple_tool_mapping = ams::read_field<bool>(afc, "multiple_tool_mapping");
     d.quiet_mode = ams::read_field<bool>(afc, "quiet_mode");
     d.led_state = ams::read_field<bool>(afc, "led_state");
 
@@ -653,6 +643,9 @@ ExtruderObjectDelta parse_extruder_object(const nlohmann::json& data) {
     d.status = ams::read_field<std::string>(data, "status");
     d.next_pickup = ams::read_field<bool>(data, "next_pickup");
     d.is_standalone = ams::read_field<bool>(data, "is_standalone");
+    d.tool_stn = ams::read_field<float>(data, "tool_stn");
+    d.tool_stn_unload = ams::read_field<float>(data, "tool_stn_unload");
+    d.tool_sensor_after_extruder = ams::read_field<float>(data, "tool_sensor_after_extruder");
     return d;
 }
 
@@ -956,6 +949,60 @@ StatusFrame parse_status_frame(const nlohmann::json& params) {
     });
     f.environment = parse_oams_environment(params);
     return f;
+}
+
+std::vector<LongMoveSpeed> parse_long_move_speeds(const nlohmann::json& settings) {
+    struct Section {
+        std::string type; // "afc", "afc_stepper", ...
+        std::string name;
+        std::string unit; // only a lane names one
+        float forward = -1.0f;
+        float reverse = -1.0f;
+    };
+    std::vector<Section> sections;
+    for (auto it = settings.begin(); it != settings.end(); ++it) {
+        const std::string key = text_io::to_lower(it.key());
+        if (key.rfind("afc", 0) != 0 || !it.value().is_object()) {
+            continue;
+        }
+        const size_t space = std::min(key.find(' '), key.size());
+        // A lane's place in its unit follows a colon: "Turtle_1:1".
+        const std::string unit = text_io::to_lower(
+            ams::read_field<std::string>(it.value(), "unit").value_or(std::string()));
+        sections.push_back(
+            {key.substr(0, space), key.substr(std::min(space + 1, key.size())),
+             unit.substr(0, unit.find(':')),
+             ams::read_field<float>(it.value(), "long_moves_speed").value_or(-1.0f),
+             ams::read_field<float>(it.value(), "rev_long_moves_speed_factor").value_or(-1.0f)});
+    }
+
+    std::vector<LongMoveSpeed> speeds;
+    for (const Section& lane : sections) {
+        if (lane.unit.empty()) {
+            continue;
+        }
+        float forward = lane.forward;
+        float reverse = lane.reverse;
+        const auto fall_back_to = [&](const Section& wider) {
+            forward = forward < 0.0f ? wider.forward : forward;
+            reverse = reverse < 0.0f ? wider.reverse : reverse;
+        };
+        for (const Section& unit : sections) {
+            if (unit.unit.empty() && unit.name == lane.unit) {
+                fall_back_to(unit);
+            }
+        }
+        for (const Section& machine : sections) {
+            if (machine.type == "afc" && machine.name.empty()) {
+                fall_back_to(machine);
+            }
+        }
+        if (forward > 0.0f && reverse >= 0.0f) {
+            speeds.push_back(
+                {lane.name, forward, std::clamp(reverse, kReverseFactorMin, kReverseFactorMax)});
+        }
+    }
+    return speeds;
 }
 
 } // namespace helix::afc

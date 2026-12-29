@@ -13,6 +13,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,8 +23,13 @@ namespace helix::lane_tags {
 /// The prefix of a tag reader's own Klipper object (`lane_tags <name>`).
 inline constexpr std::string_view kObjectPrefix = "lane_tags ";
 
-/// The key of `lane_status` a producer's own readers publish under.
-inline constexpr const char* kLaneStatusKey = "tags";
+/// The key of `lane_status` and of a reader object that holds its readers' tags
+/// (SPEC.md §2.4).
+inline constexpr const char* kTagsKey = "tags";
+
+/// The key of `lane_status` and of a reader object that says its publisher switches
+/// Moonraker's active spool (SPEC.md §6.3).
+inline constexpr const char* kSwitchesActiveSpoolKey = "switches_active_spool";
 
 /// One reader, `tags.readers.<name>`.
 struct Reader {
@@ -100,15 +106,14 @@ reader_objects(const std::vector<std::string>& printer_objects);
 
 /// Every source's tags, folded frame by frame.
 ///
-/// A source is `lane_status` (its `tags` key) or a `lane_tags <name>` object.
-/// Klipper sends each changed top-level field of an object whole: a frame's
-/// `lane_status.tags` replaces that source's tags, and a reader object's
-/// `readers`, `lanes` or `pending` replaces that part, a part it leaves out
-/// keeping its last value. Not thread-safe; the owner serializes access.
+/// A source is `lane_status` or a `lane_tags <name>` object; both hold their tags
+/// under `tags`. Klipper sends each changed top-level field of an object whole, so a
+/// frame's `tags` replaces that source's, and a frame without it keeps them. Not
+/// thread-safe; the owner serializes access.
 class Board {
   public:
     /// Fold one status frame (object name to changed fields). Returns true when
-    /// any source's parsed tags changed.
+    /// any source's parsed tags or switches_active_spool() changed.
     bool apply(const nlohmann::json& status);
 
     /// What the readers say of @p lane: the first source by name that has a tag
@@ -125,14 +130,30 @@ class Board {
         return parsed_;
     }
 
+    /// Whether any source last reported that it switches the active spool.
+    [[nodiscard]] bool switches_active_spool() const {
+        return !switchers_.empty();
+    }
+
+    /// Forget what a source said about switching the active spool when its object is
+    /// not among @p printer_objects. Returns true when switches_active_spool() changed.
+    bool retain_switchers(const std::vector<std::string>& printer_objects);
+
+    /// Forget a source whose object @p whole_status holds without the key. @p whole_status
+    /// must carry every subscribed field of each object it names: a changes-only frame, or
+    /// a snapshot stripped of newer fields, says nothing by leaving one out. Returns true
+    /// when switches_active_spool() changed.
+    bool drop_unstated_switchers(const nlohmann::json& whole_status);
+
     void clear();
 
   private:
-    /// Fold @p fields into @p source's tags: each of `readers`, `lanes` and
-    /// `pending` present replaces its part, and an absent one keeps it.
-    bool fold(const std::string& source, const nlohmann::json& fields);
+    /// Take @p source's switches_active_spool from @p fields. A frame without the key
+    /// keeps the last value; anything but a JSON true reads false.
+    void fold_switcher(const std::string& source, const nlohmann::json& fields);
 
     std::map<std::string, Tags> parsed_;
+    std::set<std::string> switchers_;
 };
 
 } // namespace helix::lane_tags

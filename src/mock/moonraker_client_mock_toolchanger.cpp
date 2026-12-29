@@ -114,7 +114,7 @@ void MoonrakerClientMock::Impl::seed_tool_lane_records() {
                     "T" + std::to_string(i), // DISPLAY_NUMBERING_OK: database key mirrors
                                              // the T<n> wire format, not a display label
                     json{{"lane", std::to_string(i)},
-                         {"spoolman_id", l.spoolman_id},
+                         {"spool_id", l.spoolman_id},
                          {"material", l.material},
                          {"brand", l.brand},
                          {"spool_name", l.spool_name},
@@ -376,5 +376,5 @@ double MoonrakerClientMock::Impl::tool_offset(int tool, helix::Axis axis) const 
             return axis_it->second;
         }
     }
-    return tool_offset_seed(tool, axis);
+    return is_mock_m1d() ? m1d_tool_offset(tool, axis) : tool_offset_seed(tool, axis);
 }

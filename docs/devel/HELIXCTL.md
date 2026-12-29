@@ -337,12 +337,13 @@ live breadcrumb of the navigation stack, e.g. `controls / motion_panel_0 > `.
 | `status` | Panel, connection state, and printer status in one response |
 | `navigate <panel>` | Go to a base panel, exactly as tapping its navbar button does — **pops any open overlay stack**, honours the connection/Klipper gating (a blocked panel is an error, not a silent no-op), and a second `navigate home` while already on Home resets the carousel |
 | `cd <container>` | Move the working directory — see below. **No UI side effect** |
-| `go_back`, `back` | Pop the current overlay |
+| `go_back`, `back` | Close the topmost open modal the way ESC does (its `on_dismiss` runs), and only when none is open pop the current overlay. The reply's `closed` says `modal` (with its component name), `overlay` or `nothing` |
 | `help`, `?` | Print the command list (same as `-h`/`--help`) |
 | `current`, `pwd` | Show the panel, overlay stack, and working directory |
 | `resolve <target>` | Print the absolute locator a target resolves to |
 | `list_panels` | List the registered base panels (the fixed `PanelId` set) |
-| `perf` | What the UI has cost since start: `frames` (drawn, `render_ms_mean`, `slow` over `slow_over_ms`, `flushed_screens`), `rss_kb`, `peak_rss_kb`, and `overlays`, slowest last open first, each with `opens`, `builds` (opens that built the widget tree), `last_ms`, `max_ms`, `mean_ms`. An open is timed from `OverlayBase::show()` to the end of the first frame drawn after its queued push. The debug bundle carries the same object as `ui_perf` |
+| `perf` | What the UI has cost since start: `frames` (drawn, `render_ms_mean`, `slow` over `slow_over_ms`, `flushed_screens`), `rss_kb`, `peak_rss_kb`, `images` (app-wide image `decodes` and `decode_ms`, the decoded-image cache's `cache_max_kb` and `cache_used_kb`, and the `top` most-decoded sources by file name), and `overlays`, slowest last open first, each with `opens`, `builds` (opens that built the widget tree), `last_ms`, `max_ms`, `mean_ms`. An open is timed from `OverlayBase::show()` to the end of the first frame drawn after its queued push. The debug bundle carries the same object as `ui_perf` |
+| `motion start`, `motion stop`, `motion flick <x> <y> <dx> <dy> [ms] [hz] [hold_ms] [press_ms]` | Measures how things move. `start` records until `stop`, which reports CPU and main-thread wakeups, the gaps between drawn frames (`frame_gap_ms`), the gaps between frames that moved scrolled content (`drag_step_gap_ms` under the finger, `glide_step_gap_ms` after it lifts), how long each touch waited to be read (`touch_read_delay_ms`), how old the newest touch was when its frame was drawn (`touch_age_at_frame_ms`), and what each flick glided (`throws`). `flick` plays a finger through a pointer device fed by a pipe, so events arrive at `hz` a second whatever the app is doing. PERFORMANCE.md § "Measuring motion" |
 | `wake`, `screensaver off` | Reset the idle timer / dismiss the screensaver |
 | `screensaver <name>` | Preview a saver by its stable registry name (`maze`, `flipclock`, `aqua`, `highfly`, ...) the way Test Screensaver does. The reply names what `runs` (a saver too heavy for the board runs its fallback), or says `started: false` when a saver is already up. `screensaver off`, in any case, is `wake` |
 
@@ -417,7 +418,8 @@ curl -s -X POST http://127.0.0.1:7130/rpc -d '{"jsonrpc":"2.0","id":1,
 | `click <target> [--force]` | Tap a widget: `short_clicked` then `clicked` (also toggles switches/checkboxes). A hold is `long_press` |
 | `set_value <target> <v> [--force]` | Set a value (slider, switch, dropdown, textarea) |
 | `scroll <target> [dx dy]` | Scroll a widget into view, or by a delta. Into view scrolls every scrollable ancestor, then fails naming the ancestor that still clips the widget if it is not visible |
-| `focus <target>` | Focus a widget through its input group. Fires the real `LV_EVENT_FOCUSED`, so a registered textarea raises the on-screen keyboard — `click` does not, and leaves it hidden. Fails if the widget is not in an input group |
+| `focus <target>` | Focus a widget through its input group. Fires the real `LV_EVENT_FOCUSED`, so a registered textarea raises the on-screen keyboard. A field that already has focus gets no second event; `click` raises the keyboard either way, without moving focus. Fails if the widget is not in an input group |
+| `text` | With no target, list every visible label on the current screen in reading order (top to bottom, then left to right); with a dialog open, only the dialog's labels, under a line naming it (`dialog` in `--json`): `y= x= "text" name path`, one per line; `--json` returns the same as a `labels` array. Hidden subtrees, empty labels and labels scrolled or clipped out of view are left out |
 | `text <target>` | Read a widget's text: `lv_label`, `lv_textarea`, or `lv_dropdown` (its selected option). Descends into a composite (e.g. a button wrapping a label) the same way `click` descends to a value-control. Raises rather than returning `""` if the widget has no text concept at all — an empty label and "not a text widget" are different facts |
 | `state <target>` | Read a widget's LVGL states and flags: `checked`/`disabled`/`focused`/`pressed` as booleans plus an active-`states` array, and `hidden`/`clickable`/`scrollable` under `flags`. Descends a composite row to its control, matching what `click`/`set_value` act on; when it descends, a `target` subobject carries the named widget's own `path` + `flags` (a hidden row's inner switch carries no flag of its own). A HIDDEN widget still resolves by name (only `ls` filters hidden subtrees), so `bind_flag_if` and `disabled=`-prop contracts are assertable here |
 | `set_text <target> <text>` | Overwrite a **label's** text. Resolves the target the same way `text` reads it, so a composite works. For labels the app sets imperatively — a value that comes from a backend field rather than a subject, so `set` cannot reach it (e.g. the AMS loading-error message). A label driven by `bind_text` is restored the next time its subject changes; set the subject instead when one exists |
@@ -443,7 +445,7 @@ input pipeline**, so gestures behave exactly as they do under a finger.
 | `release [x y]` | Lift it, at x,y if given, otherwise where it currently is |
 | `long_press <x> <y> [hold_ms]` | Press at x,y, hold past the long-press threshold, then release - the whole gesture inside one request |
 | `tap <x> <y>` | Press and release at x,y. `click <x> <y>` is the same command |
-| `key <name>...` | Press and release D-pad keys in order through the key navigator, as a TV remote does: `up`, `down`, `left`, `right`, `ok`, `back`, `backspace`, `tab`, `shift-tab`. Prints the focused widget's path and whether it is in edit mode |
+| `key <name>...` | Press and release D-pad keys in order through the key navigator, as a TV remote does: `up`, `down`, `left`, `right`, `ok`, `back`, `backspace`, `tab`, `shift-tab`. Prints the focused widget's path and whether it is in edit mode. `back` closes an open modal first (reply `closed: ["modal:<component>"]`), as `go_back` does |
 
 Each command returns only after LVGL has sampled the device twice, so sequences do
 not race the indev timer.
@@ -664,7 +666,7 @@ A **target** is one of:
 | name | `row_theme` | The widget of that name, searched inside the cwd |
 | indexed name | `toggle[1]` | The 2nd `toggle` in the cwd, in document order (0-based) |
 | glob | `'row_*'` | Every matching name — see below |
-| relative path | `row_theme/toggle` | Walked down from the cwd |
+| relative path | `row_theme/toggle` | Walked down from the cwd; failing that, the tail of a widget's path anywhere under the cwd (or the screen and top layer) |
 | absolute path | `@s/main/settings_list` | From the screen root, ignoring the cwd |
 
 Paths are written in **names**, not child indices: `s/main_content/settings_list/row_theme`
@@ -672,6 +674,15 @@ rather than `s/15/1/1/2`. Each segment is the widget's name where that name is
 unique among its siblings, `name[k]` where it is not, and a bare child index
 only where the widget has no name at all. The `@` on an absolute path is
 optional, since widget names never contain `/`.
+
+**A path's tail is enough.** A relative path that is not a chain of children from the
+cwd is read as the last segments of a widget's path, wherever it sits:
+`click 'product_column/28'` or `click 'brand_column/ams_edit_pick_row_1'` find rows in a
+scrolled list without the 8-segment absolute path. A segment is a name, `name[k]` or a
+child index. On-screen widgets win over hidden ones. Several fits is an error that lists
+their full paths (add a leading segment, or give the full path), and no fit lists the
+widgets sharing the last segment. `geom` prints each widget's resolved name and its
+real path segments, so what it reports can be typed back.
 
 Name segments are also the stable ones. Inserting a row above the target shifts
 every child index after it, but not a name — which matters because a locator is
@@ -703,7 +714,8 @@ widget. `navigate <widget>` therefore accepts the same glob, `name[n]` and
 resolved-name (`#` auto-indexed) forms as `click`. When a plain name matches
 more than one visible widget, `click` and
 `geom` list every match's path under `name_matches`; the reply's `path` (for
-`geom`, `resolved_path`) is the one acted on.
+`geom`, `resolved_path`) is the one acted on, and the CLI prints the matches as a
+warning on stderr so a wrong pick is never silent.
 
 **A sleeping display hides the whole screen.** While the display is asleep,
 dimmed under a screensaver or blanked, the active screen object itself is
@@ -871,6 +883,7 @@ reads the resolved value, so it shows which one is really in effect.
 |---------|---------|
 | `screenshot [path] [--target W] [--stable]` | Capture a screenshot. With no path, a timestamped `.bmp` in the runtime dir; a path ending in `.png` is encoded as PNG (in-app, via lodepng). `--target` crops to a named widget's bounds; `--stable` polls until the pixels stop changing before capturing. The response reports the file actually written under `path`, plus `w`/`h` and `stable_frames` |
 | `demo <name>` | Bring up a screen that can't be reached by navigation in mock mode |
+| `open <overlay> [arg]` | Open an overlay through the call its screen makes. `open spool-editor external` is the external spool's editor; `open spool-editor <lane>` an AMS lane's. An unknown name lists the valid ones |
 
 `demo` covers screens that only appear on a real printer event or configured
 state, constructed with representative sample data and the real lifecycle:
@@ -886,10 +899,10 @@ then `freeze`, holds it at a fixed point for a stable capture; the next `demo` c
 the mock's previous speed), `print-tune`, `ams`, `camera`,
 `ams-error-toast`, `volume-up` and `volume-down` (one press of a hardware volume key:
 the volume steps and the volume HUD shows, then fades and saves the level 1.5 s later),
-`type-mismatch-toast`, `type-mismatch-toast-model`, `type-mismatch-review`,
+`type-mismatch-toast`, `type-mismatch-toast-model`, `type-mismatch-review`, `type-mismatch-review-custom`,
 `action-prompt-worst`, `action-prompt-many`, `action-prompt-hex`, `action-prompt-zmod`,
-`action-prompt-afc-cal`, `recovery-fault-afc`, `recovery-fault-hh` (the filament fault
-dialog, with AFC's position diagram or all four of Happy Hare's recovery buttons),
+`action-prompt-afc-cal`, `recovery-fault-afc`, `recovery-fault-hh` (the filament
+fault: a dialog with AFC's position diagram, or a panel with all four of Happy Hare's recovery buttons),
 `recovery-fault-u1-load` (a U1 head's failed load during a print, worded from its fault code;
 `HELIX_MOCK_PRINTER=snapmaker_u1`),
 `recovery-fault-hh-flowguard` (a FlowGuard clog with its trip reason and Clog Settings;
@@ -903,6 +916,8 @@ the screen, opened on the hand-push step or on the extrusion question), `manual-
 manual load on the active nozzle, heating on the mock's heater, then the hand push).
 `spaghetti-detection` fetches its camera still from the mock's unreachable webcam, so set
 `HELIX_DEMO_SNAPSHOT_URL` to a JPEG URL to see the preview.
+`ui-hang` blocks the UI thread for 100 seconds while every other thread runs on, to try what a frozen
+screen still answers; `ctl` itself gets no answer until it ends.
 
 `action-prompt-many` raises a Klipper `action:prompt` carrying seven material
 presets, the case where the buttons cannot share one row and become a grid. The
@@ -923,7 +938,7 @@ through the session's `HardwareSetupPrompter`, for an AD5M Pro saved as stock an
 detected as its ForgeX variant (the longest base name a variant entry has).
 `type-mismatch-toast-model` shows the two-printers wording (K1 Max detected on an
 AD5M Pro), and `type-mismatch-review` raises the variant toast and opens its review
-modal. Detection never runs this check against a mock printer, so these are the only
+modal; `type-mismatch-review-custom` opens it for a printer saved as Custom/Other. Detection never runs this check against a mock printer, so these are the only
 way to see either.
 
 ### Diagnostics & lifecycle

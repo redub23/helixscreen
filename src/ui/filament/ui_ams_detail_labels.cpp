@@ -40,6 +40,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using helix::ui::ams_tray::s_tray;
@@ -87,12 +88,12 @@ bool same_key(const SpoolHeightCap& a, const SpoolHeightCap& b) {
  * scale the unit also grows back into room the path leaves.
  *
  * The loop: the panel lays the unit out at spool_for(); ams_detail_sync_lane_entry() measures
- * the path and asks fit_*(); a true answer makes the panel lay the unit's slots out again
- * (AmsPanel::create_slots(), AmsOverviewPanel::create_detail_slots()). It ends because each
- * answer moves toward a size that stays: without a view scale the cap only ever falls for one
- * row; with one, a size once seen too tall is never grown back to, a size the row draws a pixel
- * off counts as settled, and a settled row stays until its path no longer fits. The panel's
- * pass limit (kAmsDetailMaxRelayoutPasses) bounds it whatever the drawing does.
+ * the path and asks fit_*(); a true answer makes the panel lay the unit's slots out again at
+ * the new size (AmsPanel::resize_slots(), AmsOverviewPanel::resize_detail_slots()). It ends
+ * because each answer moves toward a size that stays: without a view scale the cap only ever
+ * falls for one row; with one, a size once seen too tall is never grown back to, a size the row
+ * draws a pixel off counts as settled, and a settled row stays until its path no longer fits.
+ * The panel's pass limit (kAmsDetailMaxRelayoutPasses) bounds it whatever the drawing does.
  *
  * Every size is kept for one key (unit, slot count, row width, screen): a new key starts over.
  */
@@ -398,6 +399,11 @@ void note_drawn_spool_size(int32_t size) {
     s_sizer.note_drawn(size);
 }
 
+void forget_layout_memory() {
+    s_sizer.reset();
+    s_tray.label_rows = {};
+}
+
 void set_layout_unit(int unit_index, lv_obj_t* view, bool path_art) {
     s_layout_unit = unit_index;
     s_layout_path_art = path_art;
@@ -482,16 +488,27 @@ int over_lane_label_rows(const helix::ui::WidgetRef slot_widgets[], int count,
     }
     const float row_w = (float)lv_obj_get_content_width(slot_area);
     const float start = (float)(layout.centering_offset + layout.slot_width / 2);
+    const float lo = -start, hi = row_w - start;
     const OverLaneLabelForm form =
-        over_lane_label_form(x, whole, base, one_word, shown, gap, -start, row_w - start);
+        over_lane_label_form(x, whole, base, one_word, shown, gap, lo, hi);
     for (int k = 0; k < shown; ++k) {
         lv_obj_t* slot = slot_widgets[lane_of[k]];
         if (form.short_form)
             whole[k] = base[k];
         need[k] = label_need(slot, form.short_form);
     }
-    return helix::ui::ams_over_lane_label_rows(x, whole, need, shown, gap, -start, row_w - start,
-                                               over_lane_label_max_rows(), form.pack);
+    const int rows = helix::ui::ams_over_lane_label_rows(x, whole, need, shown, gap, lo, hi,
+                                                         over_lane_label_max_rows(), form.pack);
+    // The remaining lines take only room the names leave them: no row more, no name shortened.
+    if (s_tray.remaining_w > 0) {
+        int32_t both[kAmsDetailMaxSlots];
+        for (int k = 0; k < shown; ++k)
+            both[k] = std::max(whole[k], s_tray.remaining_w);
+        if (form.short_form ||
+            !helix::ui::ams_over_lane_labels_fit(x, both, shown, gap, lo, hi, rows, form.pack))
+            s_tray.remaining_w = 0;
+    }
+    return rows;
 }
 
 /// How far below where a lane's tube leaves a drawn unit's bottom edge its sensor band stands:
@@ -809,7 +826,8 @@ int32_t reserved_labels_top(LabelRowMemory& memory, int unit, int lanes, int32_t
 /// characters, each clear of the ticks rising past it; the lanes' climate readings over their
 /// labels; and each label's tick straight down to its spool. Returns the highest top any of
 /// them reaches, INT32_MAX with none.
-int32_t place_unit_labels() {
+int32_t place_unit_labels_pass(bool& dropped_any) {
+    dropped_any = false;
     lv_obj_t* layer = s_tray.labels_layer;
     lv_obj_t* container = s_tray.container;
     if (!layer || !container)
@@ -845,8 +863,11 @@ int32_t place_unit_labels() {
             continue;
         shown_x[shown] = s_tray.label_x[i];
         s_tray.label_whole_w[i] = label_whole(slot, false);
-        text_w[shown] = s_tray.label_whole_w[i] + label_tag_room(slot);
-        base_w[shown] = label_whole(slot, true) + label_tag_room(slot);
+        // The remaining line under a name takes its room too.
+        text_w[shown] =
+            std::max(s_tray.label_whole_w[i] + label_tag_room(slot), s_tray.remaining_w);
+        base_w[shown] =
+            std::max(label_whole(slot, true) + label_tag_room(slot), s_tray.remaining_w);
         one_word = one_word && label_base_one_word(slot);
         lane_of[shown++] = i;
     }
@@ -885,7 +906,9 @@ int32_t place_unit_labels() {
         lv_obj_t* label = s_tray.slot[i] ? ui_ams_slot_get_material_label(s_tray.slot[i]) : nullptr;
         if (label && lv_obj_get_parent(label) == layer) {
             const lv_font_t* font = lv_obj_get_style_text_font(label, LV_PART_MAIN);
-            label_row_h = std::max(label_row_h, font ? lv_font_get_line_height(font) : 0);
+            label_row_h =
+                std::max(label_row_h, (font ? lv_font_get_line_height(font) : 0) +
+                                          lv_obj_get_style_pad_bottom(label, LV_PART_MAIN));
         }
     }
     for (int k = 0; k < shown && rows > 1 && !s_tray.art; ++k) {
@@ -903,8 +926,13 @@ int32_t place_unit_labels() {
             rows >= over_lane_label_max_rows() && span[k].left + span[k].right < need[k];
         // DECLARATIVE_OK: measured layout; a label shows only where it reads
         lv_obj_set_hidden(label, dropped);
-        if (dropped)
-            continue;
+        if (dropped) {
+            dropped_any = true;
+            // A multi-tool lane's badge stands alone where its label would, so the lane still
+            // says what feeds from it; the label is laid out as if shown to give it the place.
+            if (!ui_ams_slot_shows_multi_tool_badge(s_tray.slot[lane_of[k]]))
+                continue;
+        }
         // A centered label takes all the room either side allows evenly, so a longer name
         // that fits needs no new layout; a slid one keeps to its span.
         const bool centered = span[k].left == span[k].right;
@@ -1033,7 +1061,11 @@ int32_t place_unit_labels() {
             continue;
         ui_ams_slot_hide_leader(slot);
         lv_obj_t* label = ui_ams_slot_get_material_label(slot);
-        if (!label || lv_obj_get_parent(label) != layer || lv_obj_is_hidden(label))
+        if (!label || lv_obj_get_parent(label) != layer)
+            continue;
+        const bool alone = lv_obj_is_hidden(label) && s_tray.label_shown[i] &&
+                           ui_ams_slot_shows_multi_tool_badge(slot);
+        if (lv_obj_is_hidden(label) && !alone)
             continue;
         lv_area_t la;
         lv_obj_get_coords(label, &la);
@@ -1050,6 +1082,25 @@ int32_t place_unit_labels() {
                                         label_bottom, rows, label_row_h + reading_h));
 }
 
+/// place_unit_labels_pass() with each multi-tool lane's badge reading "T2 +2"; when a label
+/// is then left out for want of room, again with them reading "T2 +", which stands narrower.
+/// One-tool lanes' badges never change.
+int32_t place_unit_labels() {
+    bool dropped = false;
+    bool multi = false;
+    for (int i = 0; i < s_tray.lane_count; ++i)
+        multi = (s_tray.slot[i] && ui_ams_slot_set_tool_compact(s_tray.slot[i], false)) || multi;
+    int32_t top = place_unit_labels_pass(dropped);
+    if (multi && dropped) {
+        for (int i = 0; i < s_tray.lane_count; ++i) {
+            if (s_tray.slot[i])
+                ui_ams_slot_set_tool_compact(s_tray.slot[i], true);
+        }
+        top = place_unit_labels_pass(dropped);
+    }
+    return top;
+}
+
 /// Over the art each lane's tool badge stands just right of its label, off the drawing.
 void place_tool_badges() {
     const int32_t tool_inset = theme_manager_get_spacing("ams_slot_tool_badge_inset");
@@ -1062,6 +1113,23 @@ void place_tool_badges() {
         lv_obj_t* label = ui_ams_slot_get_material_label(slot);
         const bool beside = layer && label && !lv_obj_is_hidden(label) &&
                             lv_obj_get_parent(label) == layer && !lv_obj_is_hidden(tool);
+        if (!beside && layer && label && lv_obj_is_hidden(label) && s_tray.label_shown[i] &&
+            lv_obj_get_parent(label) == layer && !lv_obj_is_hidden(tool) &&
+            ui_ams_slot_shows_multi_tool_badge(slot)) {
+            // Its label left out for want of room: the badge stands over the lane's tick in
+            // the label's place.
+            ui_ams_slot_move_tool_badge_to_layer(slot, layer);
+            clear_translate(tool);
+            lv_obj_update_layout(tool);
+            lv_area_t la, layer_area;
+            lv_obj_get_coords(label, &la);
+            lv_obj_get_coords(layer, &layer_area);
+            const int32_t x = (la.x1 + la.x2) / 2 - lv_obj_get_width(tool) / 2;
+            const int32_t y = la.y2 - lv_obj_get_height(tool);
+            // DECLARATIVE_OK: measured layout; the badge takes its dropped label's place
+            lv_obj_set_pos(tool, x - layer_area.x1, y - layer_area.y1);
+            continue;
+        }
         if (!beside) {
             // In its default spot, the corner of the slot it belongs to; a tag already on the
             // labels layer takes that corner there.
@@ -1083,7 +1151,7 @@ void place_tool_badges() {
         clear_translate(tool);
         lv_obj_update_layout(tool);
         lv_area_t la, layer_area;
-        lv_obj_get_coords(label, &la);
+        lv_obj_get_content_coords(label, &la); // the name's line, not the remaining line under it
         lv_obj_get_coords(layer, &layer_area);
         const int32_t text_right = (la.x1 + la.x2) / 2 + shown_text_width(label) / 2;
         const int32_t x = std::min(text_right, la.x2) + 3;
@@ -1140,7 +1208,7 @@ bool s_relabel_queued = false;
 /// A lane's spool changed what it shows: its label comes or goes; on the art, its color and fill
 /// reach the drawing and its glow the marks. The labels are laid out on the next UI update,
 /// once the lane's label text, which the same backend update sets after its spool, is in.
-void unit_view_lane_changed(void* /*user*/) {
+static void queue_relabel() {
     if (!s_relabel_queued) {
         s_relabel_queued = true;
         helix::ui::queue_update("AmsDetail::relabel", [] {
@@ -1148,6 +1216,10 @@ void unit_view_lane_changed(void* /*user*/) {
             relabel_if_lanes_changed();
         });
     }
+}
+
+void unit_view_lane_changed(void* /*user*/) {
+    queue_relabel();
     if (!s_tray.art || !s_tray.art_obj)
         return;
     refresh_unit_view_art();

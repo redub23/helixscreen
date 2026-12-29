@@ -44,10 +44,14 @@ class SafetySettingsOverlay : public OverlayBase {
     }
 
     void register_callbacks() override;
+    void on_activate() override;
 };
 
 inline SafetySettingsOverlay& get_safety_settings_overlay() {
     return lazy_global<SafetySettingsOverlay>("SafetySettingsOverlay");
 }
+
+/// Show the connected printer's own default in "Confirm test prints" until the user has chosen.
+void apply_test_print_confirm_default();
 
 } // namespace helix::settings

@@ -66,7 +66,7 @@ void add_sub_time(FlipFace& face, const ClockTime& t, bool use_24h) {
 
 constexpr float kColonR = kFlipCardGeometry.stroke * 0.55f;
 /// Share of the screen the layout fills along its tighter axis; the rest is drift room.
-constexpr float FILL = 0.9f;
+constexpr float kFill = 0.9f;
 
 struct Metrics {
     int32_t glyph_w;
@@ -157,11 +157,11 @@ Arrangement arrange(int32_t w, int32_t h, const FlipShape& shape, const FlipShap
                                 : 0;
     const float tail = has_sub ? g.sub_gap + g.sub_scale * card_h : 0.0f;
     const float row_w = std::max(row_width(shape, card_w, g.card_gap, g.group_gap), sub_w);
-    const float row = std::min(FILL * static_cast<float>(w) / row_w,
-                               FILL * static_cast<float>(h) / (card_h + tail));
+    const float row = std::min(kFill * static_cast<float>(w) / row_w,
+                               kFill * static_cast<float>(h) / (card_h + tail));
     const float col_w = std::max(group_width(widest_group(shape), card_w, g.card_gap), sub_w);
-    const float col = std::min(FILL * static_cast<float>(w) / col_w,
-                               FILL * static_cast<float>(h) /
+    const float col = std::min(kFill * static_cast<float>(w) / col_w,
+                               kFill * static_cast<float>(h) /
                                    (groups * card_h + (groups - 1) * g.row_gap + tail));
     Arrangement a{};
     a.column = shape.group_count > 1 && col > row;
@@ -198,7 +198,7 @@ int32_t flip_row_card_px(int32_t w, int32_t h, const FlipShape& shape, const Car
     const float card_h = kStrokeDigitPathH + g.stroke + g.pad_top + g.pad_bottom;
     const float row_w = row_width(shape, card_w, g.card_gap, g.group_gap);
     const float row =
-        std::min(FILL * static_cast<float>(w) / row_w, FILL * static_cast<float>(h) / card_h);
+        std::min(kFill * static_cast<float>(w) / row_w, kFill * static_cast<float>(h) / card_h);
     const int32_t unit = std::max(1, static_cast<int32_t>(std::floor(row)));
     return metrics_for(unit, g).card_w;
 }
@@ -611,13 +611,38 @@ void FlipClockSim::step(uint32_t dt_ms, FrameTarget& frame, const FlipFace& face
             anim = still(card);
         } else {
             anim.target = card;
-            redraw = advance(i, dt_ms);
+            const CardAnim before = anim;
+            if (advance(i, dt_ms)) {
+                const DirtyRect part = changed_part(i, before);
+                const int32_t top = layout_.cards[i].y1;
+                draw_card(frame, i, part.y1 - top, part.y2 - top);
+                dirty.push_back(part);
+            }
         }
         if (redraw) {
             draw_card(frame, i);
             dirty.push_back(layout_.cards[i]);
         }
     }
+}
+
+DirtyRect FlipClockSim::changed_part(size_t i, const CardAnim& before) const {
+    const CardAnim& anim = anims_[i];
+    DirtyRect part = layout_.cards[i];
+    if (before.from != anim.from || before.to != anim.to ||
+        before.elapsed_ms >= before.duration_ms) {
+        return part;
+    }
+    // The flap, its edge and its shadow stay on one side of the split line, and the other half
+    // shows the same digits from frame to frame.
+    const bool was_top = before.elapsed_ms * 2 < before.duration_ms;
+    const bool is_top = flip_progress(i) < 0.5f;
+    if (was_top && is_top) {
+        part.y2 = part.y1 + layout_.row(i).split_top - 1;
+    } else if (!was_top && !is_top) {
+        part.y1 += layout_.row(i).split_bottom;
+    }
+    return part;
 }
 
 bool FlipClockSim::advance(size_t i, uint32_t dt_ms) {
@@ -720,20 +745,6 @@ void FlipClockSim::set_backdrop(Rgb backdrop, std::optional<Rgb> seen_on) {
     card_bottom_ = dark_gray ? kCardBottomOnDark : kCardBottom;
 }
 
-Rgb FlipClockSim::face_pixel(size_t i, const FlipCard& card, int32_t x, int32_t y) const {
-    const FlipRowMetrics& row = layout_.row(i);
-    if (y >= row.split_top && y < row.split_bottom) {
-        return kBackground;
-    }
-    const Rgb base = y < row.split_top ? card_top_ : card_bottom_;
-    if (card.digit == '\0') {
-        return base;
-    }
-    const StrokeGlyphSet& glyphs = i < layout_.card_count ? glyphs_ : sub_glyphs_;
-    const uint8_t cov = glyphs.at(card.digit, x - row.pad_x, y - row.pad_y);
-    return cov == 0 ? base : blend_cov(base, ink_, cov);
-}
-
 void FlipClockSim::draw_colons(FrameTarget& frame) const {
     PixelWriter writer(frame);
     for (size_t c = 0; c < layout_.colon_count; c++) {
@@ -764,7 +775,7 @@ void FlipClockSim::draw_colons(FrameTarget& frame) const {
     }
 }
 
-void FlipClockSim::draw_card(FrameTarget& frame, size_t i) const {
+void FlipClockSim::draw_card(FrameTarget& frame, size_t i, int32_t first, int32_t last) const {
     PixelWriter writer(frame);
     const DirtyRect& box = layout_.cards[i];
     const CardAnim& anim = anims_[i];
@@ -816,43 +827,143 @@ void FlipClockSim::draw_card(FrameTarget& frame, size_t i) const {
     const int32_t free_edge_y = p < 0.5f ? flap_y1 : flap_y2;
     const float shadow_reach = static_cast<float>(std::max<int32_t>(1, top_h));
 
-    for (int32_t y = 0; y < h; y++) {
-        const bool in_flap = flap_h > 0 && y >= flap_y1 && y <= flap_y2;
-        const bool in_edge = y >= edge_y1 && y <= edge_y2;
-        uint32_t shadow = 255;
-        if (tilt > 0.0f && !in_flap && !in_edge &&
-            (p < 0.5f ? y < row.split_top : y >= row.split_bottom)) {
-            const float near =
-                1.0f - std::min(1.0f, static_cast<float>(std::abs(y - free_edge_y)) / shadow_reach);
-            shadow = static_cast<uint32_t>(std::lround(255.0f * (1.0f - 0.45f * tilt * near)));
-        }
-        // The outer row of the band catches the most light.
-        const bool rim = in_edge && (p < 0.5f ? y == edge_y1 : y == edge_y2);
-        const Rgb edge_color = rim ? kFlapRim : kFlapEdge;
-        int32_t src_y = 0;
-        if (in_flap) {
-            src_y = p < 0.5f ? (y - flap_y1) * top_h / flap_h
-                             : row.split_bottom + (y - flap_y1) * bottom_h / flap_h;
-        }
-        // Behind the flap the top half already shows the new digits and the bottom half
-        // still the old ones.
-        const FlipCard& still = (moving && y >= row.split_top) ? anim.from : anim.to;
-        const FlipCard& flap_card = p < 0.5f ? anim.from : anim.to;
-        for (int32_t x = 0; x < w; x++) {
-            Rgb face = face_pixel(i, still, x, y);
-            if (shadow < 255) {
-                face = scale_rgb(face, shadow);
+    with_pixel_type(frame.format, [&](auto tag) {
+        using Px = decltype(tag);
+        const auto pack = [&frame](Rgb c) {
+            return static_cast<Px>(PixelWriter::pack(c, frame.format));
+        };
+        const int32_t r = row.corner;
+        // Coverage in the corner square, mirrored into the other three: corner_coverage() takes
+        // a square root, and every pixel of a corner row, edge band and flap asks for it.
+        constexpr int32_t kQuadMax = 64;
+        std::array<uint8_t, kQuadMax * kQuadMax> quad; // NOLINT: filled below for r x r
+        const bool tabled = r <= kQuadMax;
+        if (tabled) {
+            for (int32_t ey = 0; ey < r; ey++) {
+                for (int32_t ex = 0; ex < r; ex++) {
+                    quad[static_cast<size_t>(ey * r + ex)] = corner_coverage(i, ex, ey);
+                }
             }
-            Rgb c = blend_cov(backdrop_, face, corner_coverage(i, x, y));
-            if (in_edge) {
-                c = blend_cov(c, edge_color, corner_coverage(i, x, edge_corner_row));
-            } else if (in_flap) {
-                const Rgb flap = scale_rgb(face_pixel(i, flap_card, x, src_y), flap_shade);
-                c = blend_cov(c, flap, corner_coverage(i, x, src_y));
-            }
-            writer.put(box.x1 + x, box.y1 + y, c);
         }
-    }
+        const auto corner = [&](int32_t x, int32_t y) -> uint32_t {
+            if (x >= r && x <= w - r && y >= r && y <= h - r) {
+                return 255;
+            }
+            if (!tabled || r == 0) {
+                return corner_coverage(i, x, y);
+            }
+            const int32_t ex = std::min({x, w - 1 - x, r - 1});
+            const int32_t ey = std::min({y, h - 1 - y, r - 1});
+            return quad[static_cast<size_t>(ey * r + ex)];
+        };
+
+        // One card's face along a row: a flat colour, with the glyph's coverage over part of it.
+        struct FaceRow {
+            Rgb base;
+            const uint8_t* glyph = nullptr; // glyph_w bytes, from column pad_x
+        };
+        const StrokeGlyphSet& glyphs = i < layout_.card_count ? glyphs_ : sub_glyphs_;
+        const auto face_row = [&](const FlipCard& card, int32_t y) -> FaceRow {
+            if (y >= row.split_top && y < row.split_bottom) {
+                return {kBackground, nullptr};
+            }
+            FaceRow f{y < row.split_top ? card_top_ : card_bottom_, nullptr};
+            const int32_t gy = y - row.pad_y;
+            if (card.digit != '\0' && gy >= 0 && gy < glyphs.h) {
+                if (const uint8_t* cov = glyphs.coverage(card.digit)) {
+                    f.glyph = cov + static_cast<size_t>(gy) * glyphs.w;
+                }
+            }
+            return f;
+        };
+        const auto face_at = [&](const FaceRow& f, int32_t x) {
+            const int32_t gx = x - row.pad_x;
+            if (f.glyph == nullptr || gx < 0 || gx >= glyphs.w || f.glyph[gx] == 0) {
+                return f.base;
+            }
+            return f.glyph[gx] == 255 ? ink_ : blend_cov(f.base, ink_, f.glyph[gx]);
+        };
+
+        for (int32_t y = std::max<int32_t>(0, first); y <= std::min(last, h - 1); y++) {
+            const bool in_flap = flap_h > 0 && y >= flap_y1 && y <= flap_y2;
+            const bool in_edge = y >= edge_y1 && y <= edge_y2;
+            uint32_t shadow = 255;
+            if (tilt > 0.0f && !in_flap && !in_edge &&
+                (p < 0.5f ? y < row.split_top : y >= row.split_bottom)) {
+                const float near =
+                    1.0f -
+                    std::min(1.0f, static_cast<float>(std::abs(y - free_edge_y)) / shadow_reach);
+                shadow = static_cast<uint32_t>(std::lround(255.0f * (1.0f - 0.45f * tilt * near)));
+            }
+            // The outer row of the band catches the most light.
+            const bool rim = in_edge && (p < 0.5f ? y == edge_y1 : y == edge_y2);
+            const Rgb edge_color = rim ? kFlapRim : kFlapEdge;
+            int32_t src_y = 0;
+            if (in_flap) {
+                src_y = p < 0.5f ? (y - flap_y1) * top_h / flap_h
+                                 : row.split_bottom + (y - flap_y1) * bottom_h / flap_h;
+            }
+            // Behind the flap the top half already shows the new digits and the bottom half
+            // still the old ones.
+            const FlipCard& still_card = (moving && y >= row.split_top) ? anim.from : anim.to;
+            const FaceRow still = face_row(still_card, y);
+            const FaceRow flap =
+                in_flap ? face_row(p < 0.5f ? anim.from : anim.to, src_y) : FaceRow{};
+
+            // The colour the row shows at column x.
+            const auto pixel = [&](int32_t x) {
+                // What covers the whole pixel hides the face under it.
+                const uint32_t over =
+                    in_edge ? corner(x, edge_corner_row) : (in_flap ? corner(x, src_y) : 0);
+                if (over == 255) {
+                    return in_edge ? edge_color : scale_rgb(face_at(flap, x), flap_shade);
+                }
+                Rgb face = face_at(still, x);
+                if (shadow < 255) {
+                    face = scale_rgb(face, shadow);
+                }
+                const uint32_t card_cov = corner(x, y);
+                Rgb c = card_cov == 255 ? face : blend_cov(backdrop_, face, card_cov);
+                if (in_edge) {
+                    c = blend_cov(c, edge_color, over);
+                } else if (in_flap) {
+                    c = blend_cov(c, scale_rgb(face_at(flap, x), flap_shade), over);
+                }
+                return c;
+            };
+            Px* out = frame_row<Px>(frame, box.y1 + y) + box.x1;
+            // Columns r to w - r cover the card the same way, so one flat colour serves them
+            // everywhere but across the glyph.
+            const int32_t mid1 = std::min(r, w);
+            const int32_t mid2 = std::max(mid1, w - r + 1);
+            for (int32_t x = 0; x < mid1; x++) {
+                out[x] = pack(pixel(x));
+            }
+            for (int32_t x = mid2; x < w; x++) {
+                out[x] = pack(pixel(x));
+            }
+            // The glyph columns whose row shows: the flap's when it covers the face, else the
+            // face's. An edge band hides both.
+            const bool flap_covers =
+                in_flap && !in_edge && mid1 < mid2 && corner(mid1, src_y) == 255;
+            const bool edge_covers = in_edge && mid1 < mid2 && corner(mid1, edge_corner_row) == 255;
+            const FaceRow& shown = flap_covers ? flap : still;
+            int32_t g1 = mid1;
+            int32_t g2 = mid1;
+            if (!edge_covers && (shown.glyph != nullptr || (in_flap && !flap_covers))) {
+                g1 = std::clamp(row.pad_x, mid1, mid2);
+                g2 = std::clamp(row.pad_x + glyphs.w, g1, mid2);
+            }
+            if (mid1 < mid2) {
+                const Px flat = pack(pixel(mid2 - 1 >= g2 ? g2 : mid1));
+                std::fill(out + mid1, out + g1, flat);
+                std::fill(out + g2, out + mid2, flat);
+            }
+            for (int32_t x = g1; x < g2; x++) {
+                out[x] = pack(pixel(x));
+            }
+        }
+    });
 }
 
 } // namespace helix::ui

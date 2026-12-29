@@ -43,6 +43,16 @@ enum class DisplayBackendType {
 namespace helix {
 
 /**
+ * @brief Whether the startup logo may fade in on this backend
+ *
+ * fbdev draws a full-screen change strip by strip straight onto the visible
+ * framebuffer, so a fade shows bands of different brightness.
+ */
+constexpr bool splash_should_fade(DisplayBackendType type) {
+    return type != DisplayBackendType::FBDEV;
+}
+
+/**
  * @brief The display path HELIX_DISPLAY_BACKEND names
  *
  * `egl` is the DRM backend presenting through EGL/OpenGL ES rather than dumb
@@ -490,6 +500,15 @@ class DisplayBackend {
         (void)indev;
         (void)fd;
     }
+
+    /// The panel's refresh rate in millihertz, or 0 when the backend cannot tell.
+    virtual uint32_t panel_refresh_mhz() const {
+        return 0;
+    }
+
+    /// Sleeps until the last frame handed over is on the panel. A backend that does not
+    /// wait for the panel returns at once.
+    virtual void wait_frame_shown() {}
 
     /// Whether reopen_input_pointer() can ever bring a pointer back. DisplayManager
     /// arms its retry only on a backend that says yes.

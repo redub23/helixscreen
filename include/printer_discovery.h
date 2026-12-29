@@ -26,9 +26,11 @@
 #include "motor_ripple_types.h"
 #include "pa_tower_plan.h"
 #include "preprint_skip_wrappers.h"
+#include "rotation_distance.h"
 #include "signal_macro_names.h"
 
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -108,6 +110,10 @@ class PrinterDiscovery {
      * @param config JSON object from configfile.config response
      */
     void parse_config_keys(const nlohmann::json& config);
+
+    /// Read which commands Klipper extras registered from a printer.gcode.help
+    /// reply (the full JSON-RPC envelope).
+    void parse_gcode_help(const nlohmann::json& response);
 
     /**
      * @brief Derive the build volume from the configfile [stepper_*] sections
@@ -305,6 +311,11 @@ class PrinterDiscovery {
     /// the only evidence of it. What it means is helix::pacal's business.
     [[nodiscard]] bool has_pa_adjust() const {
         return has_pa_adjust_;
+    }
+
+    /// A `[skew_correction]` configfile section, which a printer may load at startup.
+    [[nodiscard]] bool has_skew_correction() const {
+        return has_skew_correction_;
     }
 
     /// Full Klipper object name of the pin_watch section (e.g. "pin_watch io"),
@@ -619,12 +630,15 @@ class PrinterDiscovery {
      * labelled as tool number i, so the list follows Klipper's numbering rather
      * than the names: `[tool Right]` numbered 0 comes before `[tool Left]`
      * numbered 1. @p toolchanger_status is the toolchanger object's status,
-     * whose tool_names are in tool-number order. Tools it does not list (no
+     * whose tool_names are in ASSIGNED tool-number order. Each tool takes its slot
+     * from its own number (configured_tool_numbers(), else the assigned number
+     * when below 1000), so a remapped changer keeps every head in its own
+     * slot. Tools it does not list (no
      * tool_number) follow in name order. A status with no tool_names leaves the
      * list as discovered.
      *
      * The same status's tool_numbers, paired with its tool_names, become
-     * tool_numbers(): Klipper's number for each tool, which can skip (T0 and T2
+     * tool_numbers(): Klipper's assigned number for each tool, which can skip (T0 and T2
      * only), so it is not always the tool's position.
      */
     void order_tools_by_number(const nlohmann::json& toolchanger_status);
@@ -771,6 +785,14 @@ class PrinterDiscovery {
      */
     void parse_pa_test_size(const nlohmann::json& settings);
 
+    /// Read every extruder section's rotation_distance, gear_ratio and
+    /// max_extrude_only_distance, replacing what was known.
+    void parse_extruder_drives(const nlohmann::json& settings);
+
+    /// The drive of config section @p extruder ("extruder1"), or nullptr when the config
+    /// gives it no rotation_distance.
+    [[nodiscard]] const rotation_distance::Drive* extruder_drive(const std::string& extruder) const;
+
     /// Record whether the config loads [respond], which echoes RESPOND lines
     /// into the G-code response stream (the First-Layer Coach's strip markers).
     void parse_respond(const nlohmann::json& settings);
@@ -876,6 +898,7 @@ class PrinterDiscovery {
     void parse_calibration_in_config(const nlohmann::json& settings) {
         calibration_in_config_ = calibration::results_in_config(settings);
         heater_controls_in_config_ = calibration::heater_controls_in_config(settings);
+        pid_locked_heaters_ = calibration::pid_locked_heaters(settings);
     }
 
     /// Step id to the result its config holds; empty before discovery.
@@ -886,6 +909,12 @@ class PrinterDiscovery {
     /// Heater name to the tuned control its config runs; empty before discovery.
     [[nodiscard]] const calibration::HeaterControls& heater_controls_in_config() const {
         return heater_controls_in_config_;
+    }
+
+    /// Whether the firmware lets @p heater be calibrated; true before discovery. An empty
+    /// name (no nozzle mounted) is nothing to calibrate.
+    [[nodiscard]] bool pid_calibrate_allowed(const std::string& heater) const {
+        return !heater.empty() && pid_locked_heaters_.count(heater) == 0;
     }
 
     /// Read whether the firmware runs its print-start macro before streaming
@@ -997,6 +1026,20 @@ class PrinterDiscovery {
 
     [[nodiscard]] std::string nozzle_clean_macro() const {
         return nozzle_clean_macro_;
+    }
+
+    /// The command a Klipper extra registers to clean the nozzle, which macros()
+    /// cannot list. Empty when the printer has none, nullopt until its command
+    /// list was read.
+    [[nodiscard]] const std::optional<std::string>& nozzle_clean_command() const {
+        return nozzle_clean_command_;
+    }
+
+    /// Whether HELIX_CLEAN_NOZZLE would do more than retract: false when its gcode
+    /// wipes at brush_x and brush_y and the config sets no position. Nullopt until
+    /// the config was read.
+    [[nodiscard]] std::optional<bool> helix_clean_nozzle_cleans() const {
+        return helix_clean_nozzle_cleans_;
     }
 
     /// @brief Alias for nozzle_clean_macro()
@@ -1292,6 +1335,8 @@ class PrinterDiscovery {
     std::string screws_tilt_builtin_;   ///< Empty = no SCREWS_TILT_CALCULATE wrapper
     std::unordered_set<std::string> helix_macros_;
     std::string nozzle_clean_macro_;
+    std::optional<std::string> nozzle_clean_command_;
+    std::optional<bool> helix_clean_nozzle_cleans_;
     std::string purge_line_macro_;
     std::string heat_soak_macro_;
 
@@ -1323,6 +1368,7 @@ class PrinterDiscovery {
     bool has_mod_params_ = false;
     bool has_spoollink_ = false;
     bool has_pa_adjust_ = false;
+    bool has_skew_correction_ = false;
     bool has_chamber_heater_ = false;
     bool has_chamber_sensor_ = false;
     std::string chamber_sensor_name_;
@@ -1338,6 +1384,7 @@ class PrinterDiscovery {
                                              ///< target, not the heater's.
     float filament_diameter_mm_ = filament::kDefaultDiameterMm; ///< [extruder] filament_diameter
     std::optional<std::pair<float, float>> pa_test_size_mm_;    ///< [pa_test] size_x, size_y
+    std::vector<rotation_distance::Drive> extruder_drives_;     ///< per [extruder*] section
     std::optional<bool> has_respond_;                           ///< [respond] loaded
     std::optional<helix::pa::PaTestConfig> pa_test_config_;     ///< [pa_test] knobs
     std::optional<calibration::ripple::MotorGeometry> stepper_x_geometry_;
@@ -1348,6 +1395,7 @@ class PrinterDiscovery {
     std::optional<ProbeXYOffset> probe_xy_offset_;          ///< Z probe x_offset/y_offset
     calibration::ConfigResults calibration_in_config_;      ///< From configfile.settings
     calibration::HeaterControls heater_controls_in_config_; ///< From configfile.settings
+    calibration::HeaterNames pid_locked_heaters_;           ///< From configfile.settings
     std::optional<double> z_position_endstop_;              ///< stepper_z position_endstop (mm)
     bool firmware_runs_start_macro_before_file_ = false;    ///< start_macro_injection.h
     int chamber_fan_resting_deci_ = 0; ///< Cooling fan's configured resting/off target

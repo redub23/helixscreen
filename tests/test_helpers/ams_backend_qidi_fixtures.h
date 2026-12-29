@@ -14,7 +14,6 @@
 #include "ams_error.h"
 #include "ams_types.h"
 #include "app_globals.h"
-#include "core/temperature_units.h"
 #include "core/text_io.h"
 #include "core/update_queue.h"
 #include "filament_slot_override.h"
@@ -22,7 +21,6 @@
 #include "lane_source_store.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
-#include "notice.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "test_helpers/backend_harness.h"
@@ -32,17 +30,14 @@
 #include "test_helpers/qidi_box_test_access.h"
 #include "test_helpers/registered_backend.h"
 #include "test_helpers/seeded_override.h"
-#include "test_helpers/zero_lane_numbering.h"
 #include "ui/ams_drawing_utils.h"
 
 #include <algorithm>
-#include <cstdint>
 #include <filesystem>
-#include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
@@ -71,8 +66,7 @@ class RecordingQidiBackend : public AmsBackendQidi {
         sent.push_back(gcode);
         return helix::AmsErrorHelper::success();
     }
-    // The completion form records each line of the script; `reject` answers
-    // as Klipper does when a command raises, after the send.
+    // The completion form records each line of the script, and answers it unless `hold`.
     helix::AmsError execute_gcode(const std::string& gcode,
                                   helix::SharedCallback<void()> on_complete,
                                   helix::SharedCallback<void(const MoonrakerError&)> on_error,
@@ -83,29 +77,47 @@ class RecordingQidiBackend : public AmsBackendQidi {
         for (const auto line : helix::text_io::lines(gcode)) {
             sent.emplace_back(line);
         }
-        if (hold) {
-            held_complete = on_complete;
-            held_error = on_error;
-        } else if (reject) {
-            if (on_error) {
-                MoonrakerError err;
-                err.message = "rejected";
-                on_error(err);
-            }
-        } else if (on_complete) {
-            on_complete();
+        held_complete = std::move(on_complete);
+        held_error = std::move(on_error);
+        if (!hold) {
+            reject ? answer_failed() : answer_ran();
         }
         return helix::AmsErrorHelper::success();
     }
-    bool reject = false;
-    // While set, a completion form's answer waits for the test to fire it.
-    bool hold = false;
+    // An answer lets go of both callbacks: a held one counts as a command still out.
+    void answer_ran() {
+        const auto complete = std::exchange(held_complete, {});
+        held_error = {};
+        if (complete) {
+            complete();
+        }
+    }
+    void answer_failed(MoonrakerErrorType type = MoonrakerErrorType::JSON_RPC_ERROR) {
+        const auto error = std::exchange(held_error, {});
+        held_complete = {};
+        if (error) {
+            MoonrakerError err;
+            err.type = type;
+            err.message = "rejected";
+            error(err);
+        }
+    }
+    bool reject = false; ///< Klipper rejects what is sent
+    bool hold = false;   ///< the answer waits for the test
     helix::SharedCallback<void()> held_complete;
     helix::SharedCallback<void(const MoonrakerError&)> held_error;
     // While set, every dispatch fails - for the writes whose echo can never
     // arrive because the command never reached the box.
     bool fail_dispatch = false;
     std::vector<std::string> sent;
+    /// Everything sent, as one script.
+    [[nodiscard]] std::string script() const {
+        std::string all;
+        for (const auto& line : sent) {
+            all += (all.empty() ? "" : "\n") + line;
+        }
+        return all;
+    }
 };
 
 static void clear_as_the_menu_does(helix::AmsBackend& backend, int slot) {
@@ -169,42 +181,6 @@ inline bool offers_try_again(const std::optional<helix::ErrorEvent>& ev) {
            std::any_of(ev->recovery_actions.begin(), ev->recovery_actions.end(),
                        [](const helix::RecoveryAction& a) { return a.gcode == "TRY_MOVE_AGAIN"; });
 }
-
-class RecordingQidiWithApi : public AmsBackendQidi {
-  public:
-    RecordingQidiWithApi(MoonrakerAPI* api, helix::MoonrakerClient* client)
-        : AmsBackendQidi(api, client) {}
-    helix::AmsError execute_gcode(const std::string& gcode) override {
-        sent.push_back(gcode);
-        return helix::AmsErrorHelper::success();
-    }
-    helix::AmsError execute_gcode(const std::string& gcode,
-                                  helix::SharedCallback<void()> on_complete) override {
-        sent.push_back(gcode);
-        (void)on_complete;
-        return helix::AmsErrorHelper::success();
-    }
-    std::vector<std::string> sent;
-};
-
-struct QidiHomingGuardFixture : public LVGLTestFixture {
-    QidiHomingGuardFixture() : mock_client(MoonrakerClientMock::PrinterType::VORON_24) {
-        state.init_subjects(false);
-        api = std::make_unique<MoonrakerAPIMock>(mock_client, state);
-        backend = std::make_unique<RecordingQidiWithApi>(api.get(), &mock_client);
-        // Force the synchronous execute_gcode() path (no CLEAR_NOZZLE wipe →
-        // no ensure_homed_then() async query), so a STANDBY load emits gcode
-        // synchronously and `sent` is deterministic. M603 keeps unload one-line.
-        QidiBoxTestAccess::set_fw_caps(*backend, /*m603=*/true, /*clear_nozzle=*/false);
-    }
-    void set_print_state(helix::PrintJobState s) {
-        helix::test::set_wire_state(state, s);
-    }
-    MoonrakerClientMock mock_client;
-    helix::PrinterState state;
-    std::unique_ptr<MoonrakerAPIMock> api;
-    std::unique_ptr<RecordingQidiWithApi> backend;
-};
 
 struct QidiTmpCacheDir {
     std::filesystem::path path;

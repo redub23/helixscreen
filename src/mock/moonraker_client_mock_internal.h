@@ -27,6 +27,16 @@
  * the mock implementation modules and should not be included by external code.
  */
 
+namespace helix::mock {
+
+// The mock extruder's drive, a Voron Clockwork 2's.
+inline const nlohmann::json kMockExtruderDrive = {
+    {"rotation_distance", 22.6789511},
+    {"gear_ratio", nlohmann::json::array({nlohmann::json::array({50.0, 10.0})})},
+    {"max_extrude_only_distance", 101.0}};
+
+} // namespace helix::mock
+
 namespace mock_internal {
 
 // Mock Printer Configuration Constants
@@ -271,7 +281,7 @@ void register_plr_handlers(std::unordered_map<std::string, MethodHandler>& regis
  * mock configfile.config response. Single source of truth used by both
  * populate_capabilities() and the objects.query/subscribe handlers.
  */
-json get_mock_gcode_macro_config();
+json get_mock_gcode_macro_config(helix::mock::PrinterType type);
 
 /**
  * @brief Get mock accelerometer configfile entries

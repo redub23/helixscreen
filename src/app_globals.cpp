@@ -23,6 +23,7 @@
 #include "board_identity.h"
 #include "config.h"
 #include "core/data_root_resolver.h"
+#include "core/file_io.h"
 #include "i_moonraker_api.h"
 #include "i_moonraker_client.h"
 #ifdef HELIX_ENABLE_MOCKS
@@ -41,7 +42,6 @@
 #include "system/child_process.h"
 #include "system/helix_paths.h"
 #include "temperature_controller.h"
-#include "u1_stock_screen.h"
 
 #include <spdlog/spdlog.h>
 
@@ -92,8 +92,8 @@ static helix::Subject g_console_supported_subject;
 static helix::Subject g_host_terminal_supported_subject;
 static helix::Subject g_timelapse_viewer_supported_subject;
 static helix::Subject g_update_channels_supported_subject;
-static helix::Subject g_u1_restore_stock_offered_subject;
 static helix::Subject g_platform_tier_subject;
+static helix::Subject g_print_camera_subject;
 static helix::Subject g_wizard_active_subject;
 
 // Application quit flag. Set from signal handlers and from worker threads
@@ -300,21 +300,23 @@ void app_globals_init_subjects() {
     g_host_terminal_supported_subject.init_int(helix::platform_host_terminal_supported() ? 1 : 0);
     g_subjects.publish("platform_host_terminal_supported", &g_host_terminal_supported_subject);
 
-    // Whether Settings > System offers Restore Stock Screen
-    // (helix::u1::restore_stock_screen_offered(): a stock-firmware Snapmaker U1).
-    g_u1_restore_stock_offered_subject.init_int(
-        helix::u1::restore_stock_screen_offered(std::getenv(helix::u1::kRestoreTriggerEnv)) ? 1
-                                                                                            : 0);
-    g_subjects.publish("u1_restore_stock_offered", &g_u1_restore_stock_offered_subject);
-
     // Hardware tier (helix::PlatformTier as an int: 0 EMBEDDED, 1 BASIC,
     // 2 STANDARD), the same classification that turns animations off. XML
     // trades appearance for render cost on the limited tiers via:
     //   <bind_style_if_lt name="..." subject="platform_tier" ref_value="2"/>
     static_assert(static_cast<int>(PlatformTier::STANDARD) == 2,
                   "XML binds platform_tier < 2 as the limited tiers");
-    g_platform_tier_subject.init_int(static_cast<int>(PlatformCapabilities::detect().tier));
+    const PlatformTier tier = PlatformCapabilities::detect().tier;
+    g_platform_tier_subject.init_int(static_cast<int>(tier));
     g_subjects.publish("platform_tier", &g_platform_tier_subject);
+
+    // Whether the print screen may show the camera while this host also runs the
+    // printer; a screen on another machine always may.
+    const std::string dt_model =
+        helix::text_io::read_first_line("/proc/device-tree/model").value_or("");
+    g_print_camera_subject.init_int(
+        helix::board::print_camera_allowed(helix::board::current(), dt_model, tier) ? 1 : 0);
+    g_subjects.publish("platform_print_camera", &g_print_camera_subject);
 
     // Initialize wizard-active subject (observable mirror of is_wizard_active()).
     // Seed from the current flag so it is correct even when set_wizard_active()
@@ -331,6 +333,11 @@ void app_globals_init_subjects() {
     StaticSubjectRegistry::instance().register_deinit("AppGlobals", app_globals_deinit_subjects);
 
     spdlog::trace("[App Globals] Global subjects initialized");
+}
+
+void helix::reset_quit_request_for_test() {
+    g_quit_requested.store(false, std::memory_order_release);
+    g_restart_after_quit.store(false, std::memory_order_release);
 }
 
 void helix::reset_app_globals_subject_values_for_test() {
@@ -621,33 +628,26 @@ bool updates_externally_managed() {
 // blocking waitpid() and treat "still running at the deadline" as no.
 static bool probe_passwordless_sudo() {
     constexpr auto kTimeout = std::chrono::milliseconds(2000);
-    constexpr auto kPollInterval = std::chrono::milliseconds(20);
-    constexpr auto kTermGrace = std::chrono::milliseconds(100);
 
-    // Built before the fork, on the main thread: the child of this threaded
-    // process may not allocate or call setenv(). systemd services can start
-    // with PATH unset, which would misreport a sudo-capable box as not.
-    auto env = ChildEnvironment::snapshot();
-    env.ensure_path();
-    const std::string sudo = env.find_program("sudo");
-    if (sudo.empty()) {
-        return false; // no sudo binary
-    }
-    const char* argv[] = {"sudo", "-n", "true", nullptr};
-    // Only the exit status matters: sudo's output goes to /dev/null.
-    const pid_t pid = spawn_child(sudo.c_str(), argv, env.envp(), ChildIo{});
-    if (pid < 0) {
-        spdlog::warn("[Updates] spawning the sudo probe failed: {}", strerror(errno));
+    // Only the exit status matters: sudo's output goes to /dev/null. The capture's
+    // PATH default covers a systemd service that starts with PATH unset, which
+    // would otherwise misreport a sudo-capable box.
+    CaptureOptions options;
+    options.capture_stdout = false;
+    options.term_grace = std::chrono::milliseconds(100);
+    const ChildCapture probe = run_child_capture({"sudo", "-n", "true"}, kTimeout, options);
+    if (!probe.started) {
+        if (probe.start_errno != ENOENT) { // ENOENT: no sudo binary
+            spdlog::warn("[Updates] spawning the sudo probe failed: {}",
+                         strerror(probe.start_errno));
+        }
         return false;
     }
-
-    const ChildWaitResult wait = terminate_and_reap(
-        pid, std::chrono::steady_clock::now() + kTimeout, kTermGrace, kPollInterval);
-    if (wait.outcome == ChildWaitOutcome::TimedOut) {
+    if (probe.wait.outcome == ChildWaitOutcome::TimedOut) {
         spdlog::warn("[Updates] sudo probe did not finish in {}ms — assuming no escalation",
                      kTimeout.count());
     }
-    return wait.outcome == ChildWaitOutcome::Exited && wait.exit_code() == 0;
+    return probe.exit_code() == 0;
 }
 
 static bool (*g_escalation_probe)() = probe_passwordless_sudo;

@@ -210,7 +210,7 @@ wins and the caller's report becomes the fallback.
 - A backend's `classify_error()` sets `ErrorEvent::command_refusal`
   (`include/error_event.h`) on a line that says why the firmware refused a command the user
   just sent. The U1's `e<N> not edit filament` resume refusal is the one today
-  (`src/printer/ams_backend_snapmaker.cpp#classify_error`).
+  (`src/printer/ams_backend_snapmaker_faults.cpp#classify_error`).
 - The caller reports through `rpc_error_correlation::report_unless_explained(message, report)`
   instead of toasting directly. `GcodeErrorRouter` installs itself as the broadcast
   claimant (`set_broadcast_claimant()`); `explains_rpc_error()` classifies `"!! " + message`
@@ -289,9 +289,8 @@ escape hatch is an annotation in the call or within ~400 characters above it:
 // ERROR_OWNERSHIP_OK: cleanup failure is expected; router must stay quiet
 ```
 
-Behaviour is pinned by `tests/unit/test_rpc_error_policy.cpp` (the matrix),
-`tests/unit/test_gcode_error_ownership.cpp` and `tests/unit/test_gcode_error_ownership_more.cpp`
-(end-to-end surface selection), and `tests/unit/test_rpc_error_correlation_normalization.cpp`
+Behaviour is pinned by `tests/unit/test_gcode_error_routing.cpp`
+(end-to-end surface selection), and `tests/unit/test_connection_plumbing.cpp`
 (the raw-vs-cleaned lookup identity).
 
 ---
@@ -312,6 +311,19 @@ Behaviour is pinned by `tests/unit/test_rpc_error_policy.cpp` (the matrix),
 6. Never re-implement the matrix. Call `rpc_error_policy::decide()` - the mock's inline gcode
    path does exactly that (`src/mock/moonraker_client_mock_print.cpp#register_print_handlers`) so its behaviour
    cannot drift from the real tracker's.
+
+## Timeouts
+
+`MoonrakerRequestTracker::check_timeouts()` asks `rpc_error_policy::emit_timeout_toast()`
+(`include/rpc_error_policy.h#emit_timeout_toast`) before it emits `REQUEST_TIMEOUT`:
+
+- **A read** (`include/rpc_error_policy.h#method_is_read`) follows `decide()`: a caller with an error
+  callback owns the report.
+- **Anything else** is reported unless the caller is `silent`. The command may have run, no `!!`
+  line follows a timeout, and many command callbacks only log.
+
+Add a method to `method_is_read` only after checking that each caller shows its own failure or
+falls back.
 
 ## What was measured on hardware
 

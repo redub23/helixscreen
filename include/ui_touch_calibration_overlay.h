@@ -30,6 +30,7 @@
 
 #include "core/static_panel_registry.h"
 #include "core/subject.h"
+#include "core/timer_guard.h"
 #include "overlay_base.h"
 #include "subject_managed_panel.h"
 #include "touch_calibration.h"
@@ -127,6 +128,8 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
      * Cancels any in-progress calibration.
      */
     void on_deactivating(DeactivateReason reason) override;
+    void on_fault_raised() override;
+    void on_dialog_opened() override;
 
     /**
      * @brief Clean up resources for async-safe destruction
@@ -137,8 +140,8 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
     // Public API
     //
 
-    /// Freed on close; the next open rebuilds it. The capture surface, crosshair and
-    /// Cancel chip are put back under the root before it goes.
+    /// Freed on close, or kept for a fast reopen (OverlayRetention). The capture surface, crosshair
+    /// and Cancel chip are put back under the root before it goes.
     bool destroy_on_close() const override {
         return true;
     }
@@ -148,9 +151,12 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
      *
      * @param parent_screen Screen to build on
      * @param callback Invoked once on completion/cancel/skip
+     * @param close_when_idle For a session nobody may have asked for: close it,
+     *        keeping the old calibration, once kIdleCloseMs pass with no point
+     *        captured, or at once if a dialog is already up as it opens
      */
     using OverlayBase::show;
-    bool show(lv_obj_t* parent_screen, CompletionCallback callback);
+    bool show(lv_obj_t* parent_screen, CompletionCallback callback, bool close_when_idle = false);
 
     /**
      * @brief Hide overlay and return to previous screen
@@ -366,6 +372,12 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
     /// a retry: a user who cannot reach Accept will never reach it on the next
     /// pass either. Abort instead so the screen is escapable.
     static constexpr int kMaxUnattendedVerifyRounds = 2;
+
+    static constexpr uint32_t kIdleCloseMs = 60000;
+
+    bool close_when_idle_ = false;
+    /// Armed while active; restarted each time the session moves to its next step.
+    helix::ui::LvglTimerGuard idle_timer_;
 
     /// Consecutive LV_EVENT_LONG_PRESSED_REPEAT ticks seen on the current press.
     int hold_repeat_count_ = 0;

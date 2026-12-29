@@ -80,16 +80,6 @@ inline double contrast(lv_color_t a, lv_color_t b) {
     return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
 }
 
-/// True when blending @p text toward the pole on its own side of @p fill
-/// (white for text lighter than the fill, black for darker) can itself reach
-/// a 4:1 ratio. White reaches 4:1 below fill luminance 0.2125, black above
-/// 0.15; outside those bounds no tint on the text's side is readable and a
-/// side-preservation assertion would be demanding the impossible.
-inline bool own_pole_reaches_4_1(lv_color_t text, lv_color_t fill) {
-    const double lf = luminance(fill);
-    return (luminance(text) > lf) ? (lf <= 0.2125) : (lf >= 0.15);
-}
-
 } // namespace wcag
 
 // Install a real TemperatureHistoryManager for get_temperature_history_manager()
@@ -201,7 +191,7 @@ bool fire_toast_action(size_t index);
  * Cleared, like the last action, by set_test_toast_hook().
  */
 bool last_action_toast_dismissed();
-bool last_shown_toast_has_closed_cb();
+toast_action_callback_t last_shown_toast_closed_cb();
 
 /**
  * @brief Clear every hook above and the recorded action toasts.

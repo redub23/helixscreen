@@ -303,7 +303,7 @@ The workflow auto-generates basic release notes if no annotation is provided.
 
 ## Hotfix Releases
 
-A fix for an already-released line lands on that line's branch (`release/1.0`, `release/1.1`) and is cherry-picked to or from `main`, never merged between lines; see [BRANCHING.md](BRANCHING.md) for which way it flows. Then, on the release branch:
+A fix for an already-released line lands on `main` first and is cherry-picked to that line's branch (`release/1.0`, `release/1.1`), never merged between lines; see [BRANCHING.md](BRANCHING.md). Then, on the release branch:
 
 1. Verify the fix and check for regressions (`make land-gate`).
 2. Bump `VERSION.txt` and add the CHANGELOG entry in one `chore(release):` commit (Step 1).
@@ -426,6 +426,8 @@ drafting the release's section.
 2. Common issues:
    - Submodule not checked out
    - Docker cache issues (try re-running)
+   - Cold release ccaches (the Pi build alone takes about two hours): run `gh workflow run ccache-warm.yml --ref main` about 90 minutes before the tag. It saves caches only when started by hand.
+   - A cold toolchain image: the layer cache is the registry package `ghcr.io/prestonbrown/helixscreen-toolchain-cache`, written only by `toolchain-warm.yml` and `ccache-warm.yml` on main. A release reads it and builds a platform without a tag cold (mips: about 36 minutes, once in `build-verify` and again in `build-platforms`). Run both warm workflows on main before cutting a tag that changes a Dockerfile.
    - Toolchain image problems
 
 ### Wrong Version Released

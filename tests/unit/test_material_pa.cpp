@@ -67,6 +67,9 @@ TEST_CASE("material pa: the key is the Z offset macro's key", "[material_pa]") {
     // Anything the macro's replace chain leaves outside [a-z0-9_] cannot be stored.
     CHECK_FALSE(mpa::storage_key("PLA/CF").has_value());
     CHECK_FALSE(mpa::storage_key("PLA\"").has_value());
+    // A material with no key writes nothing.
+    CHECK(mpa::save_gcode("", mpa::linear_entry(0.04f)).empty());
+    CHECK(mpa::save_gcode("PLA/CF", mpa::linear_entry(0.04f)).empty());
 }
 
 TEST_CASE("material pa: a linear result writes K, its model and the switch", "[material_pa]") {
@@ -78,6 +81,8 @@ TEST_CASE("material pa: a linear result writes K, its model and the switch", "[m
         "SAVE_VARIABLE VARIABLE=helix_material_pa_enabled VALUE=1",
     };
     CHECK(lines == expected);
+    CHECK(mpa::enable_gcode(true) == "SAVE_VARIABLE VARIABLE=helix_material_pa_enabled VALUE=1");
+    CHECK(mpa::enable_gcode(false) == "SAVE_VARIABLE VARIABLE=helix_material_pa_enabled VALUE=0");
 }
 
 TEST_CASE("material pa: a nonlinear result writes every parameter, the model cleared first "
@@ -108,16 +113,6 @@ TEST_CASE("material pa: a nonlinear result writes every parameter, the model cle
           "SAVE_VARIABLE VARIABLE=helix_pa_pla_model VALUE='\"recipr\"'");
 }
 
-TEST_CASE("material pa: a material with no key writes nothing", "[material_pa]") {
-    CHECK(mpa::save_gcode("", mpa::linear_entry(0.04f)).empty());
-    CHECK(mpa::save_gcode("PLA/CF", mpa::linear_entry(0.04f)).empty());
-}
-
-TEST_CASE("material pa: the switch", "[material_pa]") {
-    CHECK(mpa::enable_gcode(true) == "SAVE_VARIABLE VARIABLE=helix_material_pa_enabled VALUE=1");
-    CHECK(mpa::enable_gcode(false) == "SAVE_VARIABLE VARIABLE=helix_material_pa_enabled VALUE=0");
-}
-
 TEST_CASE("material pa: offered only where HelixScreen's macro applies it", "[material_pa]") {
     // The pack that carries it, with a store.
     CHECK(mz::pressure_advance_ready(
@@ -143,17 +138,17 @@ TEST_CASE("material pa: offered only where HelixScreen's macro applies it", "[ma
         printer_with({"_START_PRINT_VARS", "HELIX_MATERIAL_OFFSET", "_HELIX_MATERIAL_PA"}, true)));
 }
 
-TEST_CASE("material pa: the switch is read from save_variables", "[material_pa]") {
+TEST_CASE("material pa: only a linear entry stands for a single K", "[material_pa][lane_pa]") {
     const auto hw =
         printer_with({"HELIX_MATERIAL_OFFSET", "_HELIX_MATERIAL", "_HELIX_MATERIAL_PA"}, true);
     mz::Table t;
-    REQUIRE_FALSE(t.pa_enabled.has_value());
-    CHECK(mz::merge_status(
-        hw, json{{"save_variables", {{"variables", {{"helix_material_pa_enabled", 1}}}}}}, t));
-    CHECK(t.pa_enabled == true);
-    // Entries are not Z offsets.
-    CHECK(t.offsets.empty());
-    CHECK(mz::merge_status(
-        hw, json{{"save_variables", {{"variables", {{"helix_material_pa_enabled", 0}}}}}}, t));
-    CHECK(t.pa_enabled == false);
+    const json vars = {{"helix_pa_PETG_model", "linear"}, {"helix_pa_PETG_advance", 0.045},
+                       {"helix_pa_PLA_model", "tanh"},    {"helix_pa_PLA_advance", 0.02},
+                       {"helix_pa_ABS_model", ""},        {"helix_pa_ABS_advance", 0.03},
+                       {"helix_pa_ASA_model", "linear"}};
+    CHECK(mz::merge_status(hw, json{{"save_variables", {{"variables", vars}}}}, t));
+    REQUIRE(t.pa_linear.size() == 1);
+    CHECK(t.pa_linear.at("PETG") == Catch::Approx(0.045f));
+    // The same frame again changes nothing.
+    CHECK_FALSE(mz::merge_status(hw, json{{"save_variables", {{"variables", vars}}}}, t));
 }

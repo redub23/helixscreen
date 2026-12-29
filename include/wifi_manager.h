@@ -305,6 +305,9 @@ class WiFiManager {
      */
     bool supports_5ghz();
 
+    /// The radio reported it has no 5 GHz band (WifiBackend::radio_known_24ghz_only).
+    bool radio_known_24ghz_only();
+
     /// WifiBackend::reports_frequency().
     bool reports_frequency();
 
@@ -403,6 +406,13 @@ class WiFiManager {
      *         and WifiBackend::is_radio_enabled().
      */
     bool is_enabled();
+
+    /**
+     * @brief Whether the backend is up, whatever the radio's state
+     *
+     * A backend that is down takes no radio commands.
+     */
+    bool is_backend_running() const;
 
     /**
      * @brief Enable or disable WiFi radio (BLOCKING — not for UI callbacks)

@@ -229,6 +229,83 @@ Field naming follows the **worker's expectations** (not the C++ struct names). K
 |--------|------|------|-------------|
 | GET | `/` | None | Health check |
 | POST | `/v1/report` | `X-API-Key` | Submit crash report |
+| POST | `/v1/debug-bundle` | `X-API-Key` | Upload a debug bundle, returns its share code |
+| GET | `/v1/debug-bundle` | `X-Admin-Key` | List bundles |
+| GET | `/v1/debug-bundle/:code` | `X-Admin-Key` | Retrieve a bundle |
+| PUT | `/v1/debug-bundle/:code` | `X-Admin-Key` | Replace a stored bundle by its scrubbed copy; needs the `X-Bundle-Etag` that GET returned; `X-Bundle-Scrub: pending` marks the body as unscrubbed |
+
+### Asking for a Bundle from the Console
+
+`HELIX_DEBUG_BUNDLE`, typed in the Mainsail or Fluidd console, makes the running app send a
+bundle and print the share code there. Nothing has to be installed, and it works while the UI
+thread is stuck (`include/bundle_console_command.h`).
+
+- **What it matches**: one live `notify_gcode_response` line, whole and exact: Klipper's
+  `// Unknown command:"HELIX_DEBUG_BUNDLE"` (Creality's K1 wording too), the line of the optional
+  `HELIX_DEBUG_BUNDLE` helper macro, or `// ECHO HELIX_DEBUG_BUNDLE=1`. Klipper upper-cases what
+  was typed.
+- **Only when typed**: Klipper answers a line of a print file the same way, so the worker then reads
+  `server.gcode_store`, which lists what clients sent and never what a file ran
+  (`src/application/bundle_console_command.cpp#was_typed`). No matching command before the answer:
+  nothing is sent.
+- **Klipper shut down or in error**: it answers every command it does not know with its own state
+  message, so the name never arrives. `ECHO` still works there, hence `ECHO HELIX_DEBUG_BUNDLE=1`.
+  With the Klipper process gone, Moonraker runs no command at all.
+- **How it answers**: `RESPOND` when the printer has `[respond]`, else `ECHO HELIXSCREEN="..."`,
+  which every Klipper has.
+- **Threads**: the line arrives on the WebSocket thread and the work runs on an `HttpExecutor`
+  worker. The UI thread gets 2 seconds to hand over its part; after that the `printer` and
+  `ui_perf` sections read `{"unavailable": "screen frozen for N s"}`
+  (`src/diagnostics/debug_bundle_collector.cpp#upload_from_worker`). A UI thread stuck inside a log
+  write, or holding a lock the WebSocket thread needs, blocks this way in as well.
+- **Limits**: one send at a time and 3 minutes between two, shared with the app's own
+  dialog and Web Setup's **Send bundle**
+  (`include/system/bundle_send_limiter.h`). The upload gate and the redaction are the same as for
+  **Upload Debug Bundle**. Every HelixScreen connected to the printer answers.
+
+### After a Freeze
+
+A freeze sends nothing. The monitor thread saves `<config dir>/freeze_report.txt` ([LOGGING.md](LOGGING.md) has
+its contents) and an empty `freeze_report.unasked` beside it. The next start asks once, "Your screen
+froze. Send a debug bundle to help find out why?", with **Send** and **Not now**, and removes
+`freeze_report.unasked` before it does (`src/ui/debug/ui_freeze_question.cpp`). It waits for
+Klipper to be ready, no print, and no dialog, overlay, setup wizard or lock screen. A build that may
+not upload does not ask.
+
+### From the Command Line
+
+`helix-screen --send-debug-bundle` is for an app that does not start. It runs before the instance
+lock, config, display and LVGL, so it works beside a live, frozen or dead instance and writes nothing
+(`src/application/send_bundle_cmd.cpp`). It prints the settings file and Moonraker address it uses,
+then the share code or why there is none, and exits 0 or 1. The app's log comes from its log file,
+syslog or the journal; `printer` and `ui_perf` say they are unavailable, and `device_id` is missing.
+Over SSH the launcher's environment is not there: where the config folder is not `config/` beside
+the program, set `HELIX_CONFIG_DIR`; where `HELIX_DIAGNOSTIC_UPLOADS` is set in `helixscreen.env`,
+set that too. The 3-minute wait is per process and does not reach it.
+
+Try the first two on the mock: `helix-screen ctl demo ui-hang` blocks the UI thread, with
+`HELIX_BUNDLE_WORKER_URL` pointed at a listener of your own and `HELIX_DIAGNOSTIC_UPLOADS=1`.
+
+### Credentials in Debug Bundles
+
+The app redacts credentials before it uploads, but installed versions keep the rules they shipped
+with, so the worker applies its own (`server/crash-worker/src/bundle-scrub.ts#"export function scrubBundle"`):
+values of credential-named keys, FlashForge's account and serial keys included, and the credentials
+in log and config text. An unquoted value in text goes to the end of its line. The user's note loses
+only an unmistakable `password: x1y2z3`.
+
+- Every upload is stored as it came with the metadata mark `scrub: "pending"`. After the response
+  it is replaced by the clean copy (plain JSON, not gzip), or by its own bytes when there is nothing
+  to redact, and the mark goes. The upload survives a scrub that fails or is killed at the CPU
+  limit; the mark then stays, and `debug-bundle.sh --list` shows `[scrub pending]`.
+- `server/crash-worker/scripts/scrub-stored.ts --pending` scrubs the marked ones from a
+  workstation, and given a file of share codes, any stored bundle. Its header has the commands.
+  A marked bundle that is not JSON cannot be scrubbed: it is reported as failed and stays marked.
+- What a public issue loses on top (network and host names, logins, addresses, tokens) is one list for
+  both sides, `server/crash-worker/src/public-scrub-rules.json`. After an edit run `make regen-scrub-rules`
+  and add a row to `server/crash-worker/src/__tests__/public-scrub-cases.json`, which both suites read.
+- A new credential key goes into the app's rules, `bundle-scrub.ts` and the checks in
+  `scrub-stored.ts`.
 
 ### Secrets
 

@@ -23,6 +23,7 @@
 #include "print_start_phase.h"
 #include "printer_state.h" // For enum definitions
 #include "state/subject_macros.h"
+#include "unit_conversions.h"
 
 #include <spdlog/spdlog.h>
 
@@ -58,6 +59,9 @@ void PrinterPrintState::init_subjects(bool register_xml) {
     }
 
     spdlog::trace("[PrinterPrintState] Initializing subjects (register_xml={})", register_xml);
+    mark_status_unproven();
+    job_holds_ = false;
+    job_blocks_jog_ = false;
 
     INIT_SUBJECT_INT(print_progress, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(print_progress_display, 0, subjects_, register_xml);
@@ -105,6 +109,7 @@ void PrinterPrintState::init_subjects(bool register_xml) {
     INIT_SUBJECT_INT(job_holds_machine, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(machine_motion_blocked, spool_latch_active_.load() ? 1 : 0, subjects_,
                      register_xml);
+    INIT_SUBJECT_INT(user_jog_blocked, spool_latch_active_.load() ? 1 : 0, subjects_, register_xml);
     INIT_SUBJECT_INT(spool_latch, spool_latch_active_.load() ? 1 : 0, subjects_, register_xml);
     INIT_SUBJECT_INT(firmware_activity_shown, 0, subjects_, register_xml);
     INIT_SUBJECT_STRING(firmware_activity_text, "", subjects_, register_xml);
@@ -126,6 +131,8 @@ void PrinterPrintState::init_subjects(bool register_xml) {
     // Klipper display message (M117 / display_status.message)
     INIT_SUBJECT_STRING(display_message, "", subjects_, register_xml);
     INIT_SUBJECT_INT(display_message_visible, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(preparing_message_visible, 0, subjects_, register_xml);
+    message_before_start_.clear();
 
     // Klipper print_stats.message — pause/error reason from firmware
     INIT_SUBJECT_STRING(print_message, "", subjects_, register_xml);
@@ -528,6 +535,12 @@ void PrinterPrintState::update_display_message_visible() {
         (!paused_with_reason && strcmp(lv_subject_get_string(&display_message_), "") != 0) ? 1 : 0;
     if (lv_subject_get_int(&display_message_visible_) != new_value) {
         lv_subject_set_int(&display_message_visible_, new_value);
+    }
+    const int current =
+        (new_value != 0 && message_before_start_ != lv_subject_get_string(&display_message_)) ? 1
+                                                                                              : 0;
+    if (lv_subject_get_int(&preparing_message_visible_) != current) {
+        lv_subject_set_int(&preparing_message_visible_, current);
     }
 }
 
@@ -1057,6 +1070,7 @@ void PrinterPrintState::begin_preparing(const PrintJobRef& job) {
     lv_subject_set_int(&print_start_phase_, static_cast<int>(PrintStartPhase::INITIALIZING));
     lv_subject_set_int(&print_start_progress_, 0);
     publish_lifecycle_state();
+    message_before_start_ = lv_subject_get_string(&display_message_);
     update_display_message_visible();
 
     // The preparing window IS what print_in_progress documents itself as - true
@@ -1166,6 +1180,8 @@ void PrinterPrintState::publish_lifecycle_state() {
     // in the other direction because job_holds_machine has only XML consumers
     // (bind_state_if_eq), none of which reads print_lifecycle back.
     const int holds = job_holds_machine(static_cast<PrintState>(derived)) ? 1 : 0;
+    job_holds_ = holds != 0;
+    job_blocks_jog_ = helix::print_blocks_filament_op(static_cast<PrintState>(derived), false);
     lv_subject_set_int(&job_holds_machine_, holds);
     publish_machine_motion_blocked();
 
@@ -1174,10 +1190,17 @@ void PrinterPrintState::publish_lifecycle_state() {
     // leave out.
     if (current == static_cast<int>(PrintState::Preparing) &&
         derived == static_cast<int>(PrintState::Printing)) {
+        eta_prep_end_ = {};
         eta_prep_end_.clock_s = lv_subject_get_int(&print_duration_);
-        eta_prep_end_.file_fraction = file_progress_fraction_;
+        eta_prep_end_.fraction = file_progress_fraction_;
+        // An M73 percent standing now may be a macro's, in a file that has none
+        // of its own. The byte position drives until M73 sends a new value.
+        if (slicer_progress_active_) {
+            slicer_progress_active_ = false;
+            commit_progress(helix::units::to_percent(std::max(reported_file_progress_, 0.0)));
+        }
         spdlog::debug("[PrinterPrintState] Preparation ended at print_duration={}s, file {:.4f}",
-                      eta_prep_end_.clock_s, eta_prep_end_.file_fraction);
+                      eta_prep_end_.clock_s, file_progress_fraction_);
     }
 
     if (current != derived) {
@@ -1192,10 +1215,27 @@ void PrinterPrintState::publish_machine_motion_blocked() {
     const bool job = lv_subject_get_int(&job_holds_machine_) != 0;
     const int blocked = (job || spool_latch_active_.load() || firmware_activity_holds_) ? 1 : 0;
     lv_subject_set_int(&machine_motion_blocked_, blocked);
+    const int jog =
+        (job_blocks_jog_ || spool_latch_active_.load() || firmware_activity_holds_) ? 1 : 0;
+    if (lv_subject_get_int(&user_jog_blocked_) != jog) {
+        lv_subject_set_int(&user_jog_blocked_, jog);
+    }
+    refresh_idle_proof(blocked != 0);
     const int shown = firmware_activity_label_ != nullptr && !job ? 1 : 0;
     if (lv_subject_get_int(&firmware_activity_shown_) != shown) {
         lv_subject_set_int(&firmware_activity_shown_, shown);
     }
+}
+
+void PrinterPrintState::refresh_idle_proof(bool motion_blocked) {
+    idle_proven_.store(status_proven_.load(std::memory_order_relaxed) && !job_holds_ &&
+                           !motion_blocked,
+                       std::memory_order_relaxed);
+}
+
+void PrinterPrintState::mark_status_unproven() {
+    status_proven_.store(false, std::memory_order_relaxed);
+    idle_proven_.store(false, std::memory_order_relaxed);
 }
 
 void PrinterPrintState::set_firmware_activity(const char* label, bool holds_motion) {

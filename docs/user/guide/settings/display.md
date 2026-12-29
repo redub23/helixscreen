@@ -35,7 +35,9 @@ In the Android and iPhone apps only, where it takes the place of Screen Rotation
 
 > Added in 1.1.
 
-Sets how big everything is drawn. Choose **Automatic**, or a size from 100% to 200%.
+Sets how big everything is drawn: text, icons and buttons together. This is the setting to use if the text is too small to read. Choose **Automatic**, or a size up to 200%.
+
+A bigger size fits less on each screen, so some screens switch to a more compact layout. The menu offers only the sizes that fit your screen: an 800x480 screen gets 125% and 150%, and the smallest screens, such as 480x272, have no room for a bigger size. A size saved earlier that no longer fits starts at Automatic.
 
 **Automatic** picks a size from how densely your screen packs its pixels, so buttons and text stay the same physical size on any screen. On every supported printer this works out to 100%. It only makes the interface bigger on very sharp screens, such as an Android phone or tablet. The menu shows the size it picked, for example *Automatic (158%)*.
 
@@ -49,7 +51,7 @@ Each size keeps its own home screen layout, because a different size fits a diff
 
 ## Brightness
 
-A slider from 10% to 100% (80% to start with). Only shown on screens whose backlight HelixScreen can control. Android handles brightness itself, so the slider is hidden there.
+A slider from 10% to 100% (100% to start with). Only shown on screens whose backlight HelixScreen can control. Android handles brightness itself, so the slider is hidden there.
 
 On a Creality K2 running community firmware, the bottom of the slider stays a little brighter than the number suggests. That panel turns fully off below about 20% of its range, so HelixScreen never dims it that far. A K2 on stock firmware has no such limit.
 
@@ -139,11 +141,12 @@ Whichever you choose, a print that starts while the screen is asleep, dimmed or 
 
 ## Light Off With Screen
 
-Turns the chamber light off a while after the screen sleeps, and back on when the screen wakes. **Off** by default.
+Turns the chamber light off after the screen sleeps, and back on when the screen wakes. **Off** by default.
 
 - It acts only on an idle printer, never during a print or another busy operation.
+- While a heater is on, as in a heat soak, the light stays on. It goes off after the heaters do, if the screen is still asleep.
 - It only turns off a light that was on.
-- **Light Off Delay** sets how long after the screen sleeps the light goes off: 1, 5 (the default), 10 or 30 minutes, or an hour.
+- **Light Off Delay** sets how long after the screen sleeps the light goes off: immediately, after 1, 5 (the default), 10 or 30 minutes, or after an hour.
 - Both rows are hidden when the printer has no chamber light.
 
 ---

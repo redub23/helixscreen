@@ -78,6 +78,11 @@
 # than compiling their glyph data — see that file's header for the full symbol set.
 lib/monocypher/monocypher.c
 lib/monocypher/monocypher-ed25519.c
+lib/mldsa-native/mldsa/mldsa_native.c
+lib/slhdsa-c/slh_dsa.c
+lib/slhdsa-c/slh_shake.c
+lib/slhdsa-c/sha3_api.c
+lib/slhdsa-c/sha3_f1600.c
 src/abort/abort_manager.cpp
 src/application/asset_manager.cpp
 src/core/data_root_resolver.cpp
@@ -165,6 +170,7 @@ src/printer/afc_fault_position.cpp
 src/printer/ams_device_action_rows.cpp
 src/printer/calibration_routines.cpp
 src/printer/fault_path_position.cpp
+src/printer/flow_ratio.cpp
 src/printer/happy_hare_fault_position.cpp
 src/printer/fan_heaters.cpp
 src/printer/fan_tachometers.cpp
@@ -174,8 +180,15 @@ src/printer/ams_backend.cpp
 src/printer/ams_backend_registry.cpp
 src/printer/ams_backend_ace.cpp
 src/printer/ams_backend_ad5x_ifs.cpp
+src/printer/ams_backend_ad5x_ifs_files.cpp
+src/printer/ams_backend_ad5x_ifs_ops.cpp
+src/printer/ams_backend_ad5x_ifs_runout.cpp
+src/printer/ams_backend_ad5x_ifs_slots.cpp
+src/printer/ams_backend_ad5x_ifs_status.cpp
+src/printer/ams_backend_ad5x_ifs_zcolor.cpp
 src/printer/firmware_activity.cpp
 src/printer/firmware_lane_writer.cpp
+src/printer/lane_record_home.cpp
 src/printer/ad5x_status_parse.cpp
 src/printer/spool_tag_providers.cpp
 src/printer/spool_tag_controller.cpp
@@ -183,17 +196,37 @@ src/printer/native_objects.cpp
 src/printer/zmod_direct_feed.cpp
 src/printer/ams_backend_afc.cpp
 src/printer/ams_backend_afc_config_files.cpp
+src/printer/ams_backend_afc_device_actions.cpp
+src/printer/ams_backend_afc_edits.cpp
+src/printer/ams_backend_afc_faults.cpp
+src/printer/ams_backend_afc_jobs.cpp
+src/printer/ams_backend_afc_narration.cpp
+src/printer/ams_backend_afc_status.cpp
 src/printer/ams_backend_afc_tip_forming.cpp
+src/printer/ams_backend_afc_units.cpp
 src/printer/afc_status_parse.cpp
 src/printer/ams_backend_cfs.cpp
 src/printer/ams_backend_cfs_calibration.cpp
+src/printer/ams_backend_cfs_edits.cpp
+src/printer/ams_backend_cfs_gcode.cpp
+src/printer/ams_backend_cfs_jobs.cpp
+src/printer/ams_backend_cfs_lanes.cpp
+src/printer/ams_backend_cfs_operation.cpp
+src/printer/ams_backend_cfs_parse.cpp
 src/printer/ams_backend_cfs_purge.cpp
+src/printer/ams_backend_cfs_status.cpp
 src/printer/ams_backend_happy_hare.cpp
+src/printer/ams_backend_happy_hare_config.cpp
 src/printer/ams_backend_happy_hare_device.cpp
+src/printer/ams_backend_happy_hare_dryer.cpp
+src/printer/ams_backend_happy_hare_edits.cpp
+src/printer/ams_backend_happy_hare_jobs.cpp
 src/printer/ams_backend_indx.cpp
 src/printer/ams_backend_lane_status.cpp
 src/printer/ams_backend_multiace.cpp
 src/printer/ams_backend_openams.cpp
+src/printer/ams_edit_undo.cpp
+src/printer/ams_engine_backend.cpp
 src/printer/ams_bypass_policy.cpp
 src/printer/ams_backend_qidi.cpp
 src/printer/nozzle_size.cpp
@@ -201,6 +234,13 @@ src/printer/qidi_fault_codes.cpp
 src/printer/qidi_status_parse.cpp
 src/printer/ams_backend_snapmaker.cpp
 src/printer/ams_backend_snapmaker_auto_load.cpp
+src/printer/ams_backend_snapmaker_device_actions.cpp
+src/printer/ams_backend_snapmaker_edits.cpp
+src/printer/ams_backend_snapmaker_faults.cpp
+src/printer/ams_backend_snapmaker_jobs.cpp
+src/printer/ams_backend_snapmaker_resume.cpp
+src/printer/ams_backend_snapmaker_spool_link.cpp
+src/printer/ams_backend_snapmaker_status.cpp
 src/printer/ams_backend_toolchanger.cpp
 src/printer/toolchanger_fw_load.cpp
 src/printer/ams_endless_spool.cpp
@@ -227,6 +267,7 @@ src/printer/reactor_clock.cpp
 src/printer/batch_feed_reconcile.cpp
 src/printer/cfs_daemon_sync.cpp
 src/printer/cfs_status_parse.cpp
+src/printer/lane_pressure_advance.cpp
 src/printer/lane_resolver.cpp
 src/printer/lane_apply.cpp
 src/printer/lane_source_store.cpp
@@ -237,6 +278,7 @@ src/printer/lane_translation.cpp
 src/printer/lane_binding.cpp
 src/printer/bed_dimensions.cpp
 src/printer/capability_chip_text.cpp
+src/printer/camera_view_settings.cpp
 src/printer/bed_mesh_state.cpp
 src/printer/chamber_heater_assignment.cpp
 src/printer/chamber_heater_backend_dragonbreath.cpp
@@ -310,6 +352,7 @@ src/printer/printer_motion_state.cpp
 src/printer/printer_network_state.cpp
 src/printer/printer_plugin_status_state.cpp
 src/printer/file_analysis.cpp
+src/printer/build_plate.cpp
 src/printer/fit_check.cpp
 src/printer/helix_plugin_features.cpp
 src/printer/vendor_state_push.cpp
@@ -366,6 +409,7 @@ src/printer/print_photos.cpp
 src/printer/plr_profile.cpp
 src/printer/plr_wizard.cpp
 src/printer/standard_macros.cpp
+src/printer/tool_heaters.cpp
 src/printer/toolchanger_addon.cpp
 src/printer/zmod_color_status.cpp
 src/printer/zone_host.cpp
@@ -375,6 +419,7 @@ src/printer/stepper_resonance_calibration.cpp
 src/printer/chamber_air_modes.cpp
 src/printer/chamber_air_state.cpp
 src/printer/pa_calibration.cpp
+src/printer/pa_source.cpp
 src/calibration/flashforge_pa_sweep.cpp
 src/calibration/flashforge_pa_sweep_run.cpp
 src/printer/pa_tuning.cpp
@@ -432,6 +477,7 @@ src/diagnostics/memory_monitor.cpp
 src/diagnostics/memory_utils.cpp
 src/klipper/moonraker_config_manager.cpp
 src/network/network_tester.cpp
+src/network/tcp_connect.cpp
 src/layout/panel_widget_config.cpp
 src/layout/panel_widget_registry.cpp
 src/core/pending_startup_warnings.cpp
@@ -440,6 +486,7 @@ src/settings/persisted_setting.cpp
 src/core/platform_capabilities.cpp
 src/platform/platform_table.cpp
 src/printer/post_op_cooldown_manager.cpp
+src/printer/owed_cleanup.cpp
 src/core/log_redact.cpp
 src/settings/preset_materials.cpp
 src/content/prerender_size_class.cpp
@@ -492,7 +539,10 @@ src/ui/calibration/bed_mesh_profile_name.cpp
 src/ui/home/callout_presenter.cpp
 src/ui/home/plate_glow.cpp
 src/ui/components/ui_plate_glow.cpp
+src/ui/home/camera_settings_overlay.cpp
 src/ui/home/camera_view.cpp
+src/ui/home/camera_fullscreen.cpp
+src/ui/components/ui_camera_switch_menu.cpp
 src/ui/print/card_thumbnail_plan.cpp
 src/ui/controls/chamber_assignment_options.cpp
 src/ui/controls/fan_spin_animation.cpp
@@ -514,6 +564,7 @@ src/ui/filament/cold_pull_flow.cpp
 src/ui/filament/cold_pull_runner.cpp
 src/ui/filament/ui_cold_pull_overlay.cpp
 src/ui/filament/ui_cold_pull_tip_sketch.cpp
+src/ui/components/illustration_kit.cpp
 src/ui/home/grid_layout.cpp
 src/ui/components/helix_sparkline.cpp
 src/ui/print/job_queue_state.cpp
@@ -530,18 +581,21 @@ src/core/temp_unit_subject.cpp
 src/settings/locale_formats.cpp
 src/klipper/printer_discovery_list.cpp
 src/ui/modals/buffer_status_modal.cpp
-src/ui/modals/camera_config_modal.cpp
-src/ui/modals/clog_detection_config_modal.cpp
-src/ui/modals/favorite_macro_config_modal.cpp
-src/ui/modals/ui_hidden_network_modal.cpp
-src/ui/modals/macro_param_modal.cpp
+src/ui/home/clog_detection_overlay.cpp
+src/ui/home/favorite_macro_overlay.cpp
+src/ui/home/temp_graph_settings_overlay.cpp
+src/ui/home/tile_preview.cpp
+src/ui/modals/ui_hidden_network_overlay.cpp
+src/ui/controls/macro_param_overlay.cpp
+src/ui/modals/ui_pending_question_overlay.cpp
 src/ui/modals/ui_preflight_check_modal.cpp
 src/ui/components/ui_qr_code.cpp
 src/ui/components/ui_preset_button_fit.cpp
-src/ui/modals/ui_runout_other_head_modal.cpp
+src/ui/modals/ui_runout_other_head_overlay.cpp
 src/core/observer_factory.cpp
 src/core/operation_timeout_guard.cpp
 src/ui/overlay_base.cpp
+src/ui/overlay_retention.cpp
 src/ui/home/page_scroll_auto_inject.cpp
 src/ui/home/page_scroll_controller.cpp
 src/ui/home/panel_widget.cpp
@@ -563,10 +617,12 @@ src/ui/panel_widgets/clock_widget.cpp
 src/ui/panel_widgets/clog_detection_widget.cpp
 src/ui/panel_widgets/control_buttons_widget.cpp
 src/ui/panel_widgets/display_message_widget.cpp
+src/ui/panel_widgets/estop_widget.cpp
 src/ui/panel_widgets/fan_stack_widget.cpp
 src/ui/panel_widgets/fan_widget.cpp
 src/ui/panel_widgets/filament_ops_widget.cpp
 src/ui/panel_widgets/full_page_host.cpp
+src/ui/panel_widgets/full_page_tile_widget.cpp
 src/ui/panel_widgets/exclude_map_widget.cpp
 src/ui/panel_widgets/filament_buffer_widget.cpp
 src/ui/panel_widgets/filament_sensor_widget.cpp
@@ -620,7 +676,9 @@ src/printer/save_config_live.cpp
 # settings_apply: the one way a screen changes a Klipper setting (save, live command or RESTART).
 src/printer/setting_apply.cpp
 src/printer/setting_rules.cpp
+src/calibration/rotation_distance.cpp
 src/ui/screen_secrets.cpp
+src/ui/effects/card_corners.cpp
 src/ui/effects/scroll_blit.cpp
 src/ui/settings/setting_group.cpp
 src/ui/settings/settings_root_status.cpp
@@ -642,6 +700,7 @@ src/content/active_theme.cpp
 src/ui/theme/theme_manager_new.cpp
 src/ui/theme/theme_palette_publisher.cpp
 src/ui/theme/theme_button_look.cpp
+src/ui/theme/theme_paper.cpp
 src/ui/theme/theme_progress_look.cpp
 src/ui/filament/tool_change_request.cpp
 src/ui/filament/tool_heads_model.cpp
@@ -649,11 +708,13 @@ src/ui/filament/tool_picker.cpp
 src/ui/tour/first_run_tour.cpp
 src/ui/tour/tour_overlay.cpp
 src/ui/tour/tour_steps.cpp
+src/print/tune_change_log.cpp
 src/print/tune_controller.cpp
 src/ui/filament/ui_ams_context_menu.cpp
 src/ui/filament/ui_ams_current_tool.cpp
 src/ui/filament/ui_ams_device_operations_overlay.cpp
 src/ui/filament/ui_ams_device_section_detail_overlay.cpp
+src/ui/filament/ui_device_action_row.cpp
 src/ui/filament/ui_cfs_chute_calibration_overlay.cpp
 src/ui/filament/ui_cfs_device_flows.cpp
 src/ui/filament/ui_indx_device_flows.cpp
@@ -668,6 +729,7 @@ src/ui/filament/ui_ams_environment_overlay.cpp
 src/ui/filament/ui_ams_dryer_entry.cpp
 src/ui/filament/ui_ams_zone_overview_overlay.cpp
 src/ui/printers/ui_printer_events_overlay.cpp
+src/ui/filament/ui_ams_lane_feed_overlay.cpp
 src/ui/filament/ui_ams_lane_pull_out_modal.cpp
 src/ui/filament/ui_ams_lane_bar.cpp
 src/ui/filament/ui_ams_lane_spool.cpp
@@ -677,12 +739,14 @@ src/ui/filament/ui_ams_recover_state_modal.cpp
 src/ui/filament/ui_ams_selector_menu.cpp
 src/ui/filament/ui_fault_path.cpp
 src/ui/components/ui_multiselect.cpp
-src/ui/filament/ui_batch_filament_modal.cpp
+src/ui/filament/ui_head_picker_overlay.cpp
 src/ui/filament/ui_ams_sidebar.cpp
 src/ui/filament/ui_ams_slot.cpp
 src/ui/filament/spool_spin.cpp
 src/ui/filament/spool_assign.cpp
 src/ui/filament/spool_change.cpp
+src/ui/filament/spool_editor.cpp
+src/ui/filament/spool_form.cpp
 src/ui/filament/spool_assigned_notice.cpp
 src/ui/filament/spool_save_queue.cpp
 src/ui/filament/ui_ams_slot_spin.cpp
@@ -698,6 +762,7 @@ src/ui/components/ui_carousel.cpp
 src/ui/filament/ui_chamber_dryer_modal.cpp
 src/ui/filament/ui_bed_drying_modal.cpp
 src/ui/printers/ui_change_host_modal.cpp
+src/ui/printers/ui_change_host_overlay.cpp
 src/ui/filament/ui_clog_bar.cpp
 src/ui/filament/ui_clog_meter.cpp
 src/generated/ams_unit_shells_gen.cpp
@@ -711,8 +776,8 @@ src/ui/filament/ui_dryer_halo.cpp
 src/ui/filament/ui_dryer_presentation.cpp
 src/ui/filament/ui_dryer_spool_menu.cpp
 src/ui/components/ui_color_picker_view.cpp
-src/ui/components/ui_color_picker_modal.cpp
 src/ui/components/ui_color_picker_page.cpp
+src/ui/components/form_panel_overlay.cpp
 src/ui/color_picker_model.cpp
 src/ui/color_recents.cpp
 src/ui/components/ui_component_header_bar.cpp
@@ -723,6 +788,7 @@ src/ui/debug/ui_debug_bundle_modal.cpp
 src/ui/filament/ui_guided_load_modal.cpp
 src/ui/components/ui_dialog.cpp
 src/ui/effects/ui_effects.cpp
+src/ui/ui_config_restart_offer.cpp
 src/ui/ui_emergency_stop.cpp
 src/ui/print/ui_exclude_mode_controller.cpp
 src/ui/print/ui_exclude_object_badges.cpp
@@ -736,9 +802,9 @@ src/ui/controls/ui_fan_dial.cpp
 src/ui/filament/ui_filament_catalog_picker.cpp
 src/ui/filament/ui_filament_catalog_selector.cpp
 src/ui/filament/ui_filament_mapping_card.cpp
-src/ui/filament/ui_filament_mapping_modal.cpp
+src/ui/filament/ui_filament_mapping_overlay.cpp
 src/ui/filament/filament_product_form.cpp
-src/ui/filament/ui_filament_product_edit_modal.cpp
+src/ui/filament/ui_filament_product_edit_overlay.cpp
 src/ui/filament/ui_filament_motion_glyph.cpp
 src/ui/filament/ui_filament_path_anim.cpp
 src/ui/filament/filament_ink.cpp
@@ -749,7 +815,7 @@ src/ui/filament/ui_filament_path_plan.cpp
 src/ui/filament/ui_filament_path_topology.cpp
 src/ui/filament/ui_filament_runout_handler.cpp
 src/ui/filament/ui_filament_slot_picker.cpp
-src/ui/filament/ui_spool_tag_pick_modal.cpp
+src/ui/filament/ui_spool_tag_pick_overlay.cpp
 src/ui/filament/ui_spool_tag_prompt.cpp
 src/core/gcode_filename.cpp
 src/core/gcode_params.cpp
@@ -768,9 +834,10 @@ src/ui/components/ui_icon_picker.cpp
 src/ui/components/ui_info_qr_modal.cpp
 src/ui/modals/ui_wifi_setup_hint.cpp
 src/network/wifi_setup_qr.cpp
-src/ui/print/ui_job_queue_modal.cpp
+src/ui/print/ui_job_queue_overlay.cpp
 src/ui/controls/ui_jog_pad.cpp
 src/ui/ui_key_nav.cpp
+src/ui/ui_lock_reason.cpp
 src/ui/components/ui_keyboard_manager.cpp
 src/ui/components/ui_keycap_style.cpp
 src/ui/components/ui_leader_line.cpp
@@ -786,8 +853,11 @@ src/ui/ui_nav_panel_registry.cpp
 src/ui/ui_nav_switch_trace.cpp
 src/ui/ui_nav_transitions.cpp
 src/ui/ui_overlay_open_trace.cpp
+src/ui/ui_work_counter.cpp
 src/ui/printers/ui_nav_printer_badge.cpp
 src/ui/components/ui_navbar_button.cpp
+src/ui/filament/ui_new_filament_overlay.cpp
+src/ui/filament/ui_new_vendor_overlay.cpp
 src/ui/notify/ui_notification.cpp
 src/ui/notify/ui_notification_badge.cpp
 src/ui/notify/ui_notification_history.cpp
@@ -857,7 +927,9 @@ src/ui/print/ui_print_select_list_view.cpp
 src/ui/print/ui_print_select_path_navigator.cpp
 src/ui/print/ui_print_select_usb_source.cpp
 src/ui/print/ui_print_start_controller.cpp
+src/ui/print/ui_print_tune_detail_overlay.cpp
 src/ui/print/ui_print_tune_overlay.cpp
+src/ui/print/ui_tune_step_menu.cpp
 src/ui/printers/ui_printer_list_overlay.cpp
 src/ui/printers/ui_printer_manager_overlay.cpp
 src/ui/printers/printer_manager_chips.cpp
@@ -935,7 +1007,9 @@ src/ui/ui_utils.cpp
 src/ui/lvgl_offscreen.cpp
 src/ui/ui_variant.cpp
 src/ui/ui_view_state_carry.cpp
+src/ui/components/ui_virtual_row_list.cpp
 src/ui/home/ui_widget_catalog_overlay.cpp
+src/ui/home/home_layout_picker_overlay.cpp
 src/ui/ui_widget_ref.cpp
 src/ui/wizard/ui_wizard.cpp
 src/ui/calibration/ui_z_offset_indicator.cpp
@@ -957,6 +1031,7 @@ src/xml_registration.cpp
 
 # ===== override->real swaps + Moonraker command surface + generated =====
 src/ui/theme/theme_manager.cpp
+src/ui/theme/theme_small_text.cpp
 src/ui/theme/theme_token_scan.cpp
 src/ui/theme/theme_color_math.cpp
 src/ui/overlay_geometry.cpp
@@ -1161,7 +1236,6 @@ src/calibration/calibration_config_results.cpp
 # MOCK: src/printer/ams_backend_mock_identity.cpp
 src/core/host_identity.cpp
 src/application/env_refusal_notice.cpp
-src/platform/u1_stock_screen.cpp
 src/layout/home_layout_share.cpp
 src/ui/controls/opa_pulse.cpp
 src/rendering/toolhead_art_gen.cpp

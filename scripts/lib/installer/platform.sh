@@ -181,6 +181,8 @@ _file_owner_name() {
     local _o
     _o=$(stat -c '%U' "$_p" 2>/dev/null) || _o=""
     [ -n "$_o" ] || _o=$(stat -f '%Su' "$_p" 2>/dev/null) || _o=""
+    # What stat prints for a uid the passwd file does not list.
+    [ "$_o" != "UNKNOWN" ] || _o=""
     echo "$_o"
 }
 
@@ -1290,7 +1292,11 @@ set_install_paths() {
         # shellcheck disable=SC2034  # consumed by common.sh klipper_config_dir()
         KLIPPER_CONFIG_DIR="/etc/klipper/config"
         INIT_SYSTEM="sysv"
-        log_info "Platform: Elegoo Centauri Carbon (COSMOS)"
+        if is_centauri_carbon_2; then
+            log_info "Platform: Elegoo Centauri Carbon 2 (COSMOS)"
+        else
+            log_info "Platform: Elegoo Centauri Carbon (COSMOS)"
+        fi
         log_info "Install directory: ${INSTALL_DIR}"
     elif [ "$platform" = "snapmaker-u1" ]; then
         # Snapmaker U1: klipper runs as user 'lava', printer_data lives at
@@ -1967,14 +1973,13 @@ fix_ad5m_klipper_config() {
         return 0
     fi
 
-    # Find config file with screws_tilt_adjust containing exactly "CW-M4"
-    # (not "CCW-M4" — grep -w ensures word boundary so CW-M4 won't match CCW-M4)
+    # Only the setting counts: a comment may name either value.
+    local wrong='^\(screw_thread:[[:space:]]*\)CW-M4\([[:space:]]*\)$'
     local target_file=""
     for cfg_file in "$config_dir"/printer.base.cfg "$config_dir"/printer.cfg; do
         [ -f "$cfg_file" ] || continue
         if grep -q '\[screws_tilt_adjust\]' "$cfg_file" && \
-           grep -qw 'CW-M4' "$cfg_file" && \
-           ! grep -qw 'CCW-M4' "$cfg_file"; then
+           grep -q "$wrong" "$cfg_file"; then
             target_file="$cfg_file"
             break
         fi
@@ -1997,14 +2002,12 @@ fix_ad5m_klipper_config() {
     fi
     note_install_copy "$backup_file"
 
-    # Fix: replace exactly "CW-M4" with "CCW-M4" on screw_thread lines only.
-    # Anchored on line start (^) and end ($) to prevent matching CCW-M4.
     # Uses temp file instead of sed -i for portability (macOS vs BusyBox).
     local tmp_file="${target_file}.tmp"
-    $SUDO sed 's/^\(screw_thread:[[:space:]]*\)CW-M4$/\1CCW-M4/' "$target_file" > "$tmp_file"
+    $SUDO sed "s/$wrong/\1CCW-M4\2/" "$target_file" > "$tmp_file"
     $SUDO mv "$tmp_file" "$target_file"
 
-    if grep -qw 'CCW-M4' "$target_file"; then
+    if grep -q '^screw_thread:[[:space:]]*CCW-M4' "$target_file" && ! grep -q "$wrong" "$target_file"; then
         log_note "Fixed AD5M screw_thread: CW-M4 → CCW-M4"
     else
         log_warn "Failed to fix screw_thread, restoring backup"

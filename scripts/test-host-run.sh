@@ -17,11 +17,16 @@
 #   scripts/test-host-run.sh asan-app help-qr --repeat 50  # the APP under ASAN
 #   scripts/test-host-run.sh tsan-app help-qr --repeat 50  # the APP under TSan
 #   scripts/test-host-run.sh plugin-host --layouts plain   # HelixPrint plugin matrix
+#   scripts/test-host-run.sh runtime-cost     # what the built app costs (runtime_cost.py)
 #
 # plugin-host runs scripts/plugin-host-matrix.sh on the test host itself, not
 # in the test container: it builds and starts a container per Moonraker
 # vintage and printer layout, so it needs the host's docker. Its results come
 # back to build/plugin-host/<timestamp>/. It is a mirror run only (no --commit).
+#
+# runtime-cost measures the app the mirror's last `exec -- make` linked, in a
+# container of its own from the test image: counting instructions needs
+# CAP_PERFMON, which the shared container does not have. Mirror run only.
 #
 # test and exec hand their arguments over word for word: each one is quoted
 # here (printf %q) and arrives in the container as one argument, so a space,
@@ -196,7 +201,7 @@ KILL_GRACE_SECS="${HELIX_TEST_KILL_GRACE_SECS:-15}"      # TERM to KILL, stoppin
 CLIENT_GRACE_SECS="${HELIX_TEST_CLIENT_GRACE_SECS:-$((RECONNECT_SECS + 60))}"  # no ping this long: stop the job
 CLIENT_GONE_SECS="${HELIX_TEST_CLIENT_GONE_SECS:-30}"    # the run's connection closed this long ago: stop the job
 WATCHDOG_POLL_SECS="${HELIX_TEST_WATCHDOG_POLL_SECS:-5}" # how often the watchdog looks
-PING_SECS=2                                              # between the run's pings to its follow
+PING_SECS="${HELIX_TEST_PING_SECS:-2}"                   # between the run's pings to its follow
 MAIN_PID=$$
 
 # --probe: offloading pays when the test host is on the LAN, or when the bytes
@@ -986,7 +991,7 @@ while :; do
     size=\$(( \$( { wc -c < log; } 2>/dev/null || echo 0) ))
     if [ "\$size" -gt "\$off" ]; then tail -c +\$((off + 1)) log | head -c \$((size - off)); off=\$size; fi
     [ "\$fin" = 0 ] || exit 0
-    if [ "\$alive" = 0 ]; then sleep 1; [ -e rc ] || exit 4; fi
+    if [ "\$alive" = 0 ] && [ ! -e rc ]; then sleep 1; [ -e rc ] || exit 4; fi
     # A ping is the run still following (the watchdog reads heartbeat); the
     # input closing is the run gone (client-gone), so nobody reads this.
     if IFS= read -r -t 1 _ping; then
@@ -1341,7 +1346,7 @@ case "$WHAT" in
     # over one build (mk/tests.mk gate-unit). Trailing args are make overrides,
     # each one argument however many spaces it holds.
     gate-unit)
-            CMD="rm -rf $SHARD_ARTIFACTS && SHARD_ARTIFACT_ROOT=$SHARD_ARTIFACTS make --no-print-directory gate-unit"' $HELIX_JFLAG '"$(printf '%q ' "$@")" ;;
+            CMD="rm -rf $SHARD_ARTIFACTS && SHARD_ARTIFACT_ROOT=$SHARD_ARTIFACTS make --no-print-directory gate-unit"' $HELIX_JFLAG '"$([ $# -eq 0 ] || printf '%q ' "$@")" ;;
     asan-app|tsan-app)
         # RECIPE is the positional argument; --repeat N (default 25 in the
         # make target) widens the drive. Both map onto the make target's
@@ -1373,11 +1378,16 @@ case "$WHAT" in
         [ "$MODE" = mirror ] || { echo "✗ plugin-host runs the working tree; it takes no --commit" >&2; exit 2; }
         CMD="bash scripts/plugin-host-matrix.sh"
         [ $# -eq 0 ] || CMD="$CMD $(printf '%q ' "$@")" ;;
-    *)      echo "✗ unknown job '$WHAT' (mutate | asan | tsan | test | exec | sweep | gate-unit | asan-app | tsan-app | plugin-host)" >&2; exit 2 ;;
+    runtime-cost)
+        [ "$MODE" = mirror ] || { echo "✗ runtime-cost runs the working tree; it takes no --commit" >&2; exit 2; }
+        CMD="python3 scripts/runtime_cost.py measure"
+        [ $# -eq 0 ] || CMD="$CMD $(printf '%q ' "$@")" ;;
+    *)      echo "✗ unknown job '$WHAT' (mutate | asan | tsan | test | exec | sweep | gate-unit | asan-app | tsan-app | plugin-host | runtime-cost)" >&2; exit 2 ;;
 esac
 
-# plugin-host runs on the host itself, and a yielding job is lowered further.
-if [ "$GATE_PRIORITY" = 1 ] && [ "${HELIX_TEST_GATE:-0}" != 1 ] && [ "$YIELD" = 0 ] && [ "$WHAT" != plugin-host ]; then
+# plugin-host and runtime-cost run on the host itself, and a yielding job is lowered further.
+if [ "$GATE_PRIORITY" = 1 ] && [ "${HELIX_TEST_GATE:-0}" != 1 ] && [ "$YIELD" = 0 ] &&
+    [ "$WHAT" != plugin-host ] && [ "$WHAT" != runtime-cost ]; then
     CMD="$DEFER_TO_GATES$CMD"
     echo "[$(date +%H:%M:%S)] test-host: running at nice 19 (non-gate run, so gates go first; HELIX_TEST_GATE_PRIORITY=0 to disable)"
 fi
@@ -1443,6 +1453,21 @@ REMOTE
     mkdir -p "$_local_out"
     rsync -a -e "ssh ${SSH_OPTS[*]}" "$HOST:$PH_OUT/" "$_local_out/" && echo "→ results in $_local_out"
     exit "$rc"
+fi
+
+# The measuring container sees /work as the shared one does. The run bounds itself,
+# since a killed docker client leaves its container behind.
+if [ "$WHAT" = runtime-cost ]; then
+    # shellcheck disable=SC2087  # the paths and the command resolve here
+    run_detached <<REMOTE
+set -euo pipefail
+echo "→ $PROVENANCE"
+$(container_up)
+image=\$(sudo -n docker inspect -f '{{.Image}}' "$CONTAINER")
+sudo -n docker run --rm --init --volumes-from "$CONTAINER" -w "$RUNDIR" --memory 16g --memory-swap 16g \\
+    --cap-add PERFMON --cap-add SYS_PTRACE "\$image" timeout -k 10 600 $CMD
+REMOTE
+    exit
 fi
 
 # The heredoc runs on the test host. docker needs sudo -n there (the ssh user

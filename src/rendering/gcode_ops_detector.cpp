@@ -4,6 +4,7 @@
 #include "gcode_ops_detector.h"
 
 #include "core/file_io.h"
+#include "core/gcode_params.h"
 #include "core/text_io.h"
 #include "operation_patterns.h"
 
@@ -62,11 +63,15 @@ std::string PrintStartCallInfo::with_skip_params(
         return raw_line;
     }
 
-    std::string modified = raw_line;
-    while (!modified.empty() && (modified.back() == '\n' || modified.back() == '\r' ||
-                                 modified.back() == ' ' || modified.back() == '\t')) {
-        modified.pop_back();
-    }
+    // Ahead of the line's comment, which Klipper drops with whatever follows it.
+    const auto end_trimmed = [](std::string_view s) {
+        return s.substr(0, s.find_last_not_of(" \t\r\n") + 1);
+    };
+    const std::string_view line = end_trimmed(raw_line);
+    const std::string_view before = line.substr(0, gcode_comment_pos(line));
+    std::string modified(end_trimmed(before));
+    const std::string_view gap = before.substr(modified.size());
+    const std::string_view comment = line.substr(before.size());
 
     for (const auto& [param_name, param_value] : skip_params) {
         // Validate param_name contains only safe characters (A-Z, a-z, 0-9, _)
@@ -84,6 +89,11 @@ std::string PrintStartCallInfo::with_skip_params(
         modified += param_name;
         modified += "=";
         modified += param_value;
+    }
+
+    if (!comment.empty()) {
+        modified += gap.empty() ? std::string_view(" ") : gap;
+        modified += comment;
     }
 
     spdlog::debug("[PrintStartCallInfo] Modified line: {}... -> {}...",
@@ -157,10 +167,6 @@ void GCodeOpsDetector::init_default_patterns() {
                   patterns_.size());
 }
 
-void GCodeOpsDetector::add_pattern(OperationPattern pattern) {
-    patterns_.push_back(std::move(pattern));
-}
-
 ScanResult GCodeOpsDetector::scan_file(const std::string& filepath) const {
     helix::text_io::LineReader file(filepath);
     if (!file) {
@@ -221,7 +227,8 @@ template <typename NextLine> ScanResult GCodeOpsDetector::scan_lines(NextLine ne
         }
 
         // Skip comment-only lines and empty lines (but still track byte offset)
-        if (!line.empty() && line[0] != ';') {
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first != std::string::npos && line[first] != ';') {
             std::string upper_line = helix::text_io::to_upper(line);
 
             // Capture the PRINT_START call info (first occurrence only)
@@ -483,6 +490,20 @@ GCodeOpsDetector::find_first_command(std::string_view content,
             return CommandHit{std::string(word), line_number};
         }
         line_start = line_end + 1;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> print_start_param(std::string_view head, std::string_view key) {
+    for (std::string_view line : helix::text_io::lines(head)) {
+        // The command word itself, never a mention of the macro's name in a
+        // comment or another command's parameters.
+        const std::string command = helix::text_io::to_upper(GCodeOpsDetector::command_word(line));
+        if (command != "START_PRINT" && command != "PRINT_START") {
+            continue;
+        }
+        const std::string_view call = line.substr(0, line.find(';'));
+        return std::string(helix::text_io::trim(gcode_param_value(call, key).value_or("")));
     }
     return std::nullopt;
 }

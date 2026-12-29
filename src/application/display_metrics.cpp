@@ -3,6 +3,7 @@
 
 #include "display_metrics.h"
 
+#include "core/breakpoint.h"
 #include "core/text_io.h"
 
 #include <algorithm>
@@ -36,6 +37,9 @@ constexpr PanelEntry kKnownPanels[] = {
     {board::Board::Ad5m, {800, 480, 107.0}},
     // Elegoo Centauri Carbon - 131.0 DPI. simpledrm synthesizes 96 DPI here.
     {board::Board::Cc1, {480, 272, 107.0}},
+    // Elegoo Centauri Carbon 2 - 122 DPI. Size from COSMOS's device tree (532x300) and
+    // Elegoo's 5.0" spec, not measured on a printer.
+    {board::Board::Cc2, {532, 300, 127.0}},
     // Creality K1/K1C/K1 Max - 218.2 DPI. Reports 0x0 over the ioctl, so this table
     // is the only source it has. Panel is physically identical to the K2 Plus. All
     // three mount it the same way and report no kernel panel_orientation. Every
@@ -195,7 +199,7 @@ ScaleDecision DisplayMetrics::decide_scale(int user_override_dpi,
     d.auto_scale = d.resolved.source == DpiSource::UserOverride
                        ? ui_scale_for_dpi(d.resolved.dpi)
                        : std::min(ui_scale_for_dpi(d.resolved.dpi / factor) * factor, kMaxScale);
-    d.ui_scale = scale_for_setting(scale_setting, d.auto_scale, factor);
+    d.ui_scale = resolve_setting_scale(scale_setting, d.auto_scale, factor, logical_w, logical_h);
     d.lvgl_dpi = static_cast<int32_t>(std::lround(kReferenceDpi * d.ui_scale));
     return d;
 }
@@ -307,6 +311,13 @@ double DisplayMetrics::setting_scale(int percent, double layout_factor) {
     return static_cast<double>(percent) / 100.0 * factor;
 }
 
+bool DisplayMetrics::scale_fits(int width, int height, double scale) {
+    const double long_side = std::max(width, height);
+    const double short_side = std::min(width, height);
+    return long_side >= UI_SCREEN_MICRO_W * scale - 1e-6 &&
+           short_side >= UI_SCREEN_MICRO_H * scale - 1e-6;
+}
+
 double DisplayMetrics::scale_for_setting(int user_scale_percent, double auto_scale,
                                          double layout_factor) {
     const double fallback = (std::isfinite(auto_scale) && auto_scale >= 1.0) ? auto_scale : 1.0;
@@ -315,6 +326,16 @@ double DisplayMetrics::scale_for_setting(int user_scale_percent, double auto_sca
         return fallback;
     }
     return std::clamp(setting_scale(user_scale_percent, layout_factor), 1.0, kMaxScale);
+}
+
+double DisplayMetrics::resolve_setting_scale(int user_scale_percent, double auto_scale,
+                                             double layout_factor, int width, int height) {
+    const double scale = scale_for_setting(user_scale_percent, auto_scale, layout_factor);
+    if (user_scale_percent != kScaleSettingAutomatic && width > 0 && height > 0 &&
+        !scale_fits(width, height, scale)) {
+        return scale_for_setting(kScaleSettingAutomatic, auto_scale, layout_factor);
+    }
+    return scale;
 }
 
 void DisplayMetrics::set_auto_scale(double scale) {

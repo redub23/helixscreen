@@ -1,7 +1,7 @@
 # Branching
 
-Three long-lived branches. Everything else is a short feature branch off `main`
-or, for a 1.1 fix, off `release/1.1`.
+Three long-lived branches. Everything else is a short feature branch off `main`;
+a port to 1.1 branches off `release/1.1`.
 
 | Branch | Purpose | `RELEASE_CHANNEL` | A tag here publishes to |
 |--------|---------|-------------------|-------------------------|
@@ -23,9 +23,9 @@ and a merge, and `main` is what ships to the prerelease channels.
 
 ## Which way fixes flow
 
-**A 1.1 fix lands on `release/1.1` first and is cherry-picked up to `main`.** The
-1.1 line is what users are about to run, so its fixes are gated and tagged there;
-the port to `main` follows in a batch. Features and refactors go to `main` only.
+**A 1.1 fix lands on `main` first and is then ported to `release/1.1`.** Bug
+fixes ship on both lines, because people on stable must keep getting fixes.
+Features and refactors go to `main` only.
 
 **Fix on `main`, cherry-pick down to `release/1.0`** when the 1.0 fleet needs it.
 Never a merge between lines in either direction: they have diverged by a release
@@ -59,7 +59,7 @@ always a deliberate tag. See `RELEASE_PROCESS.md`.
 
 ## What CI covers
 
-`build.yml`, `quality.yml` and `lint-xml.yml` run on pushes to `main` and
+`build.yml`, `apple.yml`, `quality.yml` and `lint-xml.yml` run on pushes to `main` and
 `release/**`, and on pull requests against either. `esp32-build.yml` runs on the
 same branches except `release/1.0`, which predates the ESP32 port.
 

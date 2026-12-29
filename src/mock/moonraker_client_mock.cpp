@@ -35,6 +35,7 @@
 #include "runtime_config.h"
 #include "shaper_response.h"
 #include "simulated_clock.h"
+#include "webcam_selection.h"
 
 #include <spdlog/spdlog.h>
 
@@ -133,7 +134,8 @@ std::vector<WebcamInfo> MoonrakerClientMock::Impl::parse_mock_webcams(const char
         if (item.empty())
             continue;
         WebcamInfo cam;
-        // "Name=URL" streams from an absolute MJPEG URL (a local test server).
+        // "Name=URL" is an absolute URL on a local test server: the MJPEG stream, or
+        // the snapshot of a service whose video cannot be played.
         std::string url;
         if (size_t eq = item.find('='); eq != std::string::npos) {
             url = item.substr(eq + 1);
@@ -145,6 +147,9 @@ std::vector<WebcamInfo> MoonrakerClientMock::Impl::parse_mock_webcams(const char
         std::string path = index == 0 ? "/webcam/" : "/webcam" + std::to_string(index + 1) + "/";
         cam.stream_url = url.empty() ? path + "?action=stream" : url;
         cam.snapshot_url = path + "?action=snapshot";
+        if (!url.empty() && !webcam::is_mjpeg_service(cam.service)) {
+            cam.snapshot_url = url;
+        }
         cams.push_back(std::move(cam));
         ++index;
     }
@@ -340,13 +345,13 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
         openams_fault_active_ = std::getenv("HELIX_MOCK_OPENAMS_FAULT") != nullptr;
         // Every spool is known to the override store as it would be on a real
         // printer; the shared-lane shape seeds the first three.
-        static const char* const COLORS[] = {"#E8E8E8", "#3CE05A", "#303030"};
-        static const char* const NAMES[] = {"White", "Green", "Dark Gray"};
+        static const char* const kColors[] = {"#E8E8E8", "#3CE05A", "#303030"};
+        static const char* const kNames[] = {"White", "Green", "Dark Gray"};
         for (int i = 0; i < 3; ++i) {
             mock_db_set("lane_data", "lane" + std::to_string(i + 1),
                         json{{"lane", std::to_string(i)},
-                             {"color", COLORS[i]},
-                             {"color_name", NAMES[i]},
+                             {"color", kColors[i]},
+                             {"color_name", kNames[i]},
                              {"material", "ASA"},
                              {"helix_material", "ASA"}});
         }
@@ -996,14 +1001,15 @@ nlohmann::json MoonrakerClientMock::Impl::defect_detection_status() const {
     if (printer_type_ != PrinterType::SNAPMAKER_U1) {
         return nlohmann::json::object();
     }
-    auto feature = [](bool enable) {
-        return nlohmann::json{{"enable", enable}, {"sensitivity", "low"}};
+    auto feature = [](bool enable, bool low = true) {
+        return nlohmann::json{{"enable", enable}, {"sensitivity", low ? "low" : "high"}};
     };
-    return nlohmann::json{{"main_enable", u1_defect_main_enable_.load()},
-                          {"clean_bed", feature(u1_clean_bed_enable_.load())},
-                          {"noodle", feature(u1_noodle_enable_.load())},
-                          {"residue", feature(false)},
-                          {"nozzle", feature(false)}};
+    return nlohmann::json{
+        {"main_enable", u1_defect_main_enable_.load()},
+        {"clean_bed", feature(u1_clean_bed_enable_.load(), u1_clean_bed_low_.load())},
+        {"noodle", feature(u1_noodle_enable_.load(), u1_noodle_low_.load())},
+        {"residue", feature(false)},
+        {"nozzle", feature(false)}};
 }
 
 json MoonrakerClientMock::Impl::zmod_color_status() const {
@@ -1055,6 +1061,9 @@ json MoonrakerClientMock::Impl::pa_latch_pin_status(const std::string& object) c
 }
 
 std::string MoonrakerClientMock::Impl::toolhead_extruder() const {
+    if (is_mock_m1d()) {
+        return m1d_on_right_.load() ? "flexible_extruder" : "extruder";
+    }
     const int tool =
         printer_type_ == PrinterType::FLASHFORGE_CREATOR5_ZMOD ? zmod_active_tool_.load() : 0;
     return tool <= 0 ? "extruder" : "extruder" + std::to_string(tool);
@@ -1205,6 +1214,10 @@ MoonrakerClientMock::Impl::gcode_zmod(const std::string& gcode) {
         zmod_active_tool_.store(tool);
         dispatch_status_update({{"zmod_color", {{"active_tool_id", tool}}}});
         return 0;
+    }
+    if (cmd == "PURGE_FILAMENT") {
+        const std::string tool = param("T");
+        return gcode_zmod("_T_IN T=" + (tool.empty() ? std::string("0") : tool));
     }
     if (cmd == "_T_OUT") {
         const int parked = zmod_active_tool_.load();
@@ -1671,7 +1684,7 @@ RequestId MoonrakerClientMock::Impl::send_jsonrpc_body(
     // Fixtures that never simulate a link keep getting answers.
     if (sim_link_down_) {
         if (error_cb) {
-            error_cb(MoonrakerError::connection_lost(method));
+            error_cb(MoonrakerError::connection_lost_unsent(method));
         }
         return kInvalidRequestId;
     }
@@ -2734,6 +2747,8 @@ void MoonrakerClientMock::Impl::dispatch_initial_state() {
 
     if (is_mock_lane_status()) {
         initial_status["lane_status"] = lane_status_json();
+    }
+    if (is_mock_lane_tags()) {
         initial_status[kMockLaneTagsObject] = lane_tags_json();
     }
     merge_mock_ams_hardware_status(initial_status);
@@ -2869,7 +2884,7 @@ void MoonrakerClientMock::Impl::dispatch_historical_temperatures() {
     // Cooling phase = remaining samples (~70s, cools extruder ~20°C to ~40°C)
 
     // Copy callbacks to avoid holding lock during dispatch
-    std::vector<helix::SharedCallback<void(const json&)>> callbacks_copy;
+    std::vector<helix::SharedCallback<void(const NotificationPtr&)>> callbacks_copy;
     {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
         callbacks_copy.reserve(notify_callbacks_.size());
@@ -2986,9 +3001,10 @@ void MoonrakerClientMock::Impl::dispatch_historical_temperatures() {
         json notification = {{"method", "notify_status_update"},
                              {"params", json::array({status_obj, timestamp_sec})}};
 
+        const auto frame = std::make_shared<const json>(std::move(notification));
         for (const auto& cb : callbacks_copy) {
             if (cb) {
-                cb(notification);
+                cb(frame);
             }
         }
     }
@@ -3374,7 +3390,10 @@ void MoonrakerClientMock::Impl::dispatch_manual_probe_update() {
 bool MoonrakerClientMock::Impl::simulate_pa_calibration(
     const std::string& script, helix::SharedCallback<void(const nlohmann::json&)> success_cb,
     helix::SharedCallback<void(const MoonrakerError&)> error_cb) {
-    if (script.rfind("FLOW_CALIBRATE", 0) != 0) {
+    // FLOW_CALIBRATE is the U1's flow calibrator; HELIX_PA_CALIBRATE is the
+    // HelixPrint force gauge companion. Each answers in its own words.
+    const bool gauge = script.rfind("HELIX_PA_CALIBRATE", 0) == 0;
+    if (!gauge && script.rfind("FLOW_CALIBRATE", 0) != 0) {
         return false;
     }
     record_gcode_script(script);
@@ -3392,10 +3411,30 @@ bool MoonrakerClientMock::Impl::simulate_pa_calibration(
 
     if (should_fail) {
         due += std::chrono::milliseconds(kStepMs);
-        pending_pa_lines_.push_back({due, "!! [flow_calibrate] not edit filament info!", true,
-                                     std::move(success_cb), std::move(error_cb)});
-        spdlog::info("[MoonrakerClientMock] FLOW_CALIBRATE: simulating refusal"
-                     " (HELIX_MOCK_PA_FAIL)");
+        pending_pa_lines_.push_back({due,
+                                     gauge ? "!! HELIX_PA: no result: no loaded lane on record"
+                                           : "!! [flow_calibrate] not edit filament info!",
+                                     true, std::move(success_cb), std::move(error_cb)});
+        spdlog::info("[MoonrakerClientMock] {}: simulating refusal (HELIX_MOCK_PA_FAIL)",
+                     gauge ? "HELIX_PA_CALIBRATE" : "FLOW_CALIBRATE");
+        return true;
+    }
+
+    if (gauge) {
+        // The companion's sweep: one line per PA value, then the fitted result.
+        constexpr int kGaugeSteps = 7;
+        for (int i = 1; i <= kGaugeSteps; ++i) {
+            due += std::chrono::milliseconds(kStepMs);
+            pending_pa_lines_.push_back({due,
+                                         fmt::format("// HELIX_PA: step {}/{}", i, kGaugeSteps),
+                                         false, nullptr, nullptr});
+        }
+        due += std::chrono::milliseconds(kStepMs);
+        pending_pa_lines_.push_back({due,
+                                     "// HELIX_PA: measured K=0.0812 (signal/noise 14, 112 steps)",
+                                     true, std::move(success_cb), std::move(error_cb)});
+        spdlog::info("[MoonrakerClientMock] HELIX_PA_CALIBRATE: simulating {} steps (~{}s)",
+                     kGaugeSteps, ((kGaugeSteps + 1) * kStepMs) / 1000);
         return true;
     }
 
@@ -3907,11 +3946,13 @@ void MoonrakerClientMock::Impl::dispatch_shaper_calibrate_response(char axis) {
         {"ei", 56.2f, 0.7f, 0.120f, 4600},       {"2hump_ei", 71.8f, 0.0f, 0.076f, 8800},
         {"3hump_ei", 89.6f, 0.0f, 0.076f, 8800},
     };
+    // Snapmaker's fork appends the fit's score (u1-klipper, klippy/extras/shaper_calibrate.py).
+    const char* fit_tail = printer_type_ == PrinterType::SNAPMAKER_U1 ? ", score = 0.012345" : "";
     for (const auto& sh : shapers) {
         snprintf(buf, sizeof(buf),
                  "Fitted shaper '%s' frequency = %.1f Hz (vibrations = %.1f%%, "
-                 "smoothing ~= %.3f)",
-                 sh.type, sh.freq, sh.vibrations, sh.smoothing);
+                 "smoothing ~= %.3f%s)",
+                 sh.type, sh.freq, sh.vibrations, sh.smoothing, fit_tail);
         lines.emplace_back(buf);
         snprintf(buf, sizeof(buf),
                  "To avoid too much smoothing with '%s' (scv: 25), suggested max_accel "

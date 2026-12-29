@@ -11,26 +11,25 @@
                                    scrollable="true" flex_flow="column" style_pad_gap="#space_md">
       <!-- System info line (e.g. "System: AFC · v1.2.3") -->
       <text_muted name="system_info_label" width="100%" bind_text="ams_device_ops_system_info"/>
-      <!-- The nozzle size of each head lives with the machine's other toolhead settings -->
-      <setting_group name="toolhead_settings_group">
+      <!-- The pages this one opens -->
+      <setting_group name="linked_pages_group">
+        <!-- The nozzle size of each head lives with the machine's other toolhead settings -->
         <setting_action_row name="row_toolhead_settings"
                             label="Toolhead settings" icon="nozzle" bind_description="toolhead_settings_summary"
                             description_min_bp="0" callback="on_ams_device_ops_toolhead_settings"/>
-      </setting_group>
-      <!-- The filament path's sensors: their count, how many are off, amber when one contradicts the path -->
-      <setting_group name="path_sensors_group">
-        <bind_flag_if cond="ams_path_sensor_count eq 0" flag="hidden"/>
+        <!-- The filament path's sensors: their count, how many are off, amber when one contradicts the path -->
         <setting_action_row name="row_path_sensors"
                             label="Sensors" icon="filament_sensor" bind_description="ams_path_sensors_summary"
                             status_alert="ams_path_sensor_conflict" description_min_bp="0"
-                            callback="on_ams_device_ops_path_sensors"/>
+                            callback="on_ams_device_ops_path_sensors">
+          <bind_flag_if cond="ams_path_sensor_count eq 0" flag="hidden"/>
+        </setting_action_row>
       </setting_group>
       <!-- ================================================================== -->
       <!-- Card 1: Quick Actions & Behavior                                    -->
       <!-- ================================================================== -->
       <ui_card name="quick_actions_card"
-               width="100%" height="content" style_radius="#border_radius" style_pad_all="#space_md" flex_flow="column"
-               style_pad_gap="#space_md">
+               width="100%" height="content" style_pad_all="#space_md" flex_flow="column" style_pad_gap="#space_md">
         <!-- Quick Actions Header -->
         <lv_obj width="100%"
                 height="content" style_pad_all="0" flex_flow="row" style_flex_cross_place="center"
@@ -53,7 +52,7 @@
             <event_cb trigger="clicked" callback="on_ams_device_ops_recover"/>
           </ui_button>
           <!-- Abort Button -->
-          <ui_button name="btn_abort" icon="stop" text="Abort" flex_grow="1">
+          <ui_button name="btn_abort" icon="stop" text="Abort" flex_grow="1" first_touch="true">
             <bind_state_if_eq subject="ams_device_ops_can_abort" state="disabled" ref_value="0"/>
             <event_cb trigger="clicked" callback="on_ams_device_ops_abort"/>
           </ui_button>
@@ -213,8 +212,7 @@
       <!-- when no unit has a drawing to pick (builds without unit art).       -->
       <!-- ================================================================== -->
       <ui_card name="unit_type_card"
-               width="100%" height="content" style_radius="#border_radius" style_pad_all="#space_sm" flex_flow="column"
-               style_pad_gap="0">
+               width="100%" height="content" style_pad_all="#space_sm" flex_flow="column" style_pad_gap="0">
         <bind_flag_if_eq subject="ams_unit_type_available" flag="hidden" ref_value="0"/>
         <setting_row name="row_unit_type_unit" label="Unit" icon="view_grid" description="The unit whose drawing to set">
           <bind_flag_if_eq subject="ams_unit_type_many_units" flag="hidden" ref_value="0"/>
@@ -269,8 +267,7 @@
       <!-- Section List (progressive disclosure — rows push detail overlays) -->
       <!-- ================================================================== -->
       <ui_card name="sections_card"
-               width="100%" height="content" style_radius="#border_radius" style_pad_all="#space_sm" flex_flow="column"
-               style_pad_gap="0">
+               width="100%" height="content" style_pad_all="#space_sm" flex_flow="column" style_pad_gap="0">
         <bind_flag_if_eq subject="ams_device_ops_has_backend" flag="hidden" ref_value="0"/>
         <!-- Dynamic section rows container (populated in C++) -->
         <lv_obj name="section_list_container"
@@ -289,7 +286,7 @@
       <!-- No Backend Message (shown when no AMS connected)                   -->
       <!-- ================================================================== -->
       <ui_card name="no_backend_card"
-               width="100%" height="content" style_radius="#border_radius" style_pad_all="#space_lg" flex_flow="column"
+               width="100%" height="content" style_pad_all="#space_lg" flex_flow="column"
                style_flex_cross_place="center" style_pad_gap="#space_sm">
         <bind_flag_if_eq subject="ams_device_ops_has_backend" flag="hidden" ref_value="1"/>
         <icon src="info" size="lg" variant="secondary"/>

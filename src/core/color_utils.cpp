@@ -3,6 +3,8 @@
 
 #include "color_utils.h"
 
+#include "core/text_io.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -347,6 +349,77 @@ std::string get_color_name_from_hex(uint32_t rgb) {
         }
     }
     return helix::describe_color(rgb);
+}
+
+bool mentions_color(std::string_view text) {
+    // Color words in filament names that no hex is described as, in the languages brands
+    // print on their spools.
+    static constexpr std::string_view kProductColors[] = {
+        "grey",     "brown",   "violet", "turquoise",   "beige",   "ivory",  "cream",    "copper",
+        "charcoal", "natural", "olive",  "tan",         "rose",    "khaki",  "lavender", "mint",
+        "maroon",   "peach",   "salmon", "transparent", "schwarz", "weiß",   "weiss",    "rot",
+        "grün",     "blau",    "gelb",   "grau",        "braun",   "silber", "lila",     "rosa",
+        "violett",  "türkis",  "noir",   "blanc",       "rouge",   "bleu",   "vert",     "jaune",
+        "gris",     "negro",   "blanco", "rojo",        "azul",    "verde",  "amarillo", "nero",
+        "bianco",   "rosso"};
+    // A longer color also ends joined words ("Skyblue"); "red" and "tan" end too many others.
+    constexpr size_t kMinJoined = 4;
+    const auto is_color = [](std::string_view word) {
+        const auto same = [word](std::string_view name) {
+            return name.size() >= kMinJoined ? text_io::ends_with_ignore_case(word, name)
+                                             : text_io::equals_ignore_case(word, name);
+        };
+        return std::any_of(kHueNames.begin(), kHueNames.end(), same) || same(kWhite) ||
+               same(kBlack) || same(kGray) ||
+               std::any_of(std::begin(kProductColors), std::end(kProductColors), same) ||
+               std::any_of(std::begin(SPECIAL_COLOR_NAMES), std::end(SPECIAL_COLOR_NAMES),
+                           [&same](const auto& entry) { return same(entry.name); });
+    };
+    const auto in_word = [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return byte >= 0x80 || std::isalpha(byte) != 0;
+    };
+    for (size_t i = 0; i < text.size();) {
+        size_t end = i;
+        while (end < text.size() && in_word(text[end])) {
+            ++end;
+        }
+        if (end > i && is_color(text.substr(i, end - i))) {
+            return true;
+        }
+        i = end + 1;
+    }
+    return false;
+}
+
+std::string without_color_words(std::string_view text) {
+    std::vector<std::string_view> kept;
+    const auto is_shade = [](std::string_view word) {
+        return std::any_of(
+            kLightnessNames.begin(), kLightnessNames.end(),
+            [word](std::string_view shade) { return text_io::equals_ignore_case(word, shade); });
+    };
+    constexpr std::string_view kSpace = " \t";
+    for (size_t i = text.find_first_not_of(kSpace); i != std::string_view::npos;) {
+        const size_t end = std::min(text.find_first_of(kSpace, i), text.size());
+        const std::string_view word = text.substr(i, end - i);
+        // Hues too, but in a product's name they say what it is made of.
+        const bool material = text_io::equals_ignore_case(word, "Wood") ||
+                              text_io::equals_ignore_case(word, "Marble");
+        if (!material && mentions_color(word)) {
+            while (!kept.empty() && is_shade(kept.back())) {
+                kept.pop_back();
+            }
+        } else {
+            kept.push_back(word);
+        }
+        i = text.find_first_not_of(kSpace, end);
+    }
+    std::string out;
+    for (const std::string_view word : kept) {
+        out.append(out.empty() ? "" : " ").append(word);
+    }
+    return out;
 }
 
 } // namespace helix

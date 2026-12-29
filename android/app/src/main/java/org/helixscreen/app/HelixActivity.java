@@ -128,8 +128,9 @@ public class HelixActivity extends SDLActivity {
     private static volatile boolean sKeepScreenOn = true;
 
     /**
-     * True while a kiosk sleep wants the backlight at its minimum. Static and
-     * re-applied from {@link #onResume} for the same reason as {@link #sKeepScreenOn}.
+     * True while a sleep on a panel Android keeps on wants the backlight at its
+     * minimum. A touch, a resume or a focus gain ends it here, on the UI thread, so
+     * the window stays readable even when native code is slow or stuck.
      */
     private static volatile boolean sWindowDim = false;
 
@@ -141,12 +142,12 @@ public class HelixActivity extends SDLActivity {
     private static final float DIM_BRIGHTNESS = 0.01f;
 
     /**
-     * Incremented on every {@link #onResume}. Native code samples this when it
-     * releases the screen lock and again while idle: a change means the app was
-     * paused and resumed (i.e. the panel powered off and came back), which is the
-     * only "wake" signal available when the user never touches our surface.
+     * Incremented whenever the user gets this window back: every {@link #onResume}
+     * and every focus gain. Native code samples it at sleep entry and again while
+     * asleep: a change wakes the display, the only "wake" signal available when the
+     * user never touches our surface.
      */
-    private static volatile int sResumeSeq = 0;
+    private static volatile int sWakeSeq = 0;
 
     /** Keeps printer traffic on the connected Wi-Fi; see {@link WifiBinder}. */
     private WifiBinder mWifiBinder;
@@ -319,6 +320,7 @@ public class HelixActivity extends SDLActivity {
 
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                endWindowDim();
                 if (!mNavBarVisible
                         && !sNavBarAlwaysVisible
                         && decorHeight > 0
@@ -431,6 +433,10 @@ public class HelixActivity extends SDLActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            // The notification shade and dialogs take the focus without pausing the
+            // activity, so closing one gives no onResume.
+            sWakeSeq++;
+            endWindowDim();
             applySystemUi();
         }
     }
@@ -469,13 +475,13 @@ public class HelixActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        // A resume means the panel is on again — the signal native code uses to
-        // wake a display it put to sleep by releasing FLAG_KEEP_SCREEN_ON (#1245).
-        sResumeSeq++;
+        // A resume means the panel is on again and the app is back in front — the
+        // signal native code uses to wake the display (#1245, #2370).
+        sWakeSeq++;
+        endWindowDim();
         // Android may have recreated the window with default flags, so re-apply
         // the desired keep-screen-on state. We are already on the UI thread here.
         applyKeepScreenOn();
-        applyWindowDim();
         setRequestedOrientation(requestedOrientationFor(sOrientationPolicy));
         // Local network access may have been granted in system settings meanwhile.
         LocalNetworkPermission.publish(this);
@@ -653,12 +659,49 @@ public class HelixActivity extends SDLActivity {
     }
 
     /**
-     * True when kiosk mode is on: the KioskHome alias is enabled. Cheap enough to
-     * read at every sleep entry.
+     * True when Android will never turn the panel off on its own, so Display Sleep
+     * must darken it itself: kiosk mode is on, "Stay awake" covers the power source
+     * the tablet is plugged into, or the screen timeout is set to never. Read at
+     * every sleep entry so a settings change takes effect without a restart.
      */
-    public static boolean isKioskMode() {
+    public static boolean hostNeverSleeps() {
         final android.content.Context ctx = SDLActivity.getContext();
         if (ctx == null) return false;
+        final String reason = neverSleepsReason(isKioskMode(ctx), stayOnWhilePluggedSources(ctx),
+                pluggedSources(ctx), screenOffTimeoutMs(ctx));
+        if (!java.util.Objects.equals(reason, sNeverSleepsReason)) {
+            sNeverSleepsReason = reason;
+            Log.i("HelixScreen", reason != null
+                    ? "DisplaySleep: Android never sleeps the panel (" + reason + ")"
+                    : "DisplaySleep: Android sleeps the panel on its timeout");
+        }
+        return reason != null;
+    }
+
+    /** The last reason hostNeverSleeps() logged, so a recheck while asleep logs only changes. */
+    private static String sNeverSleepsReason;
+
+    /** A screen timeout this long is Android's "never". */
+    static final long NEVER_SCREEN_OFF_TIMEOUT_MS = 24L * 60 * 60 * 1000;
+
+    /**
+     * Why Android will never turn the panel off, or null when it will.
+     *
+     * @param stayOnSources Settings.Global.STAY_ON_WHILE_PLUGGED_IN: a mask of
+     *                      BatteryManager.BATTERY_PLUGGED_* sources
+     * @param pluggedSources the source powering the tablet now, 0 on battery
+     * @param screenOffTimeoutMs Settings.System.SCREEN_OFF_TIMEOUT, negative if unknown
+     */
+    static String neverSleepsReason(boolean kiosk, int stayOnSources, int pluggedSources,
+                                    long screenOffTimeoutMs) {
+        if (kiosk) return "kiosk mode";
+        if ((stayOnSources & pluggedSources) != 0) return "stay awake while plugged in";
+        if (screenOffTimeoutMs >= NEVER_SCREEN_OFF_TIMEOUT_MS) return "screen timeout never";
+        return null;
+    }
+
+    /** True when kiosk mode is on: the KioskHome alias is enabled. */
+    private static boolean isKioskMode(android.content.Context ctx) {
         try {
             return ctx.getPackageManager().getComponentEnabledSetting(
                     new android.content.ComponentName(ctx, "org.helixscreen.app.KioskHome"))
@@ -669,9 +712,32 @@ public class HelixActivity extends SDLActivity {
         }
     }
 
+    private static int stayOnWhilePluggedSources(android.content.Context ctx) {
+        return android.provider.Settings.Global.getInt(ctx.getContentResolver(),
+                android.provider.Settings.Global.STAY_ON_WHILE_PLUGGED_IN, 0);
+    }
+
+    /** The BATTERY_PLUGGED_* source powering the tablet, from the sticky battery broadcast. */
+    private static int pluggedSources(android.content.Context ctx) {
+        try {
+            final Intent battery = ctx.registerReceiver(null,
+                    new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            return battery == null ? 0
+                    : battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0);
+        } catch (RuntimeException e) {
+            Log.w("HelixScreen", "battery state unreadable", e);
+            return 0;
+        }
+    }
+
+    private static long screenOffTimeoutMs(android.content.Context ctx) {
+        return android.provider.Settings.System.getLong(ctx.getContentResolver(),
+                android.provider.Settings.System.SCREEN_OFF_TIMEOUT, -1L);
+    }
+
     /**
      * Drop the window brightness override to its minimum (true) or restore the
-     * system brightness (false). Used by kiosk sleep, where the panel stays on so
+     * system brightness (false). Used by a sleep on a panel Android keeps on, where
      * touch keeps working.
      */
     public static void setWindowDim(final boolean dim) {
@@ -688,6 +754,13 @@ public class HelixActivity extends SDLActivity {
         });
     }
 
+    /** Give the window the system brightness back if a sleep dimmed it. UI thread only. */
+    private void endWindowDim() {
+        if (!sWindowDim) return;
+        sWindowDim = false;
+        applyWindowDim();
+    }
+
     /** Push {@link #sWindowDim} onto the window. UI thread only. */
     private void applyWindowDim() {
         Window window = getWindow();
@@ -700,11 +773,38 @@ public class HelixActivity extends SDLActivity {
     }
 
     /**
-     * Number of times {@link #onResume} has run. Read from native code to detect a
-     * pause/resume cycle without a touch event. See {@link #sResumeSeq}.
+     * Number of times the user got this window back. Read from native code to wake
+     * the display without a touch event. See {@link #sWakeSeq}.
      */
-    public static int getResumeSeq() {
-        return sResumeSeq;
+    public static int getWakeSeq() {
+        return sWakeSeq;
+    }
+
+    /**
+     * True while the activity is started and its surface is ready, so a frozen main
+     * loop is a freeze the user sees. Window focus is left out: SDL waits for it
+     * before it resumes the loop, and a focus that never comes is such a freeze.
+     * Split screen is the exception: the other half may hold the focus for as long as
+     * the user works there, with the loop parked until they tap this one.
+     */
+    public static boolean isOnScreen() {
+        return mIsResumedCalled && mSurface != null && mSurface.mIsSurfaceReady
+                && (mHasFocus || !inMultiWindow());
+    }
+
+    private static boolean inMultiWindow() {
+        final SDLActivity activity = mSingleton;
+        return activity != null && activity.isInMultiWindowMode();
+    }
+
+    /** One line for a freeze report: what Android and SDL each think of the window. */
+    public static String describeWindowState() {
+        return "started=" + mIsResumedCalled
+                + " focus=" + mHasFocus
+                + " multiwindow=" + inMultiWindow()
+                + " surface=" + (mSurface != null && mSurface.mIsSurfaceReady)
+                + " sdl=" + mCurrentNativeState + "->" + mNextNativeState
+                + " wakes=" + sWakeSeq;
     }
 
     /** Push {@link #sKeepScreenOn} onto the window. UI thread only. */

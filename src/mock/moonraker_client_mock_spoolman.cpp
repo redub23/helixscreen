@@ -6,6 +6,7 @@
 #include "json_utils.h"
 #include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_client_mock.h"
+#include "moonraker_spoolman_api.h"
 #include "spoolman_tag_uid.h"
 
 #include <spdlog/spdlog.h>
@@ -414,7 +415,8 @@ std::vector<FilamentInfo> MockSpoolmanServer::filament_list() const {
     for (const auto& spool : spools_) {
         if (seen.insert(spool.vendor + "|" + spool.material + "|" + spool.filament_name).second) {
             FilamentInfo f;
-            f.id = next_id++;
+            f.id = spool.filament_id > 0 ? spool.filament_id : next_id;
+            next_id = std::max(next_id, f.id) + 1;
             f.vendor_name = spool.vendor;
             auto vid = vendor_ids.find(spool.vendor);
             f.vendor_id = vid == vendor_ids.end() ? 0 : vid->second;
@@ -439,8 +441,10 @@ json MockSpoolmanServer::spool_json(const SpoolInfo& s) const {
         {"material", or_null(s.material)},
         {"density", 1.24},
         {"diameter", 1.75},
-        {"weight", or_null(s.initial_weight_g)},
-        {"spool_weight", or_null(s.spool_weight_g)},
+        {"weight", or_null(s.filament_weight_g > 0 ? s.filament_weight_g : s.initial_weight_g)},
+        {"spool_weight",
+         or_null(s.filament_spool_weight_g > 0 ? s.filament_spool_weight_g : s.spool_weight_g)},
+        {"price", or_null(s.filament_price)},
         {"color_hex", or_null(s.color_hex)},
         {"multi_color_hexes", or_null(s.multi_color_hexes)},
         {"multi_color_direction", or_null(s.multi_color_direction)},
@@ -472,7 +476,8 @@ json MockSpoolmanServer::spool_json(const SpoolInfo& s) const {
             {"lot_nr", or_null(s.lot_nr)},
             {"comment", or_null(s.comment)},
             {"archived", archived_spool_ids_.count(s.id) > 0},
-            {"extra", json::object()}};
+            {"extra", s.color_name.empty() ? json::object()
+                                           : json{{"color_name", json(s.color_name).dump()}}}};
 }
 
 json MockSpoolmanServer::filament_extra(int filament_id) const {
@@ -505,6 +510,24 @@ bool MockSpoolmanServer::proxy(const json& params, json& result, MoonrakerError&
     auto with_extra = [this](json filament, int filament_id) {
         filament["extra"] = filament_extra(filament_id);
         return filament;
+    };
+
+    // Older Spoolman replaces the whole dict, the stricter of the two behaviors a writer has
+    // to survive. A key with no field definition is refused.
+    auto store_extra = [this, &body, &err](int filament_id) {
+        const json* extra = json_util::find_object(body, "extra");
+        if (extra == nullptr) {
+            return true;
+        }
+        for (auto it = extra->begin(); it != extra->end(); ++it) {
+            if (!filament_field_defined(it.key())) {
+                spdlog::debug("[MockSpoolman] 400: unknown extra field {}", it.key());
+                err = spoolman_error(400);
+                return false;
+            }
+        }
+        filament_extra_[filament_id] = *extra;
+        return true;
     };
 
     auto not_found = [&err](const std::string& kind, int id) {
@@ -590,6 +613,9 @@ bool MockSpoolmanServer::proxy(const json& params, json& result, MoonrakerError&
             str("lot_nr", spool->lot_nr);
             str("comment", spool->comment);
             str("location", spool->location);
+            if (const json* extra = json_util::find_object(body, "extra")) {
+                spool->color_name = helix::spoolman_detail::parse_extra_color_name(*extra);
+            }
             if (auto filament_id = json_util::read_integer_field(body, "filament_id")) {
                 spool->filament_id = *filament_id;
                 for (const auto& f : filament_list()) {
@@ -761,6 +787,9 @@ bool MockSpoolmanServer::proxy(const json& params, json& result, MoonrakerError&
                 }
             }
         }
+        if (!store_extra(filament.id)) {
+            return false;
+        }
         filaments_.push_back(filament);
         result = with_extra(filament_json(filament), filament.id);
         return true;
@@ -792,18 +821,15 @@ bool MockSpoolmanServer::proxy(const json& params, json& result, MoonrakerError&
             if (!temps_valid(body, err)) {
                 return false;
             }
-            if (const json* extra = json_util::find_object(body, "extra")) {
-                // Spoolman refuses a key with no field definition.
-                for (auto it = extra->begin(); it != extra->end(); ++it) {
-                    if (!filament_field_defined(it.key())) {
-                        spdlog::debug("[MockSpoolman] 400: unknown extra field {}", it.key());
-                        err = spoolman_error(400);
-                        return false;
-                    }
+            if (!store_extra(*id)) {
+                return false;
+            }
+            // A spool's record carries its filament's color.
+            for (auto& spool : spools_) {
+                if (const json* hex = json_util::find_member(body, "color_hex");
+                    hex && spool.filament_id == *id) {
+                    spool.color_hex = hex->is_string() ? hex->get<std::string>() : std::string{};
                 }
-                // Older Spoolman replaces the whole dict, the stricter of the two
-                // behaviours a writer has to survive.
-                filament_extra_[*id] = *extra;
             }
             result = {{"id", *id}};
             for (auto& f : filaments_) {
@@ -1122,7 +1148,7 @@ void MockSpoolmanServer::init_mock_spools() {
     spool17.id = 17;
     spool17.vendor = "Sunlu";
     spool17.material = "PETG";
-    spool17.filament_name = "Black PETG";
+    spool17.filament_name = "PETG High Speed";
     spool17.color_hex = "000000";
     spool17.remaining_weight_g = 550.0;
     spool17.initial_weight_g = 1000.0;
@@ -1137,7 +1163,8 @@ void MockSpoolmanServer::init_mock_spools() {
     spool18.id = 18;
     spool18.vendor = "eSUN";
     spool18.material = "PLA+";
-    spool18.filament_name = "PLA+ White";
+    spool18.filament_name = "PLA+";
+    spool18.color_name = "Cold White";
     spool18.color_hex = "FFFFFF";
     spool18.remaining_weight_g = 300.0;
     spool18.initial_weight_g = 1000.0;
@@ -1198,6 +1225,21 @@ void MockSpoolmanServer::init_mock_spools() {
             spdlog::info("[MockSpoolman] Padded mock spool inventory to {} via "
                          "HELIX_MOCK_SPOOLMAN_SPOOLS",
                          spools_.size());
+        }
+    }
+
+    // Spools of one vendor, material and name are spools of one filament.
+    std::map<std::string, int> filament_ids;
+    for (auto& spool : spools_) {
+        const std::string key = spool.vendor + "|" + spool.material + "|" + spool.filament_name;
+        spool.filament_id =
+            filament_ids.emplace(key, static_cast<int>(filament_ids.size()) + 1).first->second;
+    }
+    for (const auto& vendor : vendor_list()) {
+        for (auto& spool : spools_) {
+            if (spool.vendor == vendor.name) {
+                spool.vendor_id = vendor.id;
+            }
         }
     }
 

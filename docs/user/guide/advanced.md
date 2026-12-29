@@ -8,13 +8,10 @@ The panel groups its rows into sections. A row that does not apply to your print
 
 | Section | Rows |
 |---------|------|
-| **CONSOLE** | **Macro Browser**, **G-code Console**, **Host Terminal** (once it is turned on under **HOST ACCESS**) |
-| **MAINTENANCE** | **Cold Pull**, **Dry Filament** |
-| **FILAMENT** | **Spoolman** (it reads **Not configured** when your printer has no Spoolman server) |
+| **CONSOLE** | **Macro Browser**, **G-code Console**, the **Host Terminal** switch and, once it is on, the **Open Terminal** row |
+| **MAINTENANCE** | **Calibration**, **Probe Management**, **Filament Management** (it reads **Spoolman**, **Not configured** when your printer has neither a Spoolman server nor a local spool registry), **Cold Pull**, **Dry Filament** |
 | **HISTORY** | **Print History**, **Notification History**, **Timelapse Videos** |
 | **ADD-ONS** | **Setup Timelapse**, the **HelixPrint Plugin** rows (install, overview, uninstall), the **Helper Macros** rows |
-| **CALIBRATION** | **Calibration**, **Probe Management** |
-| **HOST ACCESS** | The **Host Terminal** switch |
 | **POWER** | **Shutdown**, **Reboot** |
 
 Calibration rows, including **Pressure Advance** on printers that can measure it, are covered in [Calibration & Tuning](calibration.md); **Dry Filament** is covered in [Drying Filament on the Bed](temperature.md#drying-filament-on-the-bed).
@@ -82,19 +79,19 @@ Turn a filter **off** if you want to see that output — for example, turn off "
 
 The Host Terminal is a command-line shell on the computer that runs HelixScreen: the Raspberry Pi, the printer's own board, or the desktop. Use it to check a log, edit a file or run a command without an ssh session. It is off until you turn it on, because anyone at the screen can then run commands there. The shell runs as the user HelixScreen runs as, which is root on most printer firmware, so it can change or break the system, including the printer's firmware.
 
-The feature does not exist on Android, and it is missing from builds that leave it out. Where it is unavailable, neither the **HOST ACCESS** section nor the **Host Terminal** row appears.
+The feature does not exist on Android, and it is missing from builds that leave it out. Where it is unavailable, neither the **Host Terminal** switch nor its row appears.
 
 **Turning it on**
 
-1. Open **Advanced** and scroll to the **HOST ACCESS** section.
-2. Switch **Host Terminal** on.
-3. The **Host Terminal** row, described as "A shell on the machine running this screen", now appears under **CONSOLE**, next to **G-code Console**.
+1. Open **Advanced**. The **Host Terminal** switch is under **CONSOLE**.
+2. Switch it on.
+3. The **Open Terminal** row, described as "A shell on the machine running this screen", now appears right below the switch.
 
 Switch it off in the same place to hide the row again.
 
 **Using it**
 
-1. Tap **Host Terminal** under **CONSOLE**.
+1. Tap the **Open Terminal** row below the switch.
 2. The first time, a warning names the user the shell runs as. Tap **Open Terminal** to continue. It does not ask again.
 3. Tap the terminal to bring up the keyboard and type. Everything you type goes straight to the shell.
 4. Above the terminal, while the on-screen keyboard is up, a row of keys covers what the keyboard lacks: **Ctrl**, **Esc**, **Tab** and the four arrow keys. **Ctrl** latches for the next key you type, so tap **Ctrl** and then **c** to stop a running command. With a hardware keyboard the row is hidden and you type as usual.
@@ -102,7 +99,7 @@ Switch it off in the same place to hide the row again.
 
 When you leave the shell with `exit`, the screen says **The shell exited. Tap the terminal to start a new one.** Tap the terminal to start a fresh shell. If the shell cannot start at all, the message **The shell could not start** gives the reason.
 
-![The HOST ACCESS switch on the Advanced screen](../../images/user/advanced-host-access.png)
+![The Host Terminal switch on the Advanced screen](../../images/user/advanced-host-access.png)
 
 ![The Host Terminal with its key row](../../images/user/advanced-host-terminal.png)
 
@@ -225,7 +222,7 @@ Some macros place a row of **footer buttons** across the bottom of the dialog (o
 
 ## Probe Management
 
-View and control your Z probe. HelixScreen auto-detects your probe type (Cartographer, Beacon, BLTouch, BTT Eddy, Mellow Fly Eddy, Voron Tap, Klicky, or standard probe) and shows type-specific controls.
+View and control your Z probe. HelixScreen reads your probe type from the printer's configuration (Cartographer, Beacon, BLTouch, BTT Eddy, Mellow Fly Eddy, Eddy NG, Klicky, or standard probe) and shows type-specific controls. A Voron Tap is configured like any other probe, so it shows as a standard probe.
 
 1. Navigate to **Advanced > Probe Management** (only visible when a probe is detected)
 2. View probe type, Z-offset, and sensor readings (coil temperature for Cartographer, sensor temperature for Beacon)
@@ -254,9 +251,9 @@ A **power-cycle button** appears on the home panel when power devices are config
 1. Navigate to **Settings > Devices > Power Devices** (hidden when no power devices are detected)
 2. Toggle individual devices on/off with switches
 
-**Main Power Button section:**
+**Main Power Button:**
 
-At the top of the power panel, a **"Main Power Button"** section lets you choose which devices the home panel quick-toggle controls:
+At the top of the power panel, **Main Power Button** lets you choose which devices the home panel quick-toggle controls:
 
 - Selection chips appear for each discovered power device
 - Tap chips to include or exclude devices from the home button
@@ -277,6 +274,31 @@ A locked device behaves as follows **for the whole time a job owns the printer**
 - The status text reads **"Locked during print"**
 
 When no job is running, the device unlocks and toggles normally again — that includes canceling during preparation, which unlocks the device without a print ever having started. Devices without `locked_while_printing` are never locked.
+
+---
+
+## Helper Macros
+
+The **ADD-ONS** section offers HelixScreen's helper macros, a file called `helix_macros.cfg` that **Install Helper Macros** puts next to your `printer.cfg` (and `helix_skips.cfg` next to it on printers that need it). The row reads **Update Helper Macros** when a newer version is waiting. There is no remove button: taking the macros out changes your Klipper config in ways only you can check, so it is done by hand.
+
+**Removing the helper macros by hand**
+
+1. Wait until no print is running.
+2. In `printer.cfg`, delete the `[include helix_macros.cfg]` line, and `[include helix_skips.cfg]` if it is there. Keep a copy of `printer.cfg` first; HelixScreen's install saved one next to it as `printer.cfg.helixbak-<date>-<time>`, but it is from install time.
+3. Search all your config files, `printer.cfg` included, for what depended on the macros. Klipper refuses to start if any of these is left behind:
+   - **A section that only changes ours.** Some setups keep settings for one of our macros in `printer.cfg`, for example `[gcode_macro HELIX_CLEAN_NOZZLE]` with only `variable_brush_x: ...` lines. Without ours that section has no `gcode:`, so delete it, or give it a `gcode:` of your own. Check every `[gcode_macro HELIX_...]` and `[gcode_macro _HELIX_...]` section.
+   - **`[save_variables]`.** If `helix_macros.cfg` holds it (HelixScreen adds it only to a printer that had none), a tool that stores values through it, such as Happy Hare, fails without it. Move the section into `printer.cfg` first.
+   - **Another include of the files**, for example from `moonraker-timelapse`'s setup. Remove the line, or leave the files in place.
+4. Delete `helix_macros.cfg` and `helix_skips.cfg` from the config folder, then restart Klipper.
+5. If Klipper does not start, put the saved `printer.cfg` back and look at the message Klipper shows.
+
+These stop working without the macros:
+
+- **Clean Nozzle** and **Bed Mesh** slots that fall back to the helper macros when your printer has none of its own.
+- **Z Offset by Material**, and **Pressure advance by material**, which use `HELIX_MATERIAL_OFFSET`. The saved values stay in `helix_variables.cfg`.
+- The **Auto Bed Mesh**, **Quad gantry level** and **Z tilt** skip tiles on the print setup screen, when they depended on the macros.
+- **Layer-mode timelapse**, when the timelapse setup added its include to `helix_macros.cfg`.
+- Any macro of yours that calls a `HELIX_` or `_HELIX_` macro, such as `_HELIX_READY` or `_HELIX_PLAN` at the end of `PRINT_START`. Klipper reports an unknown command there, so take those lines out first.
 
 ---
 

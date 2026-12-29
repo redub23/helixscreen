@@ -14,6 +14,7 @@
 #include "core/http_executor.h"
 #include "moonraker_client_mock.h"
 #include "print_start_phase.h"
+#include "printer_state.h"
 #include "thumbnail_processor.h"
 
 #include <spdlog/spdlog.h>
@@ -417,7 +418,10 @@ static std::vector<MockScenario> build_scenarios() {
     // error
     scenarios.push_back({"error", "Klippy error state", []() {
                              set_int("printer_connection_state", 2);
-                             set_int("klippy_state", 3);     // error
+                             get_printer_state().apply_klippy_status(
+                                 {{"state", "error"},
+                                  {"state_message", "Section 'fan' is not a valid config section"}},
+                                 0.0, false);
                              set_int("print_state_enum", 5); // error
                              set_string("print_state", "error");
                              set_int("print_active", 0);

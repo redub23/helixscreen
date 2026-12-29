@@ -61,7 +61,7 @@ F=filament-runout simulation.
 | Flag | Effect |
 |------|--------|
 | `-w`, `--wizard` | Force the first-run configuration wizard |
-| `--wizard-step <step>` | Jump to a specific wizard step (0-15) for testing |
+| `--wizard-step <step>` | Jump to a specific wizard step (0-16) for testing |
 
 `--wizard` is **destructive to wizard-managed config** — it is meant to fully re-run setup, not just re-open it. On startup with `--wizard`, the app clears all wizard-managed state in `settings.json` so a stale or wrong install-time seed is recoverable:
 
@@ -70,6 +70,11 @@ F=filament-runout simulation.
 - Clears the cached hardware snapshot and the wizard's heater/sensor/fan/LED/filament-sensor selections, so stale hardware choices don't trigger false hardware-health warnings.
 
 This is the recovery path when an install-time auto-seed (see [INSTALLER.md](INSTALLER.md)) picked the wrong printer: re-run with `--wizard` to drop the seed and reconfigure from scratch.
+
+### Debug Bundle Without the App (`--send-debug-bundle`)
+
+Sends a debug bundle and prints its share code without starting the UI:
+[CRASH_REPORTER.md](CRASH_REPORTER.md#from-the-command-line).
 
 ### Printer Detection (`--detect-printer`)
 
@@ -308,7 +313,7 @@ Key points for UI contributors:
 
 - **XML layouts load at runtime + hot reload by default** — edit `ui_xml/*.xml`, save, see changes immediately without rebuilding or restarting
 - **Design tokens are mandatory** — use `#space_md`, `#card_bg`, `<text_body>` instead of hardcoded values
-- **7 breakpoint tiers** based on the screen's narrow side, min(width, height): micro (≤272px), tiny (≤390px), small (≤460px), medium (≤550px), large (≤700px), xlarge (701–1000px), xxlarge (>1000px)
+- **7 breakpoint tiers** based on the screen's narrow side, min(width, height): micro (≤300px), tiny (≤390px), small (≤460px), medium (≤550px), large (≤700px), xlarge (701–1000px), xxlarge (>1000px)
 - **Layout overrides** let you provide alternate XML for ultrawide, portrait, or tiny screens without touching the standard layouts
 - **Test at multiple sizes** with `-s WIDTHxHEIGHT`:
   ```bash

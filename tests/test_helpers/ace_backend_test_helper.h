@@ -13,7 +13,6 @@
 #include "json_fwd.h"
 #include "moonraker_types.h"
 
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -73,8 +72,14 @@ class AmsBackendAceTestHelper : public AmsBackendAce {
         return get_system_info();
     }
 
-    DryerInfo get_test_dryer_info() const {
-        return get_dryer_info();
+    DryerInfo get_dryer_info(int unit = 0) {
+        return as<helix::IDryer>()->get_dryer_info(unit);
+    }
+    helix::AmsError start_drying(float temp_c, int duration_min, int fan_pct = -1, int unit = 0) {
+        return as<helix::IDryer>()->start_drying(temp_c, duration_min, fan_pct, unit);
+    }
+    helix::AmsError stop_drying(int unit) {
+        return as<helix::IDryer>()->stop_drying(unit);
     }
 
     // Filament ops refuse unless the backend is started; these tests drive the
@@ -83,16 +88,9 @@ class AmsBackendAceTestHelper : public AmsBackendAce {
         running_ = state;
     }
 
-    // parse_slots_response resizes units[0].slots without touching slot_count
-    // when the size is unchanged, so the two can disagree.
-    void set_stale_slot_count(int count) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        system_info_.units[0].slot_count = count;
-    }
-
     void set_test_action(AmsAction action) {
         std::lock_guard<std::mutex> lock(mutex_);
-        system_info_.action = action;
+        report_action_locked(action);
     }
 
     // Load and unload resolve through this seam, so a test can assert what was
@@ -242,20 +240,4 @@ inline json make_acepro_second_unit_object() {
     unit["slots"] = slots;
     return unit;
 }
-
-// Bootstrap a backend onto two units (`ace_instances` 2, `ace_instance_1` the
-// ACE 2 above) the way Moonraker answers the initial query.
-inline void start_two_unit_backend(AmsBackendAceTestHelper& helper,
-                                   helix::test::FakeMoonrakerClient& client, int current_index) {
-    helper.test_on_started();
-    REQUIRE_FALSE(client.rpc_calls.empty());
-    REQUIRE(client.rpc_calls.back().success_cb);
-    json response = make_acepro_objects_query_response(current_index);
-    json& status = response["result"]["status"];
-    status["ace"]["ace_instances"] = 2;
-    status["ace_instance_1"] = make_acepro_second_unit_object();
-    client.rpc_calls.back().success_cb(response);
-    helix::ui::UpdateQueue::instance().drain();
-}
-
 } // namespace ace_fixtures

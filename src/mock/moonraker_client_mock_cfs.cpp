@@ -11,6 +11,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
@@ -210,6 +212,20 @@ nlohmann::json cfs_fork_box_status_json(const char* boxes, bool k2plus) {
                      {"loaded", false},
                      {"material", ""},
                      {"color", ""}});
+    // Revision 2 and later list each enumerated box with its link state.
+    // HELIX_MOCK_CFS_OFFLINE names the addresses that have stopped answering.
+    const char* offline = std::getenv("HELIX_MOCK_CFS_OFFLINE");
+    nlohmann::json box_reports = nlohmann::json::array();
+    for (const char a : addresses) {
+        const bool online = offline == nullptr || std::strchr(offline, a) == nullptr;
+        box_reports.push_back({{"address", a - '0'},
+                               {"online", online},
+                               {"temp_c", online ? nlohmann::json(26) : nlohmann::json()},
+                               {"humidity_pct", online ? nlohmann::json(31) : nlohmann::json()},
+                               {"status", online ? "OK" : "NO_RESPONSE"},
+                               {"state", online ? nlohmann::json("IDLE") : nlohmann::json()},
+                               {"fault", nullptr}});
+    }
     nlohmann::json box = {
         {"api_version", 1},
         {"api_revision", 4},
@@ -219,6 +235,7 @@ nlohmann::json cfs_fork_box_status_json(const char* boxes, bool k2plus) {
         {"state", "IDLE"},
         {"status", "OK"},
         {"slots", slots},
+        {"boxes", box_reports},
         {"operation", cfs_fork_operation_json(std::getenv("HELIX_MOCK_CFS_OPERATION"))}};
     if (k2plus) {
         box["runout_swap_enabled"] = true;
@@ -242,7 +259,7 @@ nlohmann::json MoonrakerClientMock::Impl::cfs_box_status_json() const {
     }
     // Stock K1 `box` frame: T1 = unit 1, one array entry per bay. Bay A
     // carries a spool; the others report the "none"/-1 sentinels. Same shape
-    // the unit-test fixtures feed parse_stock_box_status().
+    // the unit-test fixtures feed cfs::parse_stock_box().
     auto box = nlohmann::json::parse(R"({
         "state": "connect", "filament": 0, "auto_refill": 0, "enable": 1,
         "same_material": 0,

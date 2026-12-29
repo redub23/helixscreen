@@ -9,6 +9,8 @@
 #include "core/observer_guard.h"
 #include "lvgl/lvgl.h"
 
+#include <vector>
+
 namespace helix {
 
 /// Per-widget state of one ams_slot.
@@ -79,16 +81,20 @@ struct AmsSlotData {
     // for; another material reads its own grade until the unit gives it one.
     std::string short_material;
     std::string short_for;
-    lv_obj_t* status_badge_bg = nullptr;    // Status badge background (colored circle)
-    lv_obj_t* slot_badge = nullptr;         // Slot number label inside status badge
-    lv_obj_t* tool_badge_bg = nullptr;      // Tool badge background (top-left corner)
+    lv_obj_t* status_badge_bg = nullptr; // Status badge background (colored circle)
+    lv_obj_t* slot_badge = nullptr;      // Slot number label inside status badge
+    lv_obj_t* tool_badge_bg = nullptr;   // Tool badge background (top-left corner)
+    // The badge as last painted, kept so a layout can repaint it in its compact form.
+    int badge_tool = -1;
+    std::vector<int> badge_lane_tools;
+    bool badge_compact = false;
     lv_obj_t* container = nullptr;          // The ams_slot widget itself
     lv_obj_t* lane_humidity = nullptr;      // Droplet + value row, under a per-lane lid
     lv_obj_t* lane_humidity_text = nullptr; // The row's value
     lv_obj_t* lane_humidity_drop = nullptr; // The row's drop, filled to the value
     lv_obj_t* lane_temp_row = nullptr;      // Thermometer + value, above the humidity
     lv_obj_t* lane_temp_text = nullptr;
-    lv_obj_t* lane_remaining = nullptr; // Measured remaining length, under the material
+    lv_obj_t* lane_remaining = nullptr; // Remaining length or grams, inside material_label
     bool show_lane_humidity = false;
     lv_obj_t* drying_badge = nullptr;       // Top-right drying-state badge
     lv_obj_t* drying_icons[4] = {};         // Queued, active, complete, cancelled
@@ -106,5 +112,8 @@ void apply_spool_spin(AmsSlotData* data);
 
 /// Observe what turns the spool beyond the slot's own subjects.
 void observe_slot_spin(AmsSlotData* data);
+
+/// How many ams_slot widgets have been made in all: each builds its whole subtree and spool.
+int ams_slots_made();
 
 } // namespace helix

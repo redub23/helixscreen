@@ -52,26 +52,30 @@ std::string_view trim_trailing_slash(std::string_view s) {
     return s;
 }
 
-} // namespace
-
-Selection select_release(std::string_view manifest, std::string_view minisig,
-                         std::string_view channel, const release_signature::ChannelKeys& keys,
-                         std::string_view installed_version, std::string_view board_key,
-                         std::uint64_t slot_bytes, DowngradePolicy downgrade,
-                         std::string_view image_key) {
-    Selection out;
-    if (manifest.size() > kMaxManifestBytes || minisig.size() > kMaxSignatureBytes) {
+/// Whether the signatures hold; if not, @p out says why.
+bool check_signatures(std::string_view manifest, const release_signature::Signatures& sigs,
+                      std::string_view channel, const release_signature::ChannelKeys& keys,
+                      Selection& out) {
+    if (manifest.size() > kMaxManifestBytes || sigs.minisig.size() > kMaxSignatureBytes ||
+        sigs.pqsig.size() > kMaxPqSignatureBytes) {
         out.verdict = Verdict::Malformed;
-        return out;
+        return false;
     }
-    out.signature = release_signature::verify_channel_manifest(manifest, minisig, channel, keys);
+    out.signature = release_signature::verify_channel_manifest(manifest, sigs, channel, keys);
     if (out.signature != release_signature::Verdict::Ok) {
         out.verdict = Verdict::BadSignature;
-        return out;
+        return false;
     }
+    return true;
+}
 
-    // From a std::string, the parser instantiation the rest of the image already carries.
-    const json j = json::parse(std::string(manifest), nullptr, false);
+/// Reads a manifest whose signatures hold. @p manifest is a std::string, the parser instantiation
+/// the rest of the image already carries.
+Selection read_release(const std::string& manifest, std::string_view installed_version,
+                       std::string_view board_key, std::uint64_t slot_bytes,
+                       DowngradePolicy downgrade, std::string_view image_key) {
+    Selection out;
+    const json j = json::parse(manifest, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
         out.verdict = Verdict::Malformed;
         return out;
@@ -125,6 +129,36 @@ Selection select_release(std::string_view manifest, std::string_view minisig,
     rel.app = std::move(image);
     out.verdict = Verdict::Available;
     return out;
+}
+
+} // namespace
+
+Selection select_release(std::string_view manifest, const release_signature::Signatures& sigs,
+                         std::string_view channel, const release_signature::ChannelKeys& keys,
+                         std::string_view installed_version, std::string_view board_key,
+                         std::uint64_t slot_bytes, DowngradePolicy downgrade,
+                         std::string_view image_key) {
+    Selection out;
+    if (!check_signatures(manifest, sigs, channel, keys, out))
+        return out;
+    return read_release(std::string(manifest), installed_version, board_key, slot_bytes, downgrade,
+                        image_key);
+}
+
+Selection select_release(FetchedManifest&& fetched, std::string_view channel,
+                         const release_signature::ChannelKeys& keys,
+                         std::string_view installed_version, std::string_view board_key,
+                         std::uint64_t slot_bytes, DowngradePolicy downgrade,
+                         std::string_view image_key) {
+    Selection out;
+    FetchedManifest held = std::move(fetched);
+    if (!check_signatures(held.manifest, {held.minisig, held.pqsig}, channel, keys, out))
+        return out;
+    // swap, not an assignment: assigning an empty string keeps the old buffer.
+    std::string().swap(held.minisig);
+    std::string().swap(held.pqsig);
+    return read_release(held.manifest, installed_version, board_key, slot_bytes, downgrade,
+                        image_key);
 }
 
 std::string channel_manifest_url(std::string_view mirror_base, std::string_view channel) {
@@ -217,6 +251,85 @@ ApplyResult apply_image(const ImageEntry& image, const std::string& url, ImageSo
     if (!slot.activate(error))
         return ApplyResult::ActivateFailed;
     return ApplyResult::Activated;
+}
+
+bool read_small(ImageSource& source, const std::string& url, std::size_t cap, std::string& body,
+                std::string& error, const SmallReadLimits& limits, const SmallReadHooks& hooks) {
+    const std::int64_t start = hooks.now_ms();
+    std::int64_t total = -1;
+    int resumes = 0;
+    body.clear();
+    while (true) {
+        std::int64_t length = -1;
+        std::uint64_t from = 0;
+        std::string why;
+        bool ok = total < 0 ? source.open(url, length, why)
+                            : source.reopen(url, body.size(), length, from, why);
+        if (ok && total < 0) {
+            // The mirror always declares a length; reading an undeclared one could not be sized.
+            if (length < 0) {
+                error = url + " declared no length";
+                return false;
+            }
+            if (length > static_cast<std::int64_t>(cap)) {
+                error = url + " is larger than " + std::to_string(cap) + " bytes";
+                return false;
+            }
+            if (!hooks.admit(static_cast<std::size_t>(length), error))
+                return false;
+            total = length;
+            body.reserve(static_cast<std::size_t>(total));
+        } else if (ok) {
+            if (length != total) {
+                error = url + " changed length from " + std::to_string(total) + " to " +
+                        std::to_string(length);
+                return false;
+            }
+            if (from == 0)
+                body.clear();
+            else if (from != body.size()) {
+                error = url + " resumed at " + std::to_string(from) + ", not " +
+                        std::to_string(body.size());
+                return false;
+            }
+        }
+        if (ok) {
+            std::uint8_t buf[1024];
+            while (true) {
+                if (hooks.now_ms() - start >= limits.total_ms) {
+                    error = "reading " + url + " took longer than " +
+                            std::to_string(limits.total_ms / 1000) + " s";
+                    return false;
+                }
+                const int n = source.read(buf, sizeof(buf));
+                if (n < 0) {
+                    why = "read failed";
+                    break;
+                }
+                if (n == 0) {
+                    if (body.size() == static_cast<std::size_t>(total))
+                        return true;
+                    why = "ended at " + std::to_string(body.size()) + " of " +
+                          std::to_string(total) + " bytes";
+                    break;
+                }
+                if (body.size() + static_cast<std::size_t>(n) > static_cast<std::size_t>(total)) {
+                    error = url + " is longer than " + std::to_string(total) + " bytes";
+                    return false;
+                }
+                body.append(reinterpret_cast<const char*>(buf), static_cast<std::size_t>(n));
+            }
+        }
+        if (resumes >= limits.max_resumes ||
+            hooks.now_ms() - start + limits.pause_ms >= limits.budget_ms) {
+            error = "reading " + url + " failed: " + why;
+            return false;
+        }
+        ++resumes;
+        hooks.log("retry " + std::to_string(resumes) + " of " + url + " at byte " +
+                  std::to_string(body.size()) + ": " + why);
+        hooks.sleep_ms(limits.pause_ms);
+    }
 }
 
 HeaderLastWriter::HeaderLastWriter(PartitionIo& io, std::size_t sector_bytes)

@@ -32,7 +32,7 @@ struct IdleInputs {
     bool has_screensaver = false;
     bool saver_running = false;
     bool wake_requested = false; ///< The input wrapper saw a press while asleep or dimmed.
-    bool host_resumed = false;   ///< The host powered the panel back on (Android).
+    bool host_resumed = false;   ///< The user came back to the app (app builds).
     bool is_preview = false;     ///< The running screensaver is a settings preview.
     uint32_t preview_elapsed_ms = 0;
     /// Someone is watching the screen through the remote screen server. Idle may dim and
@@ -302,26 +302,24 @@ inline SleepMechanism select_sleep_mechanism(bool host_owns_panel, bool use_hard
 }
 
 /**
- * @brief Whether a host-sleeping display must self-wake (#1245). Pure.
+ * @brief The mechanism an Android sleep under way moves to when Android starts or stops
+ *        keeping the panel awake, such as the tablet being unplugged under "Stay awake
+ *        while plugged in" (prestonbrown/helixscreen#2370). Pure.
  *
- * Android pauses the app when it powers the panel down and resumes it when the
- * panel comes back — and neither transition is a touch, so the normal
- * activity-based wake never fires. Left alone, m_display_sleeping would stay
- * true with keep-screen-on still cleared: the device would immediately re-sleep
- * and the sleep callbacks (camera suspend) would never resume.
- * HelixActivity.onResume() bumps a counter; a change in it while host-sleeping
- * means the panel is on again.
+ * Android only; every other mechanism stays as it is.
  *
- * Only meaningful while HostSleep is the active mechanism — a resume must not
- * spuriously wake a hardware-blank / power-off / overlay device.
- *
- * @param sleeping_via_host   Currently asleep via SleepMechanism::HostSleep
- * @param resume_seq_at_sleep Resume counter captured when sleep was entered
- * @param resume_seq_now      Resume counter right now
+ * @param current            The mechanism the sleep is using now
+ * @param host_never_sleeps  Android keeps the panel awake right now
  */
-inline bool host_sleep_needs_wake(bool sleeping_via_host, int resume_seq_at_sleep,
-                                  int resume_seq_now) {
-    return sleeping_via_host && resume_seq_now != resume_seq_at_sleep;
+inline SleepMechanism android_sleep_after_host_change(SleepMechanism current,
+                                                      bool host_never_sleeps) {
+    if (current == SleepMechanism::SoftwareOverlay && !host_never_sleeps) {
+        return SleepMechanism::HostSleep;
+    }
+    if (current == SleepMechanism::HostSleep && host_never_sleeps) {
+        return SleepMechanism::SoftwareOverlay;
+    }
+    return current;
 }
 
 /**

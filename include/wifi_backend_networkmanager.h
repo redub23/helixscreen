@@ -10,6 +10,7 @@
 // Linux Implementation: NetworkManager fallback via nmcli
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -73,6 +74,7 @@ class WifiBackendNetworkManager : public WifiBackend {
     bool is_radio_enabled() const override;
     ConnectionStatus get_status() override;
     bool supports_5ghz() const override;
+    bool radio_known_24ghz_only() const override;
 
     /// NetworkManager has no regulatory-domain setting of its own, so the
     /// country goes to the kernel through `iw reg`. Supported where iw is
@@ -111,6 +113,13 @@ class WifiBackendNetworkManager : public WifiBackend {
     /// True while connect_thread_func() runs nmcli: its exit decides the join,
     /// so a status poll then reports a link it sees but does not announce it.
     std::atomic<bool> connect_in_flight_{false};
+    /// How long join_held() waits for the link to settle on the joined network.
+    std::chrono::milliseconds join_settle_time_{5000};
+    /// How far apart the two good readings that confirm a join are.
+    std::chrono::milliseconds join_confirm_span_{1000};
+    /// Cleared when nmcli rejects the status poll's `--rescan no` as a usage
+    /// error: nmcli before 1.12 has no such option.
+    std::atomic<bool> list_rescan_option_{true};
 
     // Cached scan results (protected by mutex)
     std::mutex networks_mutex_;
@@ -146,6 +155,9 @@ class WifiBackendNetworkManager : public WifiBackend {
     // 5GHz support — computed once at start(), never changes
     std::atomic<bool> supports_5ghz_cached_{false};
     std::atomic<bool> supports_5ghz_resolved_{false};
+    /// The radio said it lacks 5 GHz (WIFI-PROPERTIES "5GHZ:no", or an iw
+    /// channel list with no 5 GHz entry), as opposed to detection failing.
+    std::atomic<bool> known_24ghz_only_{false};
     /// `iw` is installed and this process may set the regulatory domain
     /// (root or CAP_NET_ADMIN). Resolved in start(), off the LVGL thread.
     std::atomic<bool> country_settable_{false};
@@ -250,6 +262,9 @@ class WifiBackendNetworkManager : public WifiBackend {
     /// SSIDs NetworkManager holds a saved Wi-Fi profile for.
     std::vector<std::string> saved_ssids();
 
+    /// UUIDs of the saved Wi-Fi profiles whose SSID is `ssid`.
+    std::vector<std::string> saved_profile_uuids(const std::string& ssid);
+
     /// Shared body of connect_network() and connect_saved_network().
     WiFiError start_connect(const std::string& clean_ssid, const std::string& password,
                             bool is_hidden, bool saved_join);
@@ -273,6 +288,13 @@ class WifiBackendNetworkManager : public WifiBackend {
      */
     void fire_event(const std::string& event_name, const std::string& data = "");
 
+    /// A scan's networks from `device wifi list` output, noting their bands on
+    /// the radio (note_scanned_bands).
+    std::vector<WiFiNetwork> read_scan(const std::string& output);
+
+    /// Marks the radio dual-band once a scan holds a 5 GHz network.
+    void note_scanned_bands(const std::vector<WiFiNetwork>& networks);
+
     // Thread functions for async operations
     void scan_thread_func();
     void connect_thread_func(std::string ssid, std::string password, bool is_hidden,
@@ -290,18 +312,101 @@ class WifiBackendNetworkManager : public WifiBackend {
     /// nmcli matches <ssid> against its scan cache; a hidden SSID is never in
     /// it, so a hidden join needs the explicit `hidden yes` pair or nmcli
     /// refuses with "No network with SSID found".
+    /// A non-empty `profile_name` adds `name <profile_name>`: nmcli then reuses
+    /// only a profile of that name, and creates it when there is none.
     static std::vector<std::string> connect_argv(const std::string& ssid,
                                                  const std::string& password, bool is_hidden,
-                                                 const std::string& iface);
+                                                 const std::string& iface,
+                                                 const std::string& profile_name = "");
 
     // Single fork/exec of `nmcli device wifi connect`. Returns exit_code + stderr.
     // Honours connect_active_ for cancellation.
     ConnectAttempt try_nmcli_connect(const std::string& ssid, const std::string& password,
-                                     bool is_hidden);
+                                     bool is_hidden, const std::string& profile_name = "",
+                                     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-    // Delete a saved connection profile by id. Best-effort, fork/exec to avoid
-    // shell injection with caller-supplied SSIDs. Returns true if nmcli exited 0.
-    bool delete_connection_profile(const std::string& profile_id);
+    /// `nmcli <args>` without a shell, stderr captured. A `cancellable` run is
+    /// killed once connect_active_ drops.
+    ConnectAttempt run_nmcli(const std::vector<std::string>& args,
+                             std::chrono::milliseconds timeout, bool cancellable = true);
+
+    struct SavedKey {
+        std::string uuid;
+        std::string psk;
+    };
+
+    /// The first of `uuids` whose personal WPA/WPA3 key can be rewritten and
+    /// put back, with the key it holds.
+    std::optional<SavedKey> updatable_profile(const std::vector<std::string>& uuids);
+
+    /// Writes the profile's key. `temporary` changes what NetworkManager holds
+    /// in memory and leaves the file, and is cancellable; otherwise it is saved.
+    ConnectAttempt set_profile_key(const std::string& uuid, const std::string& psk, bool temporary);
+
+    /// Whether the interface got past association with profile `uuid`, which
+    /// means its key was accepted. True when that cannot be read.
+    bool past_association(const std::string& uuid);
+
+    /// Whether a failed typed join may be retried on a fresh profile: nmcli
+    /// tried the network and the activation failed. A network out of range,
+    /// a refused permission, bad input or a failed fork is not retried.
+    static bool may_retry_on_fresh_profile(const ConnectAttempt& attempt);
+
+    /// The fields read from each old profile.
+    static constexpr const char* kProfileSettingFields =
+        "connection.interface-name,connection.autoconnect,connection.autoconnect-priority,"
+        "ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes,ipv6.method,"
+        "ipv6.addresses,802-11-wireless.cloned-mac-address,802-11-wireless.mode,"
+        "802-11-wireless-security.key-mgmt,802-11-wireless-security.psk-flags";
+
+    /// `key:value` lines of terse nmcli output, by key.
+    std::map<std::string, std::string> parse_terse_fields(const std::string& output);
+
+    /// Whether a profile's kProfileSettingFields hold anything a new profile
+    /// made by `nmcli device wifi connect` would not: an address, gateway, DNS
+    /// or route, a non-DHCP method, a cloned MAC, autoconnect off, a priority or
+    /// enterprise security.
+    static bool profile_holds_own_settings(const std::map<std::string, std::string>& fields);
+
+    /// Sorts the SSID's old profiles for a fresh-profile retry: `replaced` gets
+    /// those on this radio or unbound and not active on another device. False
+    /// when one of those holds settings of its own, which a new profile would
+    /// silently drop, or when a profile cannot be read: nothing is replaced then.
+    /// `malformed_only` also refuses a profile that names its key-mgmt.
+    bool replaceable_profiles(const std::vector<std::string>& uuids,
+                              std::vector<std::string>& replaced, bool malformed_only = false);
+
+    /// What the interface showed after nmcli's exit 0.
+    enum class JoinCheck {
+        HELD,        ///< On the network in two readings join_confirm_span_ apart
+        UNCONFIRMED, ///< Seen there with no time for a second reading, or never readable
+        NOT_HELD,
+    };
+
+    /// join_held()'s decision, fed one reading of the interface at a time.
+    struct JoinWatch {
+        std::chrono::steady_clock::time_point deadline;
+        std::chrono::milliseconds confirm_span;
+        std::chrono::steady_clock::time_point next{}; ///< When to read again
+        std::optional<std::chrono::steady_clock::time_point> good_since{};
+        bool state_read = false;
+
+        /// Takes a reading made at `now`: whether the interface is on the
+        /// network, nullopt when it could not be read. Returns the answer once
+        /// there is one, else nullopt with `next` set.
+        std::optional<JoinCheck> take(std::optional<bool> on_network,
+                                      std::chrono::steady_clock::time_point now);
+    };
+
+    /// Whether the interface stays activated on `ssid`, DHCP answered or not,
+    /// which nmcli's exit 0 alone does not show. Waits for up to
+    /// join_settle_time_ but not past `deadline`.
+    JoinCheck join_held(const std::string& ssid, std::chrono::steady_clock::time_point deadline);
+
+    // Delete a saved connection profile, selected by "id" (its name) or "uuid".
+    // Best-effort, fork/exec to avoid shell injection with caller-supplied SSIDs.
+    // Returns true if nmcli exited 0.
+    bool delete_connection_profile(const char* selector, const std::string& value);
 
     /**
      * @brief Ask NetworkManager whether the WiFi radio is on

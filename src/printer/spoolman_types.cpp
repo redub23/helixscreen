@@ -98,10 +98,11 @@ bool fuzzy_match_any_word(const std::string& term, const std::string& searchable
 // Spool Filtering
 
 std::string build_searchable_text(const SpoolInfo& spool) {
-    // "#ID vendor material filament_name location", lowercased. filter_spools
+    // "#ID vendor material filament_name color_label location", lowercased. filter_spools
     // matches its terms against exactly this blob.
     std::string searchable = "#" + std::to_string(spool.id) + " " + spool.vendor + " " +
-                             spool.material + " " + spool.filament_name + " " + spool.location;
+                             spool.material + " " + spool.filament_name + " " +
+                             spool.color_label() + " " + spool.location;
     searchable = helix::text_io::to_lower(searchable);
     return searchable;
 }

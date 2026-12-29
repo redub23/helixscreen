@@ -16,9 +16,11 @@ namespace {
 
 // text_body, text_small and text_xs: the widgets every filename label is.
 void load_for_filename_fonts() {
-    system::CjkFontManager::instance().ensure_filename_glyphs({theme_manager_get_font("font_body"),
-                                                               theme_manager_get_font("font_small"),
-                                                               theme_manager_get_font("font_xs")});
+    // The CJK sizes are keyed on the compiled faces, which the small text fonts wrap.
+    system::CjkFontManager::instance().ensure_filename_glyphs(
+        {theme_manager_get_font("font_body"),
+         theme_compiled_face(theme_manager_get_font("font_small")),
+         theme_compiled_face(theme_manager_get_font("font_xs"))});
 }
 
 std::atomic<bool> g_load_queued{false};
@@ -42,6 +44,7 @@ void on_displayed_filename(std::string_view /*name*/) {
 
 void init_cjk_fonts(const std::string& lang) {
     system::CjkFontManager::instance().on_language_changed(lang);
+    system::CjkFontManager::instance().enable_hangul();
     gcode::set_displayed_filename_hook(&on_displayed_filename);
 }
 

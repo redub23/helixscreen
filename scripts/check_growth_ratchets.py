@@ -45,6 +45,12 @@ Also on the whole tree at HEAD: inside an LV_EVENT_DELETE callback, a WidgetRef 
 compared with the event's target. Its own hook can run first, so it already reads nullptr
 and the comparison is silently false; the callback asks names_dying() instead.
 
+Also on the working tree: the setting rows everybody sees on the shared settings pages
+(SHARED_SETTINGS_PAGES) number at most the shared_settings row of tests/ceiling.tsv. A row
+hidden on some printers or by another setting, a unit choice, and a feature's own page do
+not count. A branch that raises the row carries a
+`Settings-ceiling: approved by Preston, <reason>` commit line.
+
 Every finding exits 1. File size is not judged here: scripts/ratchet_report.py counts
 the C++ files over FILE_CAP lines each week.
 
@@ -60,6 +66,7 @@ import argparse
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
@@ -68,6 +75,13 @@ from source_strip import blank_cxx
 # The line count past which scripts/ratchet_report.py counts a C++ file as oversized:
 # p97 of the tree's C++ files (median 180, p95 ~1080).
 FILE_CAP = 1500
+
+CEILING = "tests/ceiling.tsv"
+# The pages every user scrolls through. A feature's own page is not one.
+SHARED_SETTINGS_PAGES = tuple(f"ui_xml/settings_{name}_overlay.xml" for name in (
+    "appearance", "display", "printing", "safety", "system", "touch"))
+SETTING_TAGS = {"setting_toggle_row", "setting_dropdown_row", "setting_slider_row"}
+UNIT_ROWS = {"row_speed_flow_units", "row_temp_unit"}
 
 CXX_SOURCES = (":(glob)src/**/*.cpp", ":(glob)src/**/*.h", ":(glob)include/**/*.h",
                ":(glob)tests/**/*.cpp", ":(glob)tests/**/*.h")
@@ -652,6 +666,45 @@ def report(root: Path) -> int:
     return 0
 
 
+def shared_settings(root: Path) -> int:
+    """Setting rows on the shared pages that no flag ever hides, those in a component of
+    their own included."""
+    xml = root / "ui_xml"
+    if not xml.is_dir():
+        return 0
+
+    def count(element) -> int:
+        if any(child.tag.startswith("bind_flag_if") and child.get("flag") == "hidden"
+               for child in element):
+            return 0
+        kind = element.get("extends") if element.tag == "view" else element.tag
+        if element.tag.endswith("_row") and element.tag not in SETTING_TAGS:
+            for file in (xml / f"{element.tag}.xml", xml / "components" / f"{element.tag}.xml"):
+                if file.is_file() and not element.tag.startswith("setting_"):
+                    return count(ET.parse(file).getroot().find("view"))
+        own = kind in SETTING_TAGS and element.get("name") not in UNIT_ROWS
+        return own + sum(count(child) for child in element)
+
+    missing = [page for page in SHARED_SETTINGS_PAGES if not (root / page).is_file()]
+    if missing:
+        sys.exit(f"❌ no {', '.join(missing)}: name the page's new file in SHARED_SETTINGS_PAGES")
+    return sum(count(ET.parse(root / page).getroot()) for page in SHARED_SETTINGS_PAGES)
+
+
+def settings_cap(text: str) -> int | None:
+    for line in text.splitlines():
+        name, _, value = line.partition("\t")
+        if name == "shared_settings" and value.strip().isdigit():
+            return int(value)
+    return None
+
+
+def committed_settings_cap(root: Path, rev: str) -> int | None:
+    if not git(root, "ls-tree", "--name-only", rev, "--", CEILING):
+        return None
+    return settings_cap(git(root, "show", f"{rev}:{CEILING}"))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", help="REV, or 'auto' for diff_base.py's fork point")
@@ -681,6 +734,18 @@ def main(argv=None) -> int:
         for hit in compares:
             print(f"❌ {hit}: a WidgetRef compared with the target in an LV_EVENT_DELETE callback. "
                   f"Its hook can run first and read nullptr; use names_dying(target)")
+        return 1
+    controls = shared_settings(root)
+    ceiling = root / CEILING
+    cap = settings_cap(ceiling.read_text(encoding="utf-8")) if ceiling.is_file() else None
+    if controls and cap is None:
+        print(f"❌ {CEILING} has no whole-number shared_settings row")
+        return 1
+    if controls and controls > cap:
+        print(f"❌ the shared settings pages hold {controls} rows everybody sees, at most "
+              f"{cap} ({CEILING}). Put the setting on its feature's page, show it only where "
+              f"it applies, make it automatic or let it replace one. Only Preston raises the "
+              f"cap: ask, never edit it on your own")
         return 1
     if not args.base:
         ap.error("--base is required")
@@ -744,6 +809,14 @@ def main(argv=None) -> int:
         failures.append(f"static active-instance pointers grew by {grown} ({names}): route "
                         f"the XML callback through the widget's user data or an existing "
                         f"owner instead of a new static")
+
+    was = committed_settings_cap(root, fork)
+    now = committed_settings_cap(root, "HEAD")
+    if was is not None and now is not None and now > was and not re.search(
+            r"^Settings-ceiling: *approved by Preston, *\S", git(root, "log", "--format=%B",
+                                                                f"{fork}..HEAD"), re.M):
+        failures.append(f"{CEILING} raises shared_settings from {was} to {now} without a "
+                        f"'Settings-ceiling: approved by Preston, <reason>' commit line")
 
     if failures:
         for f in failures:

@@ -16,7 +16,7 @@ The settings live at **Settings > Printing > Spoolman > Barcode Scanner**. They 
 
 A scan only counts while the **Scan Spool QR Code** screen is open. Open it from **Scan QR Code** in a filament slot's menu, from **Scan Label** at the top of a slot's spool editor, or from the external spool's menu. Outside that screen a scanner is just a keyboard, so what you scan is typed into whatever field is focused.
 
-If no scanner is set up, or the one you chose is not plugged in, the screen uses the printer's webcam instead ("Point camera at QR code on spool"). **On a printer whose bed moves in Z, opening this screen first moves Z to 150 mm when the printer is homed and lower than that, to make room for the camera view. Keep the bed and the area below it clear.** With no webcam it says "No camera" and asks you to use a USB barcode scanner. When your chosen scanner is attached, the screen says "Scan the spool label with your barcode scanner" and skips the camera. The screen closes by itself after 60 seconds without a scan.
+If no scanner is set up, or the one you chose is not plugged in, the screen uses the printer's webcam instead ("Point camera at QR code on spool"). **On a printer whose bed moves in Z, opening this screen first moves Z to 150 mm when the printer is homed and lower than that, to make room for the camera view. Keep the bed and the area below it clear.** To scan with another camera, such as a webcam registered with Moonraker, choose it under **Camera for scanning labels** in the Barcode Scanner settings. **Auto** keeps the printer's own camera. Any other camera is held up to the spool by hand, so the bed does not move. With no webcam it says "No camera" and asks you to use a USB barcode scanner. When your chosen scanner is attached, the screen says "Scan the spool label with your barcode scanner" and skips the camera. The screen closes by itself after 60 seconds without a scan.
 
 ---
 
@@ -26,12 +26,12 @@ Most USB barcode scanners present themselves as a plain keyboard, so no driver i
 
 1. Plug the scanner into any USB port.
 2. Open **Settings > Printing > Spoolman > Barcode Scanner**.
-3. Under **USB Devices**, tap your scanner to select it (a check mark shows the choice, and **Selected** at the top names it). Tap **Refresh** if it is not listed. **Auto-detect** ("Use first HID scanner found") is the default and picks a keyboard-like device for you, but choosing your scanner by name is more reliable.
+3. Under **USB Devices**, tap your scanner to select it (a check mark shows the choice, and **Selected scanner** at the top names it). Tap **Refresh** if it is not listed. **Auto-detect** ("Use first HID scanner found") is the default and picks a keyboard-like device for you, but choosing your scanner by name is more reliable.
 4. Open the scan screen as described above and scan a Spoolman label.
 
 ### Keyboard Layout
 
-A scanner sends key codes for the keyboard layout it was programmed with, and HelixScreen cannot tell which that is. If scanned text comes out garbled, set **Layout** under **Keyboard Layout** to the layout the scanner uses:
+A scanner sends key codes for the keyboard layout it was programmed with, and HelixScreen cannot tell which that is. If scanned text comes out garbled, set **Keyboard Layout** to the layout the scanner uses:
 
 - **US QWERTY** (the default, right for most scanners)
 - **German QWERTZ**
@@ -127,7 +127,7 @@ sudo systemctl restart helixscreen
 | "Pairing did not complete" | The scanner was not in pairing mode. Turn it off and on, then tap **Pair** again. |
 | "Scanner bonded but didn't attach as a keyboard" | See [Pairing warnings](#pairing-warnings). |
 | Scanned text appears in a text field instead of selecting a spool | Open the **Scan Spool QR Code** screen before scanning. |
-| Scanned text has wrong characters | Set the right **Layout** under **Keyboard Layout**. |
+| Scanned text has wrong characters | Set the right **Keyboard Layout**. |
 | The scan screen shows the camera although a scanner is plugged in | Select the scanner by name under **USB Devices** (or pair it); **Auto-detect** does not count as a chosen scanner. |
 | Another tool stopped seeing the scanner after HelixScreen was installed | Blacklist the device; see [Sharing a scanner with another tool](#sharing-a-scanner-with-another-tool-device-blacklist). |
 

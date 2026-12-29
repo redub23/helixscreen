@@ -47,7 +47,7 @@ Then a tap on the plate opens the Motion panel, like a tap anywhere else on the 
 At 2x3 and larger, three preset buttons sit under the plate. By default they are **Front**, **Center** and **Park**. On a printer with docked tools (a tool changer or the Snapmaker U1) the third button is **Dock tool** instead. To change them:
 
 1. Enter Edit Mode and open the Toolhead widget's menu.
-2. Tap **Configure**. The **Presets** picker opens with a tab for each of the three buttons.
+2. Tap **Configure**. The **Toolhead Presets** page opens with a tab for each of the three buttons.
 3. Pick a tab, then pick what that button does. Your choice is saved straight away.
 
 | Choice | What the button does |
@@ -94,9 +94,9 @@ The Tool Switcher widget lets you change the active tool on multi-tool printers,
 
 Each tool gets its own button, sized so a fingertip can always hit it. How much the widget shows depends on how big you make it:
 
-- **A row of tool buttons** when every tool fits: one button per tool, with the mounted tool highlighted. Each button shows the tool's friendly name over its G-code number ("Tool 1" over "T0"), or just "T0" when the button is narrow. A strip along the bottom of the button shows the color of the filament loaded in that tool.
+- **A row of tool buttons** when every tool fits: one button per tool, with the mounted tool highlighted. Each button shows the tool's friendly name over its G-code number ("Tool 1" over "T0"), or just "T0" when the button is narrow, with the tool's temperature under it where there is room. While a tool heats, that line also shows its target (165/250°): red is heating, green is at temperature. A strip along the bottom of the button shows the color of the filament loaded in that tool. A tool known to have no filament says **Empty** there, or shows an outline on a small button; plain gray means HelixScreen does not know what is loaded.
 - **One large button** when the tools do not all fit at a usable size. It shows the mounted tool, for example "Tool 2 (T1)", and its temperature when there is room. Tap it to open a **tool picker** listing every tool.
-- **A detail list** under the row on tall widgets: the mounted tool's material and temperature first, then the other tools in smaller text. Temperatures of 150°C and up show in the hot color.
+- **A detail list** under the row on tall widgets: the mounted tool's material and temperature first, then the other tools in smaller text. A tool that is heating shows its target too.
 
 On a Snapmaker U1 the tools are called toolheads ("Toolhead 1"). If your Klipper config gives a tool its own name, such as `[tool Left]` with klipper-toolchanger, that name appears instead of "Tool N": "Left (T0)", or "T0" where space is tight.
 

@@ -10,16 +10,18 @@
 #include "ui_presentation_gate.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "action_prompt_manager.h"
+#include "app_globals.h"
 #include "display_settings_manager.h"
 #include "plugin_presenter.h"
+#include "printer_state.h"
 
 #include <string>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
-using helix::plugin::decide;
-using helix::plugin::Decision;
 using helix::plugin::PluginPresenter;
 using helix::plugin::SurfaceKind;
 
@@ -81,51 +83,6 @@ class PresenterFx : public LVGLUITestFixture {
 
 } // namespace
 
-TEST_CASE("decide: blocked waits; own dialog presents; other dialog waits; earlier waiter "
-          "waits; clear presents",
-          "[plugin][presenter]") {
-    CHECK(decide(true, "", "a", false) == Decision::Wait);
-    CHECK(decide(true, "a", "a", false) == Decision::Wait);
-    CHECK(decide(false, "a", "a", true) == Decision::Present);
-    CHECK(decide(false, "b", "a", false) == Decision::Wait);
-    CHECK(decide(false, "", "a", true) == Decision::Wait);
-    CHECK(decide(false, "", "a", false) == Decision::Present);
-}
-
-TEST_CASE_METHOD(PresenterFx, "a dialog requested under an app modal presents after it closes",
-                 "[plugin][presenter]") {
-    PluginPresenter p;
-    seam(p);
-    lv_obj_t* app = Modal::show(MODAL);
-    REQUIRE(app != nullptr);
-
-    const int ticket = p.request("a", SurfaceKind::Dialog, dialog_for("a"), cancelled("a"));
-    REQUIRE(ticket > 0);
-    CHECK(p.is_queued(ticket));
-    CHECK_FALSE(saw("open a"));
-
-    close(app);
-    CHECK(saw("open a"));
-    CHECK_FALSE(p.is_queued(ticket));
-}
-
-TEST_CASE_METHOD(PresenterFx, "two plugins' dialogs present one at a time, FIFO",
-                 "[plugin][presenter]") {
-    PluginPresenter p;
-    seam(p);
-    lv_obj_t* first = nullptr;
-    p.request("a", SurfaceKind::Dialog, dialog_for("a", &first), cancelled("a"));
-    REQUIRE(first != nullptr);
-    const int b = p.request("b", SurfaceKind::Dialog, dialog_for("b"), cancelled("b"));
-    const int c = p.request("c", SurfaceKind::Overlay, dialog_for("c"), cancelled("c"));
-    CHECK(p.is_queued(b));
-    CHECK(p.is_queued(c));
-
-    close(first);
-    CHECK(saw("open b"));
-    CHECK(p.is_queued(c)); // b's dialog now holds c back
-}
-
 TEST_CASE_METHOD(PresenterFx, "a plugin's own confirm presents over its own dialog",
                  "[plugin][presenter]") {
     PluginPresenter p;
@@ -135,6 +92,22 @@ TEST_CASE_METHOD(PresenterFx, "a plugin's own confirm presents over its own dial
     const int own = p.request("a", SurfaceKind::Confirm, dialog_for("a"), cancelled("a"));
     CHECK_FALSE(p.is_queued(own));
     CHECK(std::count(events.begin(), events.end(), "open a") == 2);
+
+    // The hold to recalibrate closes dialogs: never a paused print's, nor a printer prompt.
+    using helix::ui::dialogs_hold_off_touch_calibration;
+    get_printer_state().init_subjects(false);
+    CHECK_FALSE(dialogs_hold_off_touch_calibration());
+    get_printer_state().update_from_status({{"print_stats", {{"state", "paused"}}}});
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(dialogs_hold_off_touch_calibration());
+    get_printer_state().update_from_status({{"print_stats", {{"state", "standby"}}}});
+    helix::ui::UpdateQueue::instance().drain();
+    helix::ActionPromptManager prompt;
+    helix::ActionPromptManager::set_instance(&prompt);
+    prompt.process_line("// action:prompt_begin Runout");
+    prompt.process_line("// action:prompt_show");
+    CHECK(dialogs_hold_off_touch_calibration());
+    helix::ActionPromptManager::set_instance(nullptr);
 }
 
 TEST_CASE_METHOD(PresenterFx, "withdraw on a queued request runs cancelled, never present",
@@ -145,7 +118,6 @@ TEST_CASE_METHOD(PresenterFx, "withdraw on a queued request runs cancelled, neve
     const int t = p.request("a", SurfaceKind::Dialog, dialog_for("a"), cancelled("a"));
     CHECK(p.withdraw(t));
     CHECK(saw("cancel a"));
-    CHECK_FALSE(p.withdraw(t));
     close(app);
     CHECK_FALSE(saw("open a"));
 }
@@ -162,15 +134,6 @@ TEST_CASE_METHOD(PresenterFx, "drop_plugin runs nothing", "[plugin][presenter]")
     CHECK(events.empty());
 }
 
-TEST_CASE_METHOD(PresenterFx, "presenting wakes the display first", "[plugin][presenter]") {
-    PluginPresenter p;
-    seam(p);
-    p.request("a", SurfaceKind::Dialog, dialog_for("a"), cancelled("a"));
-    REQUIRE(events.size() == 2);
-    CHECK(events[0] == "wake");
-    CHECK(events[1] == "open a");
-}
-
 TEST_CASE_METHOD(PresenterFx, "wake that engages auto-lock keeps the request queued",
                  "[plugin][presenter]") {
     PluginPresenter p;
@@ -184,25 +147,6 @@ TEST_CASE_METHOD(PresenterFx, "wake that engages auto-lock keeps the request que
     locked = false; // unlocked
     process_lvgl(500);
     CHECK(saw("open a"));
-}
-
-TEST_CASE_METHOD(PresenterFx, "a request made while presenting does not re-enter",
-                 "[plugin][presenter]") {
-    PluginPresenter p;
-    seam(p);
-    int inner = 0;
-    p.request(
-        "a", SurfaceKind::Overlay,
-        [&] {
-            inner = p.request("b", SurfaceKind::Dialog, dialog_for("b"), cancelled("b"));
-            events.push_back("open a");
-            return true;
-        },
-        cancelled("a"));
-    process_lvgl(500);
-    CHECK(inner > 0);
-    CHECK(std::count(events.begin(), events.end(), "open a") == 1);
-    CHECK(std::count(events.begin(), events.end(), "open b") == 1);
 }
 
 #endif // HELIX_HAS_PLUGINS

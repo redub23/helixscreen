@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+// NAMESPACE_OK: names the global view base, include/overlay_base.h
+class OverlayBase;
+
 namespace helix {
 
 class TileSizing;
@@ -26,7 +29,7 @@ class TileSizing;
 ///   USER_1  free
 ///   USER_2  ui_utils.h           kEditClickSuppressedFlag, clicks edit mode took
 ///   USER_3  here                 home panel widget tile
-///   USER_4  ui_sound_preview_*   suppress the button tap sound
+///   USER_4  ui_button            click_sound="false": no tap sound
 /// USER_3 deliberately over USER_2: helix-xml's flag_to_enum() maps user_1 and
 /// user_2 for <bind_flag_if_*>, so USER_3 is the one XML cannot reach.
 constexpr lv_obj_flag_t kPanelWidgetTileFlag = LV_OBJ_FLAG_USER_3;
@@ -198,6 +201,18 @@ class PanelWidget {
     /// config modals, etc.
     virtual bool on_edit_configure() {
         return false;
+    }
+
+    /// This tile's settings panel, ready to edit this copy, or nullptr for a tile
+    /// configured by on_edit_configure() instead. GridEditMode shows it and keeps
+    /// the edit session and its selection until the panel closes, however that
+    /// happens. The panel saves each change as it is made
+    /// (PanelWidgetManager::save_widget_config). As the home screen comes back the
+    /// tile is re-created from the saved config, so a tile owes it nothing more than
+    /// set_config() before attach() asks of it anyway, and the panel must not keep a pointer to the
+    /// tile.
+    virtual OverlayBase* edit_settings_overlay() {
+        return nullptr;
     }
 
     /// This copy's id as the layout stores it: the registry id for the first

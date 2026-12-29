@@ -67,6 +67,7 @@ The home screen is yours to build: pick the widgets, size them, and spread them 
 
 - **[Choosing and starting a print](guide/printing.md)**: browsing files, the preview, pre-print options, checking the file fits the printer, queueing, and sending prints from OrcaSlicer.
 - **[Filament Mapping](guide/filament-mapping.md)**: matching each color in a multi-color file to a slot before the print starts.
+- **[Filament Sync with OrcaSlicer](guide/orca-filament-sync.md)**: getting your slots' materials and colors into the slicer.
 - **[Print History](guide/print-history.md)**: past jobs with statistics and trend charts, and reprinting a previous job.
 
 ![Print File Detail](../images/user/print-detail.png)
@@ -117,7 +118,7 @@ The home screen is yours to build: pick the widgets, size them, and spread them 
 - **[Add-On Chamber Heater Setup](guide/chamber-heater.md)**: getting a BIGTREETECH Panda Breath working with Klipper.
 - **[Bluetooth Setup](guide/bluetooth-setup.md)**: enabling Bluetooth on a Pi or BTT Pi, or adding a USB dongle.
 - **[Barcode Scanner](guide/barcode-scanner.md)**: reading Spoolman QR codes with a USB or Bluetooth scanner.
-- **[Label Printing](guide/label-printing.md)**: printing spool labels on Brother QL, Phomemo, Niimbot, or MakeID printers.
+- **[Label Printing](guide/label-printing.md)**: printing spool labels on Brother QL, Phomemo, Polono, Niimbot, or MakeID printers.
 
 ### More
 

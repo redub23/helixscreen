@@ -1,6 +1,6 @@
 # Action Prompts (Developer Guide)
 
-How HelixScreen turns Klipper's `// action:prompt_*` console lines into an interactive modal, what
+How HelixScreen turns Klipper's `// action:prompt_*` console lines into an interactive dialog or panel, what
 the parser accepts, and how to extend it.
 
 Klipper macros raise a prompt by echoing protocol lines through `RESPOND`:
@@ -26,7 +26,9 @@ protocol itself is Klipper's: [G-Codes: action commands](https://www.klipper3d.o
 | `src/printer/action_prompt_manager.cpp` | Line parser, button-spec parser, command handlers, test prompt helpers |
 | `include/action_prompt_modal.h` | `helix::ui::ActionPromptModal` (a `Modal` subclass) and `report_action_prompt_gcode_failure()` |
 | `src/ui/notify/action_prompt_modal.cpp` | Builds text labels and buttons from `PromptData`, button layout, color mapping, click handling |
-| `ui_xml/action_prompt_modal.xml` | Dialog shell: title, one scroll area holding the text, AFC fault diagram and button rows, footer row |
+| `ui_xml/action_prompt_modal.xml` | Dialog shell: title, one scroll area holding the body, footer row |
+| `ui_xml/action_prompt_overlay.xml` | Panel shell for a prompt whose card would scroll: title bar, scroll area, pinned footer |
+| `ui_xml/components/action_prompt_body.xml` | The body of both: severity icon, text, AFC fault diagram, button rows |
 | `ui_xml/action_prompt_button_row.xml` | One row of regular buttons: a button group, or a run of ungrouped buttons |
 | `src/application/gcode_response_routing.cpp#attach` | Wiring: creates manager and modal, registers the `notify_gcode_response` handler, sends button gcode and `prompt_end` |
 | `src/application/application_sdl_shortcuts.cpp` | `A` and `N` keys raise a test prompt and a test notification in `--test` |
@@ -36,7 +38,6 @@ protocol itself is Klipper's: [G-Codes: action commands](https://www.klipper3d.o
 | `tests/unit/test_action_prompt_dismiss.cpp` | Empty-gcode button closes without sending; which closes reach the dismiss callback |
 | `tests/unit/test_action_prompt_modal_layout.cpp` | Wrap, one-row and grid button layouts, a row per button group, scrolling with the footer on the card, color tokens |
 | `tests/unit/test_action_prompt_modal_stress.cpp` | Rapid show/hide, reuse across prompt shapes (hidden tag) |
-| `tests/unit/test_action_prompt_gcode_failure.cpp` | Failed button gcode raises a toast |
 
 The modal mechanics (backdrop, `ModalStack`, `on_show`/`on_hide`, the chrome height budget) are
 the shared ones in [MODAL_SYSTEM.md](MODAL_SYSTEM.md) and are not repeated here.
@@ -177,6 +178,13 @@ Rules worth knowing before writing a macro or a test:
 
 ### Modal UI
 
+A prompt is a dialog while its card holds it without scrolling at the current screen size, and a
+slide-in panel (`ActionPromptOverlay`) when it would scroll (`prompt_opens_as_panel()`). It stays a
+dialog while another dialog is up, which a panel would open behind. `ActionPromptModal` is the
+owner of both forms and `PromptContent` builds both. Back, Home and a navbar tab on the panel are
+a `UserDismiss`, `ctl reset` is `External`, `prompt_end` closes either form, and the panel comes
+back after a lost connection sweeps it off or a screen (Print Status) is pushed over it unasked.
+
 `on_show` and `on_close` run on the main thread, so `init_action_prompt` shows and hides the
 modal directly. The manager's state and the modal's visibility change together, with no queued
 step between them.
@@ -298,7 +306,7 @@ cannot race its destruction.
 
 | Accessor | Used by | For |
 |----------|---------|-----|
-| `ActionPromptManager::is_showing()` | `src/printer/ams_backend_afc.cpp`, `src/ui/notify/recovery_modal_presenter.cpp#present` | Whether a firmware prompt is up. False once the user closed it on the screen |
+| `ActionPromptManager::is_showing()` | `src/printer/ams_backend_afc_status.cpp`, `src/ui/notify/recovery_modal_presenter.cpp#present` | Whether a firmware prompt is up. False once the user closed it on the screen |
 | `ActionPromptManager::current_prompt_name()` | same | The title, e.g. AFC suppresses its toasts while a title containing `AFC` is showing |
 | `ActionPromptManager::dismiss_active()` | `RecoveryModalPresenter::present` | Closes a firmware prompt the fault being shown repeats (`ErrorEvent::firmware_prompt`) or that a backend's `duplicates_firmware_prompt()` claims, once the recovery modal covers it. Main thread only |
 

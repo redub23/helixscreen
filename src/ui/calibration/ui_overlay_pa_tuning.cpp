@@ -21,30 +21,34 @@
 #include "app_globals.h"
 #include "bed_plate_context.h"
 #include "calibration_catalog.h"
+#include "calibration_history_store.h"
 #include "core/observer_factory.h"
 #include "core/temperature_units.h"
 #include "core/text_io.h"
 #include "display_numbering.h"
 #include "filament_database.h"
 #include "i_moonraker_api.h"
-#include "klipper_extruder_naming.h"
 #include "lvgl.h"
 #include "macro_param_cache.h"
 #include "material_settings_manager.h"
 #include "material_z_offset_state.h"
 #include "max_flow.h"
 #include "nozzle_size.h"
+#include "pa_result_store.h"
 #include "pa_tower_plan.h"
 #include "pa_tower_start.h"
 #include "panel_widget_size.h"
 #include "part_thumbnail.h"
 #include "preset_materials.h"
 #include "print_start_analyzer.h"
+#include "print_start_watch.h"
 #include "printer_discovery.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
 #include "printer_temperature_state.h"
 #include "setting_rules.h"
+#include "spool_tag_controller.h"
+#include "spool_tag_service.h"
 #include "spoolman_types.h"
 #include "tool_state.h"
 #include "tune_controller.h"
@@ -54,7 +58,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <ctime>
 #include <map>
 #include <set>
 #include <string>
@@ -64,12 +67,13 @@ namespace helix::ui {
 namespace {
 
 /// The material loaded for @p tool (-1: the printer's one head) and the nozzle
-/// and bed temperatures its lane or spool record gives it, when a spool is
+/// and bed temperatures and catalog product its lane or spool record gives it, when a spool is
 /// loaded and names a material.
 struct LoadedMaterial {
     std::string material;
     int nozzle = 0;
     int bed = 0;
+    std::string catalog_id;
 };
 std::optional<LoadedMaterial> loaded_material(int tool) {
     const auto active = helix::get_material_for_tool(tool);
@@ -80,7 +84,8 @@ std::optional<LoadedMaterial> loaded_material(int tool) {
     if (nozzle <= 0) {
         return std::nullopt;
     }
-    return LoadedMaterial{active->material_name, nozzle, active->material_info.bed_temp};
+    return LoadedMaterial{active->material_name, nozzle, active->material_info.bed_temp,
+                          active->catalog_id};
 }
 
 /// The material chip that names the loaded spool's material, or -1.
@@ -119,15 +124,6 @@ float ramp_step(helix::pa::ExtruderKind kind) {
 /// Outer clearance the tower needs on each side of its centre: the wall, the
 /// brim, and a margin from the bed edge.
 constexpr float kBedMarginMm = 10.0f;
-
-std::string utc_now_iso() {
-    const std::time_t now = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&now, &tm);
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    return buf;
-}
 
 int user_int(lv_event_t* e) {
     return helix::ui::event_user_int(e).value_or(0);
@@ -220,8 +216,10 @@ void PaTuningOverlay::init_subjects() {
                                   subjects_);
         UI_MANAGED_SUBJECT_INT(can_save_spool_, 0, "pa_tune_can_save_spool", subjects_);
         UI_MANAGED_SUBJECT_INT(can_save_config_, 0, "pa_tune_can_save_config", subjects_);
+        UI_MANAGED_SUBJECT_INT(save_reported_, 0, "pa_tune_save_reported", subjects_);
         UI_MANAGED_SUBJECT_INT(can_save_material_, 0, "pa_tune_can_save_material", subjects_);
         UI_MANAGED_SUBJECT_STRING(error_, error_buf_, "", "pa_tune_error", subjects_);
+        UI_MANAGED_SUBJECT_INT(has_error_, 0, "pa_tune_has_error", subjects_);
         UI_MANAGED_SUBJECT_STRING(time_line_, time_line_buf_, "", "pa_tune_time_line", subjects_);
         UI_MANAGED_SUBJECT_INT(lin_blocked_, 0, "pa_tune_lin_blocked", subjects_);
         UI_MANAGED_SUBJECT_STRING(time_sub_, time_sub_buf_, "", "pa_tune_time_sub", subjects_);
@@ -492,13 +490,10 @@ helix::pa::TestPrintParams PaTuningOverlay::build_params() const {
     p.nozzle_temp = nozzle_temp_;
     p.bed_temp = bed_temp_;
     p.material = helix::presets::name(selected_preset_);
-    if (const auto mat = filament::find_material(p.material)) {
-        // An enclosure material warps under a full part-cooling fan.
-        p.fan_percent = mat->needs_enclosure() ? 20 : 100;
-    }
+    p.fan_percent = helix::tuning::fan_percent_for(p.material);
     auto& state = get_printer_state();
+    p.heated_bed = state.get_discovery().has_heater_bed();
     p.filament_diameter_mm = state.get_discovery().filament_diameter_mm();
-    p.macros = test_print_macros();
     p.skip_prime = start_macro_purges_;
     if (const auto area = test_print_area()) {
         p.bed_x_min = area->x_min;
@@ -509,26 +504,25 @@ helix::pa::TestPrintParams PaTuningOverlay::build_params() const {
         p.bed_x_min = p.bed_x_max = p.bed_y_min = p.bed_y_max = 0.0f;
     }
     const ChosenHead head = chosen_head();
-    p.nozzle_diameter_mm = static_cast<float>(
-        helix::nozzle_size::head_nozzle(helix::nozzle_size::inputs_from_state(state),
-                                        helix::tool_number_for_extruder(head.extruder).value_or(0))
-            .value_or(helix::nozzle_size::kDefaultNozzleMm));
-    p.tool = head.tool;
+    p.nozzle_diameter_mm =
+        static_cast<float>(helix::nozzle_size::nozzle_on_extruder(state, head.extruder)
+                               .value_or(helix::nozzle_size::kDefaultNozzleMm));
     if (head.tool >= 0) {
-        // Mount the head without a filament change: on a rig whose T<n> loads a
-        // lane, the backend knows the head-only command.
-        const AmsBackend* backend = AmsState::instance().get_backend();
-        // HEAD_LABEL_OK: with no AMS backend a tool is a head
-        p.select_head_gcode = backend
-                                  ? backend->head_select_gcode(head.tool)
-                                  : "T" + std::to_string(head.tool); // DISPLAY_NUMBERING_OK: gcode
+        select_test_print_head(p, head.tool);
     }
+    const auto branded = MaterialSettingsManager::instance().get_preset_filament(selected_preset_);
+    std::string catalog_id = branded ? branded->filament_id : std::string();
+    // The loaded spool's own product where the chip names its material, as for the temperatures.
+    const auto loaded = loaded_material(head.tool);
+    if (selected_preset_ == loaded_chip(loaded) && !loaded->catalog_id.empty()) {
+        catalog_id = loaded->catalog_id;
+    }
+    add_test_print_commands(p, catalog_id);
     p.heater = head.extruder;
     p.restore_k = state.temperature_state().extruder_pressure_advance(head.extruder);
-    const auto branded = MaterialSettingsManager::instance().get_preset_filament(selected_preset_);
-    const auto limit =
-        helix::max_flow::limit_for(p.material, branded ? branded->filament_id : std::string(),
-                                   helix::tool_number_for_extruder(head.extruder).value_or(0));
+    const auto limit = helix::max_flow::limit_for(
+        p.material, catalog_id,
+        helix::ToolState::instance().head_number_for_nozzle(head.extruder).value_or(-1));
     p.max_flow_mm3_s = limit.mm3_s;
     p.max_flow_is_hotend_cap = limit.source == helix::max_flow::Source::Hotend;
     helix::pa::hold_to_flow_limit(p);
@@ -668,7 +662,7 @@ void PaTuningOverlay::start_nonlinear() {
     if (refuse_unmountable_head(params)) {
         return;
     }
-    lv_subject_set_string(&error_, "");
+    set_error("");
     auto& nl = get_global_pa_nonlinear_overlay();
     nl.set_api(api_);
     nl.begin(params, kind_);
@@ -699,11 +693,7 @@ void PaTuningOverlay::refresh_setup() {
                                                       : 0.0f),
                   params.geometry.size_mm, helix::pa::layer_z(params.geometry, layers));
     // Whether the tower runs the user's own start macro or homes and heats by itself.
-    const std::string starts =
-        params.macros.start.empty()
-            ? std::string(lv_tr("It homes and heats on its own (no start macro found)."))
-            : fmt::format(fmt::runtime(lv_tr("It starts with your {} macro.")),
-                          params.macros.start);
+    const std::string starts = test_print_source(params.macros);
     lv_subject_set_string(&summary_,
                           nl_model ? text.c_str() : fmt::format("{} {}", text, starts).c_str());
 
@@ -903,35 +893,45 @@ void PaTuningOverlay::confirm_and_start() {
     if (refuse_unmountable_head(params) || refuse_nonlinear_model(params)) {
         return;
     }
+    if (const auto reason = test_print_start_refusal(params.macros); !reason.empty()) {
+        fail_start(reason);
+        return;
+    }
     if (refuse_empty_toolhead(params.tool, object_lifetime_.token())) {
         return;
     }
-    const std::string msg = fmt::format(
-        "{}\n\n{}",
-        fmt::format(fmt::runtime(lv_tr("Clear the plate and load {}. The tower prints in the "
-                                       "middle of the bed.")),
-                    params.material),
-        lv_tr("Pressure advance climbs as the tower grows. Watch the corners: tap - or + "
-              "whenever you like and the ramp stops so you can judge your own value."));
-    confirm_tower_print(msg, object_lifetime_.token(),
-                        []() { get_global_pa_tuning_overlay().begin_upload(); });
+    confirm_tower_print(
+        fmt::format(fmt::runtime(lv_tr("Clear the bed and load {}.")), params.material),
+        params.macros, object_lifetime_.token(),
+        []() { get_global_pa_tuning_overlay().begin_upload(); });
+}
+
+void PaTuningOverlay::set_error(const std::string& message) {
+    lv_subject_set_string(&error_, message.c_str());
+    lv_subject_set_int(&has_error_, message.empty() ? 0 : 1);
 }
 
 void PaTuningOverlay::fail_start(const std::string& message) {
     if (!message.empty()) {
         spdlog::warn("[{}] {}", get_name(), message);
     }
-    lv_subject_set_string(&error_, message.c_str());
+    set_error(message);
     set_stage(SETUP);
     refresh_setup();
 }
 
 std::string PaTuningOverlay::head_mount_refusal(const helix::pa::TestPrintParams& params) {
-    if (params.tool < 0 || !params.select_head_gcode.empty()) {
-        return {};
+    if (auto reason = test_print_head_refusal(params); !reason.empty()) {
+        return reason;
     }
-    return lv_tr("The printer did not say how to pick up this toolhead yet. Try again once "
-                 "its filament system has finished connecting.");
+    // Klipper keeps one pressure advance per motor and reports none for a nozzle that has
+    // no motor of its own: the tuned value could not be read back, and saving it would
+    // change every nozzle on that motor.
+    if (helix::ToolState::instance().motor_for_nozzle(params.heater) != params.heater) {
+        return lv_tr("This nozzle shares its extruder motor with other nozzles. Pressure advance "
+                     "can't be tuned for one of them alone.");
+    }
+    return {};
 }
 
 bool PaTuningOverlay::refuse_unmountable_head(const helix::pa::TestPrintParams& params) {
@@ -994,7 +994,7 @@ void PaTuningOverlay::begin_upload() {
     session_.start(params.geometry, ramp_, params.restore_k);
     saw_printing_ = false;
     picked_ = -1;
-    lv_subject_set_string(&error_, "");
+    set_error("");
     set_stage(STARTING);
     refresh_running();
 
@@ -1039,13 +1039,15 @@ std::map<int, int> PaTuningOverlay::tower_routing(int tuned_tool) {
 }
 
 void PaTuningOverlay::start_uploaded_print() {
-    // The controller's failure path already shows its own error, so the setup
-    // screen only returns; the raw fallback has no other message and says one.
     auto on_failed = [this](const std::string& message) {
+        if (stage_ != STARTING) {
+            return; // the other report of one failed start
+        }
         stop_observing();
         session_.abandon();
         delete_tower_file();
-        fail_start(message);
+        fail_start(message.empty() ? std::string(lv_tr("The printer did not start the print."))
+                                   : message);
     };
     // The reprint path: a file already on the printer gets the same pre-start
     // send (a toolchanger's extruder map) as any other start, with the
@@ -1054,6 +1056,8 @@ void PaTuningOverlay::start_uploaded_print() {
     if (auto* controller = select_panel ? select_panel->get_print_start_controller() : nullptr) {
         const int tool = std::max(0, tuned_tool_);
         auto tok = object_lifetime_.token();
+        start_observer_ = helix::ui::watch_print_start(get_printer_state(), this,
+                                                       [on_failed]() { on_failed({}); });
         controller->initiate_reprint_with_routing(
             TEST_FILENAME, std::set<int>{tool}, tower_routing(tuned_tool_), []() {},
             [tok, on_failed]() {
@@ -1102,6 +1106,7 @@ void PaTuningOverlay::begin_observing() {
 }
 
 void PaTuningOverlay::stop_observing() {
+    start_observer_.reset();
     print_state_observer_.reset();
     layer_observer_.reset();
     pa_observer_.reset();
@@ -1407,9 +1412,11 @@ void PaTuningOverlay::show_result() {
     const std::string text = helix::pa::format_k(*k);
     lv_subject_set_string(&result_k_, text.c_str());
     active_spool_.reset();
+    lane_target_.reset();
     lv_subject_set_int(&can_save_spool_, 0);
     lv_subject_set_int(&can_save_config_, 0);
     lv_subject_set_int(&can_save_material_, 0);
+    lv_subject_set_int(&save_reported_, 0);
 
     // Under a nonlinear model the tower swept linear_advance. That is no
     // classic K: a spool or a slicer reading the published record would apply
@@ -1428,70 +1435,42 @@ void PaTuningOverlay::show_result() {
         return;
     }
 
-    lv_subject_set_string(
-        &result_note_,
-        fmt::format(
-            fmt::runtime(lv_tr("Applied to {}. Klipper forgets it on restart: save {} to the "
-                               "config, or enter it as Pressure advance in your "
-                               "slicer's filament profile, or save it to the spool.")),
-            extruder_label(), text)
-            .c_str());
-    lv_subject_set_string(&spoolman_text_, lv_tr("Looking for the active spool..."));
+    const char* note =
+        helix::spool_tags::controller().owns_pressure_advance()
+            ? lv_tr("Applied to {}. Klipper forgets it on restart: save {} to the config, or "
+                    "enter it as Pressure advance in your slicer's filament profile.")
+            : lv_tr("Applied to {}. Klipper forgets it on restart: save {} to the "
+                    "config, or enter it as Pressure advance in your "
+                    "slicer's filament profile, or save it to the spool.");
+    lv_subject_set_string(&result_note_,
+                          fmt::format(fmt::runtime(note), extruder_label(), text).c_str());
+    lane_target_ = helix::pa::lane_for_result(helix::pa::result_tool(tuned_tool_));
+    lv_subject_set_int(&can_save_spool_, lane_target_ ? 1 : 0);
+    lv_subject_set_string(&spoolman_text_, spoolman_status_text(std::nullopt).c_str());
     lv_subject_set_int(&can_save_config_, api_ ? 1 : 0);
     lv_subject_set_int(&can_save_material_, 1);
     set_stage(RESULT);
 
     if (!api_) {
-        publish_to_moonraker(*k);
         return;
     }
+    helix::calibration::CalibrationHistory::instance().record(
+        *api_, "pa_tuning", fmt::format("K {}", text), {{"k", *k}});
     // The tuned tool's own spool when the printer assigns spools per tool;
     // Spoolman's single active spool otherwise.
-    if (const auto lane = helix::AmsState::instance().lane_feeding_tool(tuned_tool_);
-        lane && lane->info.spoolman_id > 0) {
-        fetch_result_spool(lane->info.spoolman_id);
-        return;
-    }
-    api_->spoolman().get_spoolman_status(
-        object_lifetime_.bg_cb("PaTuningOverlay::spoolman_status",
-                               [this](bool connected, int spool_id) {
-                                   if (!connected || spool_id <= 0) {
-                                       lv_subject_set_string(&spoolman_text_,
-                                                             lv_tr("No active Spoolman spool."));
-                                       publish_to_moonraker(session_.result().value_or(0.0f));
-                                       return;
-                                   }
-                                   fetch_result_spool(spool_id);
-                               }),
-        object_lifetime_.bg_cb(
-            "PaTuningOverlay::spoolman_status_failed", [this](const MoonrakerError&) {
-                lv_subject_set_string(&spoolman_text_, lv_tr("Spoolman is not available."));
-                publish_to_moonraker(session_.result().value_or(0.0f));
-            }));
-}
-
-void PaTuningOverlay::fetch_result_spool(int spool_id) {
-    api_->spoolman().get_spoolman_spool(
-        spool_id,
+    helix::pa::find_result_spool(
+        *api_, helix::pa::spool_feeding_tool(helix::pa::result_tool(tuned_tool_)),
         object_lifetime_.bg_cb(
             "PaTuningOverlay::result_spool",
-            [this](const std::optional<SpoolInfo>& spool) {
+            [this](helix::pa::SpoolLookup found, const std::optional<SpoolInfo>& spool) {
                 active_spool_ = spool;
-                if (spool && spool->filament_id > 0) {
-                    lv_subject_set_string(
-                        &spoolman_text_,
-                        fmt::format(fmt::runtime(lv_tr("Active spool: {}")), spool->display_name())
-                            .c_str());
-                    lv_subject_set_int(&can_save_spool_, 1);
-                } else {
-                    lv_subject_set_string(&spoolman_text_, lv_tr("No active Spoolman spool."));
+                // A save that already reported keeps its line.
+                if (lv_subject_get_int(&save_reported_) == 0) {
+                    lv_subject_set_string(&spoolman_text_, spoolman_status_text(found).c_str());
                 }
-                publish_to_moonraker(session_.result().value_or(0.0f));
-            }),
-        object_lifetime_.bg_cb(
-            "PaTuningOverlay::result_spool_failed", [this](const MoonrakerError&) {
-                lv_subject_set_string(&spoolman_text_, lv_tr("No active Spoolman spool."));
-                publish_to_moonraker(session_.result().value_or(0.0f));
+                lv_subject_set_int(&can_save_spool_,
+                                   lane_target_ || found == helix::pa::SpoolLookup::Found ? 1 : 0);
+                publish_result();
             }));
 }
 
@@ -1500,31 +1479,52 @@ std::string PaTuningOverlay::extruder_label() const {
     return label.empty() ? std::string(lv_tr("the extruder")) : label;
 }
 
+std::string
+PaTuningOverlay::spoolman_status_text(std::optional<helix::pa::SpoolLookup> found) const {
+    // Save to Spool is not offered then, so there is no target to name. The line itself stays: it
+    // also reports how Save to Config went.
+    if (helix::spool_tags::controller().owns_pressure_advance()) {
+        return {};
+    }
+    const std::string lane_text =
+        lane_target_ ? fmt::format(fmt::runtime(lv_tr("Saves to {}.")), lane_target_->label)
+                     : std::string();
+    if (!found) {
+        return lane_text.empty() ? std::string(lv_tr("Looking for the active spool..."))
+                                 : lane_text;
+    }
+    switch (*found) {
+    case helix::pa::SpoolLookup::Found:
+        return fmt::format(fmt::runtime(lv_tr("Active spool: {}")), active_spool_->display_name());
+    case helix::pa::SpoolLookup::NoSpool:
+        return lane_text.empty() ? std::string(lv_tr("No active Spoolman spool.")) : lane_text;
+    case helix::pa::SpoolLookup::Unavailable:
+        return lane_text.empty() ? std::string(lv_tr("Spoolman is not available.")) : lane_text;
+    }
+    return {};
+}
+
 void PaTuningOverlay::save_to_spool() {
     const auto k = session_.result();
-    if (stage_ != RESULT || !k || !api_ || !active_spool_ || active_spool_->filament_id <= 0) {
+    const bool has_filament = active_spool_ && active_spool_->filament_id > 0;
+    if (stage_ != RESULT || !k || (!lane_target_ && (!api_ || !has_filament))) {
         return;
     }
     lv_subject_set_int(&can_save_spool_, 0);
-    const int filament_id = active_spool_->filament_id;
-    const std::string name = active_spool_->display_name();
-    api_->spoolman().set_spoolman_filament_extra_number(
-        filament_id, kSpoolmanPaExtraKey, lv_tr("Pressure advance"), *k,
-        object_lifetime_.bg_cb(
-            "PaTuningOverlay::spool_saved",
-            [this, name]() {
-                lv_subject_set_string(
-                    &spoolman_text_,
-                    fmt::format(fmt::runtime(lv_tr("Saved to {}. It applies whenever this "
-                                                   "filament becomes active.")),
-                                name)
-                        .c_str());
-            }),
-        object_lifetime_.bg_cb(
-            "PaTuningOverlay::spool_save_failed", [this](const MoonrakerError& err) {
-                lv_subject_set_int(&can_save_spool_, 1);
-                helix::notify_error_tr(TR_NOOP("Failed to save to Spoolman: {}"), err);
-            }));
+    helix::pa::SaveCallbacks done;
+    done.saved =
+        object_lifetime_.bg_cb("PaTuningOverlay::spool_saved", [this](const std::string& note) {
+            lv_subject_set_int(&save_reported_, 1);
+            lv_subject_set_string(&spoolman_text_, note.c_str());
+        });
+    done.spoolman_failed = object_lifetime_.bg_cb(
+        "PaTuningOverlay::spool_save_failed", [this](const MoonrakerError& err) {
+            lv_subject_set_int(&can_save_spool_, 1);
+            helix::notify_error_tr(TR_NOOP("Failed to save to Spoolman: {}"), err);
+        });
+    done.lane_refused = [this]() { lv_subject_set_int(&can_save_spool_, 1); };
+    helix::pa::save_result(api_, lane_target_, *k, helix::pa::nozzle_on(extruder_),
+                           has_filament ? active_spool_ : std::nullopt, std::move(done));
 }
 
 void PaTuningOverlay::save_to_config() {
@@ -1555,6 +1555,7 @@ void PaTuningOverlay::write_config() {
         return;
     }
     lv_subject_set_int(&can_save_config_, 0);
+    lv_subject_set_int(&save_reported_, 1);
     lv_subject_set_string(&spoolman_text_, lv_tr("Saving Configuration..."));
     const bool started = applier_.apply(
         *api_, helix::settings_apply::rules::pressure_advance(extruder_, *k),
@@ -1581,33 +1582,18 @@ void PaTuningOverlay::write_config() {
     }
 }
 
-void PaTuningOverlay::publish_to_moonraker(float k) {
-    if (!api_) {
+void PaTuningOverlay::publish_result() {
+    const auto k = session_.result();
+    if (!api_ || !k) {
         return;
     }
     helix::pa::SavedK saved;
-    saved.k = k;
+    saved.k = *k;
     saved.extruder = extruder_;
     saved.material = helix::presets::name(selected_preset_);
     saved.nozzle_temp = nozzle_temp_;
-    saved.updated = utc_now_iso();
-    if (active_spool_) {
-        saved.spool_id = active_spool_->id;
-        saved.filament_id = active_spool_->filament_id;
-        saved.filament_name = active_spool_->display_name();
-    }
-    // Read-modify-write so results for other filaments and extruders survive.
-    auto post = [api = api_, saved](const nlohmann::json& existing) {
-        api->database_post_item(
-            helix::pa::kMoonrakerNamespace, helix::pa::kMoonrakerKey,
-            helix::pa::merge_moonraker_record(existing, saved),
-            []() { spdlog::debug("[PA Tuning] Result published to Moonraker"); },
-            [](const MoonrakerError& err) {
-                spdlog::warn("[PA Tuning] Could not publish to Moonraker: {}", err.message);
-            });
-    };
-    api_->database_get_item(helix::pa::kMoonrakerNamespace, helix::pa::kMoonrakerKey, post,
-                            [post](const MoonrakerError&) { post(nullptr); });
+    saved.updated = helix::pa::utc_now_iso();
+    helix::pa::publish_result(*api_, helix::pa::with_spool(saved, active_spool_));
 }
 
 void PaTuningOverlay::close_session() {
@@ -1615,6 +1601,12 @@ void PaTuningOverlay::close_session() {
     picked_ = -1;
     set_stage(SETUP);
     close();
+}
+
+void open_pa_tuning_overlay(lv_obj_t* parent_screen, IMoonrakerAPI* api) {
+    auto& overlay = get_global_pa_tuning_overlay();
+    overlay.set_api(api);
+    overlay.show(parent_screen);
 }
 
 } // namespace helix::ui

@@ -37,6 +37,12 @@
 #                     and the ones that do wait for app-build's row, since their
 #                     ctl tests run the binary that build links. CI's bats job
 #                     builds no app, so the first half needs none
+#   runtime-cost      scripts/runtime_cost.py gate: the app driven through one fixed script
+#                     on the mock printer, its memory, instructions and drawing counted and
+#                     judged against main's last numbers and tests/perf/runtime_cost_limits.tsv.
+#                     Where ci-shards ran and after it, over the same objects: on the test
+#                     host that is a link and a minute of running. Runs when the app, a screen
+#                     or an asset changed
 #   ui                make test-ui-ci: CI's exact tests/ui pytest slice, headless
 #   plugin            make test-plugin: the moonraker plugin pytest, also in CI's job
 #   python            make test-python: quality.yml's tests/python pytest step
@@ -48,6 +54,11 @@
 #                     branch's packaged units compiled with mocks off, their objects
 #                     scanned for mock symbols. The release gate's cross build sees the
 #                     linked result; this sees it before the branch lands
+#   package-size      scripts/package_size.py files: every platform's package without
+#                     its program, staged by the release's own rules, against main's
+#                     last numbers and the ceilings of package_size_limits.tsv. No
+#                     compile. After app-build, which writes the translation packs it
+#                     ships. Runs when something a package carries changed
 #   splash-link       CI's "Link splash + watchdog (non-LTO)" job, after app-build:
 #                     make PLATFORM_TARGET=x86-fbdev SKIP_OPTIONAL_DEPS=1 splash
 #                     watchdog, then both binaries must exist. Their compile
@@ -66,7 +77,9 @@
 #                     of its symbols outside a HELIX_ENABLE_REMOTE_CONTROL guard)
 #                     is invisible until a device build. Its own build dir keeps
 #                     the app build's flags stamp, so a gate after the first
-#                     recompiles only what changed. After splash-link (the first
+#                     recompiles only what changed. Its program's code and data are
+#                     then judged too (package_size.py program), against this
+#                     machine's own earlier number. After splash-link (the first
 #                     run builds libhv into that dir and rewrites its headers).
 #                     Runs when a source or build-system path changed
 #                     (gate_select.py)
@@ -139,8 +152,7 @@
 # pre-push skips the quality sweep when it pushes exactly that commit. A
 # result set for the commit that is not all PASS removes its stamp.
 #
-# Outside this gate: [.] (nightly), the goldens (nightly and
-# local-only), build.yml's telemetry-worker vitest
+# Outside this gate: [.] (nightly), build.yml's telemetry-worker vitest
 # (server/telemetry-worker: `npm install && npm test`), and every ESP32
 # firmware compile: CI's esp32-build job is the ESP32 check.
 set -uo pipefail
@@ -156,12 +168,16 @@ export HELIX_TEST_MAX_LOAD=${HELIX_TEST_MAX_LOAD:-0}
 export HELIX_TEST_GATE=1
 HELIX_CLAIM=${HELIX_CLAIM:-$(dirname "$SELF")/helix-claim}
 NO_MOCKS_CHECK=${NO_MOCKS_CHECK:-$(dirname "$SELF")/check_no_mocks.py}
+PACKAGE_SIZE=${PACKAGE_SIZE:-$(dirname "$SELF")/package_size.py}
+RUNTIME_COST=${RUNTIME_COST:-$(dirname "$SELF")/runtime_cost.py}
 GATE_SELECT=${GATE_SELECT:-$(dirname "$SELF")/gate_select.py}
 LAND_GATE_BASE_REF=${LAND_GATE_BASE_REF:-origin/main}
 CI_SHARDS=${CI_SHARDS:-8}
 CI_SHARD_TIMEOUT=${CI_SHARD_TIMEOUT:-600}
 LAND_GATE_LOGDIR=${LAND_GATE_LOGDIR:-build/land-gate}
 LAND_GATE_STEP_TIMEOUT=${LAND_GATE_STEP_TIMEOUT:-3600}
+# Seconds between checks while one lane waits on another.
+LAND_GATE_POLL=${LAND_GATE_POLL:-1}
 # Every finished gate appends "<epoch> <seconds> <PASS|FAIL> <sweeps where>
 # <judged SHA, +dirty when it was> <base SHA> <step>=<STATUS>:<seconds>...",
 # machine-wide, so the next one can say how long it will take from what gates
@@ -176,7 +192,7 @@ PLAN="$LAND_GATE_LOGDIR/plan.tsv"
 CHANGED_LIST="$LAND_GATE_LOGDIR/changed.txt"
 RESULTS_DIR="$LAND_GATE_LOGDIR/results"
 
-STEPS="app-build ci-shards slow bats ui plugin python theme-tokens xml-schema lint-xml lvgl-event-codes no-mocks splash-link packaging-link quality"
+STEPS="app-build ci-shards slow runtime-cost bats ui plugin python theme-tokens xml-schema lint-xml lvgl-event-codes no-mocks package-size splash-link packaging-link quality"
 
 TIMEOUT_BIN=$(command -v timeout || command -v gtimeout || true)
 
@@ -297,7 +313,8 @@ splash_link() {
 # left the list (a source moved into src/remote/), so a kept binary would pass.
 packaging_link() {
     rm -f build/packaging-link/bin/helix-screen
-    "$MAKE" --no-print-directory HELIX_PACKAGING=1 BUILD_DIR=build/packaging-link
+    "$MAKE" --no-print-directory HELIX_PACKAGING=1 BUILD_DIR=build/packaging-link || return 1
+    "$PACKAGE_SIZE" program packaging-link build/packaging-link/bin/helix-screen --local
 }
 
 # The stamps every compiled object depends on: one that moves rebuilds all of them.
@@ -387,7 +404,7 @@ bats_halves() {
     local without=0 needs=0
     bats_half without || without=$?
     if [ -n "${APP_LANE_PID:-}" ]; then
-        while [ ! -f "$ROWS_DIR/app-build" ] && kill -0 "$APP_LANE_PID" 2>/dev/null; do sleep 1; done
+        while [ ! -f "$ROWS_DIR/app-build" ] && kill -0 "$APP_LANE_PID" 2>/dev/null; do sleep "$LAND_GATE_POLL"; done
     fi
     bats_half needs || needs=$?
     local rc
@@ -404,13 +421,12 @@ bats_halves() {
 # the sweep. It compiles against the headers splash-link's libhv build rewrites,
 # so splash-link waits for quality's row, or for the unit lane to die without one.
 wait_for_local_quality() {
-    local waited=0 pid=""
+    local t0=$SECONDS pid=""
     [ "$SWEEP_WHERE" = local ] || return 0
-    while [ ! -f "$ROWS_DIR/quality" ] && [ "$waited" -lt "$LAND_GATE_STEP_TIMEOUT" ]; do
+    while [ ! -f "$ROWS_DIR/quality" ] && [ $((SECONDS - t0)) -lt "$LAND_GATE_STEP_TIMEOUT" ]; do
         [ -n "$pid" ] || pid=$(cat "$UNIT_LANE_PIDFILE" 2>/dev/null || true)
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then break; fi
-        sleep 1
-        waited=$((waited + 1))
+        sleep "$LAND_GATE_POLL"
     done
 }
 
@@ -438,6 +454,7 @@ run_step() {
             else
                 step slow "${mk[@]}" test-slow SHARD_CRASH_FAILS=1 "${sel[@]}"
             fi ;;
+        runtime-cost) step runtime-cost "$RUNTIME_COST" gate ;;
         # Each half has the step timeout of its own; this one, three of them,
         # only backs those up across the wait for app-build between them.
         bats)
@@ -455,6 +472,7 @@ run_step() {
         lint-xml) step lint-xml "${mk[@]}" lint-xml ;;
         lvgl-event-codes) step lvgl-event-codes "${mk[@]}" check-lvgl-event-codes ;;
         no-mocks) step no-mocks bash "$SELF" --no-mocks-check ;;
+        package-size) step package-size "$PACKAGE_SIZE" files ;;
         splash-link) step splash-link bash "$SELF" --splash-link ;;
         packaging-link) step packaging-link bash "$SELF" --packaging-link ;;
         quality)
@@ -539,6 +557,11 @@ lane() {
                 run_step ci-shards
                 run_step slow
             fi
+            if [ "$SWEEP_WHERE" = local ] && grep -Eq '^(FAIL|TIMEOUT) ' "$ROWS_DIR/app-build" 2>/dev/null; then
+                blocked runtime-cost "app-build failed"
+            else
+                run_step runtime-cost
+            fi
             if [ "$SWEEP_WHERE" = local ]; then
                 # quality starts makes of its own in this tree (an incremental app
                 # build, the XML tools), so it waits for the local sweep to link
@@ -558,6 +581,7 @@ lane() {
                 run_step ui &
                 run_step plugin &
                 run_step no-mocks &
+                run_step package-size &
                 if [ "$SWEEP_WHERE" != local ]; then run_step quality & fi
                 wait
                 # The x86-fbdev build re-installs libhv's headers in the shared
@@ -572,6 +596,7 @@ lane() {
                 blocked ui "app-build failed"
                 blocked plugin "app-build failed"
                 blocked no-mocks "app-build failed"
+                blocked package-size "app-build failed"
                 blocked splash-link "app-build failed"
                 blocked packaging-link "app-build failed"
                 [ "$SWEEP_WHERE" = local ] || blocked quality "app-build failed"
@@ -764,6 +789,19 @@ fi
 echo "→ plan: $(plan_mode) ($(wc -l <"$CHANGED_LIST" | tr -d ' ') changed path(s) since ${GATE_BASE:0:10}; HELIX_GATE_FULL=1 runs everything)"
 awk -F'\t' '$1 !~ /^#/ { printf "    %-17s %-6s  %s\n", $1, $2, $3 }' "$PLAN" 2>/dev/null
 
+# Test growth is judged before any lane starts, so an over-budget batch costs a
+# second. Only main carries the budget: a release line takes ports as they come.
+# A train stacked on one that has not landed names it in TEST_GROWTH_BASE, so it
+# answers for its own commits only.
+growth_base=${TEST_GROWTH_BASE:-$GATE_BASE}
+if [ -z "$RERUN" ] && [ -z "${LAND_GATE_CHANGED_FILE:-}" ] && [ -n "$growth_base" ] &&
+    { [ -n "${TEST_GROWTH_BASE:-}" ] || git merge-base --is-ancestor "$growth_base" origin/main 2>/dev/null; }; then
+    if ! "$(dirname "$SELF")/check_test_growth.sh" "$growth_base"; then
+        echo "LAND GATE: FAIL ($judged)"
+        exit 1
+    fi
+fi
+
 # The app build applies patches/ to the submodules while bats, the freshness
 # checks and a test-host C++ run's copy of the tree already read them. Applied
 # first, every lane sees fully patched submodules; with the stamp current it is
@@ -779,9 +817,10 @@ if [ -z "$RERUN" ] || { [ "$SWEEP_WHERE" = remote ] && { reruns ci-shards || rer
 fi
 
 # print_table <rows dir>: one row per step with its duration and log, then the
-# tail of each red log. Sets failed unless every step has a PASS row.
+# tail of each red log. Sets failed unless every step has a PASS row. A growth gate
+# that had nothing to compare with (growth_gate.py no_baseline) passes, and shows as WARN.
 print_table() {
-    local dir=$1 s status secs log dur
+    local dir=$1 s status secs log dur unjudged=""
     failed=0 unpassed=""
     for s in $STEPS; do
         if [ -f "$dir/$s" ]; then
@@ -791,8 +830,13 @@ print_table() {
         fi
         case "$status" in PASS | SKIP) ;; *) failed=1; unpassed+=",$s" ;; esac
         if [ "$secs" = - ]; then dur=-; else dur="${secs}s"; fi
+        if [ "$status" = PASS ] && grep -q '^! no baseline' "$log" 2>/dev/null; then
+            status=WARN unjudged+=" $s"
+        fi
         printf '  %-7s  %-17s %7s  %s\n' "$status" "$s" "$dur" "$log"
     done
+    [ -z "$unjudged" ] || echo "  ! growth was NOT judged in:$unjudged. No ancestor on main was measured on this" \
+        "kind of machine, so only the ceilings held. Look at the numbers in the log yourself"
     for s in $STEPS; do
         [ -f "$dir/$s" ] || continue
         read -r status _ log <"$dir/$s"
@@ -968,7 +1012,7 @@ start_lane bats
 
 # A local C++ run waits for the app build: two makes in one tree race on its
 # objects and stamps.
-while [ ! -f "$ROWS_DIR/app-build" ] && kill -0 "$APP_LANE_PID" 2>/dev/null; do sleep 1; done
+while [ ! -f "$ROWS_DIR/app-build" ] && kill -0 "$APP_LANE_PID" 2>/dev/null; do sleep "$LAND_GATE_POLL"; done
 if [ "$SWEEP_WHERE" = local ]; then
     start_lane unit
     echo "${PIDS[-1]}" >"$UNIT_LANE_PIDFILE"

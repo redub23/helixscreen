@@ -340,6 +340,7 @@ void PrintSelectPanel::init_subjects() {
     UI_MANAGED_SUBJECT_INT(files_empty_subject_, 0, "print_select_files_empty", subjects_);
     UI_MANAGED_SUBJECT_INT(context_banner_shown_subject_, 0, "print_select_context_banner_shown",
                            subjects_);
+    UI_MANAGED_SUBJECT_INT(listing_failed_subject_, 0, "print_select_listing_failed", subjects_);
 
     // Initialize can print subject (1 = can print, 0 = print in progress)
     // XML binding disables print button when value is 0
@@ -521,6 +522,7 @@ void PrintSelectPanel::setup(lv_obj_t* panel, lv_obj_t* parent_screen) {
         self->last_populated_path_ = self->current_path_;
         self->file_list_loaded_ = true;
         self->update_empty_state();
+        self->note_listing_result(true);
     });
 
     // Initialize file data provider for Moonraker files
@@ -566,6 +568,7 @@ void PrintSelectPanel::setup(lv_obj_t* panel, lv_obj_t* parent_screen) {
                           panel->get_name(), c->files.size());
 
             panel->refresh_guard_.release();
+            panel->note_listing_result(true);
             helix::format_unfetched_print_times(c->files);
 
             // Snapshot previous file list (filename + modified time, in sorted
@@ -737,10 +740,7 @@ void PrintSelectPanel::setup(lv_obj_t* panel, lv_obj_t* parent_screen) {
                     self->refresh_files(/*force=*/true);
                     return;
                 }
-                // A printer refusing our login says why in its own message.
-                if (!helix::moonraker_auth::unauthorized()) {
-                    NOTIFY_ERROR(lv_tr("Failed to refresh file list"));
-                }
+                self->note_listing_result(false);
             });
         });
 
@@ -1015,6 +1015,17 @@ void PrintSelectPanel::hide_context_banner() {
     lv_subject_set_int(&context_banner_shown_subject_, 0);
 }
 
+void PrintSelectPanel::note_listing_result(bool ok) {
+    // A USB listing on screen is not the one that failed, and a printer refusing
+    // our login says why in its own message.
+    const bool usb_shown = usb_source_ && usb_source_->is_usb_active();
+    const bool show = !ok && !usb_shown && !helix::moonraker_auth::unauthorized();
+    lv_subject_set_int(&listing_failed_subject_, show ? 1 : 0);
+    if (file_poll_timer_) {
+        lv_timer_set_period(file_poll_timer_, ok ? kFilePollIntervalMs : kFilePollFailedIntervalMs);
+    }
+}
+
 void PrintSelectPanel::refresh_files(bool force) {
     // Listing, metadata and thumbnail traffic waits for the first visit; every
     // caller before it (setup, set_api, connect edges) is superseded by the
@@ -1038,7 +1049,9 @@ void PrintSelectPanel::refresh_files(bool force) {
         return;
     }
 
-    const auto acquire = refresh_guard_.try_acquire(force);
+    // A listing under way for another folder does not answer for this one; the
+    // provider drops it when it lands.
+    const auto acquire = refresh_guard_.try_acquire(force || current_path_ != requested_path_);
     if (acquire == helix::InFlightGuard::AcquireResult::Skipped) {
         spdlog::debug("[{}] refresh_files() skipped: previous request still in-flight", get_name());
         return;
@@ -1050,6 +1063,8 @@ void PrintSelectPanel::refresh_files(bool force) {
                      "response as lost and retrying",
                      get_name(), refresh_guard_.stuck_threshold().count());
     }
+
+    requested_path_ = current_path_;
 
     // The listing coming back may order the files differently: a read under
     // way would answer for a card that has moved.
@@ -2408,8 +2423,6 @@ CardDimensions PrintSelectPanel::calculate_card_dimensions() {
     lv_obj_update_layout(card_view_container_);
     int32_t container_width = lv_obj_get_content_width(card_view_container_);
     int32_t available_height = lv_obj_get_content_height(card_view_container_);
-    sized_for_w_ = container_width;
-    sized_for_h_ = available_height;
     spdlog::trace("[{}] Card container content height: {}px", get_name(), available_height);
 
     CardDimensions dims;
@@ -2524,6 +2537,11 @@ void PrintSelectPanel::populate_card_view(bool preserve_scroll) {
 
     CardDimensions dims = calculate_card_dimensions();
     card_view_->populate(file_list_, dims, preserve_scroll);
+    // Only a populate lays the cards out, so only it records the box they fit.
+    // The other measurements (prebuild, scroll, refresh) leave the cards as
+    // they are, and recording there would hide a resize from the next check.
+    sized_for_w_ = lv_obj_get_content_width(card_view_container_);
+    sized_for_h_ = lv_obj_get_content_height(card_view_container_);
 
     spdlog::trace("[{}] Card view populated with {} files", get_name(), file_list_.size());
 }
@@ -3078,6 +3096,14 @@ bool PrintSelectPanel::prepare_archive_start() {
     return true;
 }
 
+bool PrintSelectPanel::refuse_start_while_printer_busy() {
+    if (printer_state_.print_state().can_start_new_print()) {
+        return false;
+    }
+    NOTIFY_WARNING(lv_tr("A print is running. Try again when it ends."));
+    return true;
+}
+
 bool PrintSelectPanel::refuse_start_with_every_object_picked() {
     if (!detail_view_ || !detail_view_->all_objects_picked()) {
         return false;
@@ -3492,13 +3518,9 @@ void PrintSelectPanel::finish_pending_queued_job() {
 }
 
 void PrintSelectPanel::show_preflight_modal(const helix::PreflightResult& pf) {
-    // Stack-owned one-shot: Modal::show_owned() hands the instance to
-    // ModalStack, which frees it when its entry goes (#1382).
-    auto modal = std::make_unique<helix::ui::PreflightCheckModal>();
-    modal->set_checks(pf);
-    modal->set_on_force([]() { get_global_print_select_panel().start_print(true); });
-    modal->set_on_remap([]() { get_global_print_select_panel().on_preflight_remap(); });
-    Modal::show_owned(std::move(modal), lv_screen_active());
+    helix::ui::show_preflight_check(
+        pf, {.on_force = []() { get_global_print_select_panel().start_print(true); },
+             .on_remap = []() { get_global_print_select_panel().on_preflight_remap(); }});
 }
 
 void PrintSelectPanel::on_preflight_remap() {
@@ -3661,16 +3683,23 @@ void PrintSelectPanel::open_remap_modal() {
     // job and prints it, so a suggestion there prints as shown.
     auto mappings = helix::remap_modal_mappings(detail_view_->effective_mappings(), tool_info);
 
-    remap_modal_.set_tool_info(tool_info);
-    remap_modal_.set_available_slots(slots);
-    remap_modal_.set_mappings(mappings);
-    remap_modal_.set_on_mappings_updated(
+    auto& remap_page = helix::ui::get_filament_mapping_overlay();
+    if (remap_page.already_open()) {
+        return;
+    }
+    remap_page.set_tool_info(tool_info);
+    remap_page.set_available_slots(slots);
+    remap_page.set_mappings(mappings);
+    remap_page.set_on_mappings_updated(
         [this](std::vector<helix::ToolMapping> updated) { apply_remap(updated); });
     auto* prep = detail_view_->get_prep_manager();
-    remap_modal_.set_start_macro_note(
+    remap_page.set_start_macro_note(
         start_macro_remap_note(backend->get_remap_strategy(),
                                prep ? prep->print_start_for(selected_scan_key()) : nullptr));
-    remap_modal_.show(lv_screen_active());
+    // The rewrite strategy prints the modified copy when it is confirmed.
+    const bool rewrites = backend->get_remap_strategy() == AmsBackend::RemapStrategy::GcodeRewrite;
+    remap_page.set_starts_print(rewrites, [this]() { return !refuse_start_while_printer_busy(); });
+    remap_page.open(lv_screen_active());
 }
 
 // A rewrite that moves the body's tool changes but not a start macro's own
@@ -3739,6 +3768,10 @@ void PrintSelectPanel::apply_remap(const std::vector<helix::ToolMapping>& update
         spdlog::info("[{}] Applying gcode remap: {} tool(s) for {}", get_name(), remap.size(),
                      file_path);
         if (refuse_start_with_every_object_picked()) {
+            return;
+        }
+        // The mapping page may have been open while another job took the machine.
+        if (refuse_start_while_printer_busy()) {
             return;
         }
         // The pipeline guards identity remaps internally (prints the original

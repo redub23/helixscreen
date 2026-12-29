@@ -13,6 +13,7 @@
 #include <cmath>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace helix {
@@ -68,7 +69,7 @@ struct MissingFilamentFields {
  */
 struct SaveResult {
     bool success = false;
-    /// The user turned down the save part-way (the similar-filament offer was
+    /// The user turned down the save part-way (the existing-spool offer was
     /// dismissed). Nothing was written; never accompanies success.
     bool cancelled = false;
     /// The fields a filament write needed and the slot did not carry. Set only
@@ -81,9 +82,6 @@ struct SaveResult {
     /// spool that was asked for, which Spoolman may have made without its answer arriving.
     int new_filament_id = 0;
     int new_vendor_id = 0; ///< vendor_id after find-or-create (0 if unchanged)
-    /// The user took an existing record at the similar-filament offer; the
-    /// spool now carries that record's identity rather than the typed one.
-    std::optional<FilamentInfo> adopted;
 };
 
 /**
@@ -103,9 +101,12 @@ struct NewFilament {
     /// color. A multi-color filament is filed with these and no color_hex.
     std::string multi_color_hexes;
     std::string multi_color_direction;
-    int extruder_temp = 0;      ///< settings_extruder_temp; 0 = omitted
-    int bed_temp = 0;           ///< settings_bed_temp; 0 = omitted
-    int linked_filament_id = 0; ///< The record the spool points at now; never offered
+    int extruder_temp = 0; ///< settings_extruder_temp; 0 = omitted
+    int bed_temp = 0;      ///< settings_bed_temp; 0 = omitted
+    /// The linked spool a new record replaces the filament of, 0 for none. The
+    /// spool is the same object it was, so its filament's net weight, empty
+    /// spool weight and price go onto the new record.
+    int replaces_filament_of_spool = 0;
 };
 
 /**
@@ -127,16 +128,8 @@ class SpoolmanSlotSaver {
     using VoidCallback = std::function<void()>;
     using ErrorCallback = std::function<void(const MoonrakerError&)>;
 
-    /// The user's answer to "Spoolman already has a filament like this one".
-    enum class SimilarChoice {
-        UseExisting, ///< Point the spool at the offered filament
-        CreateNew,   ///< File a new filament anyway
-        Cancel,      ///< Stop the save; nothing is written
-    };
-    /// Asks the user about @p similar and calls @p answer exactly once, from
-    /// any thread. Runs on the thread the Spoolman reply arrived on.
-    using SimilarFilamentChooser =
-        std::function<void(const FilamentInfo& similar, std::function<void(SimilarChoice)> answer)>;
+    /// Called with the vendor id (0 when the filament was chosen by id) and the filament id.
+    using ResolvedCallback = std::function<void(int vendor_id, int filament_id)>;
 
     /// Weight comparison threshold for float equality
     static constexpr float kWeightThreshold = 0.1f;
@@ -179,11 +172,25 @@ class SpoolmanSlotSaver {
      */
     static NewFilament new_filament_for(const SlotInfo& original, const SlotInfo& edited);
 
-    /// Offer a near-identical existing filament before creating one. Without a
-    /// chooser the saver creates, which is what a caller that cannot ask wants.
-    void set_similar_filament_chooser(SimilarFilamentChooser chooser) {
-        similar_chooser_ = std::move(chooser);
+    /// File the next save under Spoolman filament record @p id, with no vendor, material
+    /// or color lookup. 0 (the default) looks the record up.
+    void set_chosen_filament_id(int id) {
+        chosen_filament_id_ = id;
     }
+
+    /**
+     * @brief The spool of @p spools a new spool for @p filament should be, if one exists.
+     *
+     * An unarchived Spoolman spool with filament left, not in @p held_ids, of the record
+     * @p chosen_filament_id when that is set, else of @p brand's record with the stored
+     * material, color and normalized name @p filament would file. Of those, the one with
+     * the least left (a spool of unknown weight last, the lowest id among equals), so
+     * partly used spools are taken before a full one.
+     */
+    static const SpoolInfo* find_unheld_spool(const std::vector<SpoolInfo>& spools,
+                                              const std::set<int>& held_ids,
+                                              const std::string& brand, const NewFilament& filament,
+                                              int chosen_filament_id);
 
     /**
      * @brief The fields is_filament_complete() finds missing, named one by one.
@@ -217,27 +224,6 @@ class SpoolmanSlotSaver {
         if (result.new_vendor_id != 0) {
             committed.spoolman_vendor_id = result.new_vendor_id;
         }
-        if (result.adopted) {
-            const FilamentInfo& f = *result.adopted;
-            // The first six digits are the colour; an alpha byte does not move it.
-            const std::string hex = spoolman::normalize_color_hex(f.color_hex);
-            if (auto rgb = hex.empty() ? std::nullopt : parse_hex_color(hex.substr(0, 6))) {
-                committed.color_rgb = *rgb;
-            }
-            committed.color_name.clear();
-            committed.multi_color_hexes.clear();
-            committed.color_mode.clear();
-            if (!f.material.empty()) {
-                committed.material = f.material;
-            }
-            committed.spool_name = f.filament_name;
-            // The record is no catalog pick, and its temperatures are its own.
-            committed.catalog_id.clear();
-            committed.product_name.clear();
-            committed.nozzle_temp_min = f.nozzle_temp_min;
-            committed.nozzle_temp_max = f.nozzle_temp_max;
-            committed.bed_temp = f.bed_temp_max;
-        }
     }
 
     /**
@@ -247,7 +233,7 @@ class SpoolmanSlotSaver {
      * spool_weight) go into @p spool_patch; the shared-filament field color_hex
      * goes into @p filament_patch. A field is emitted only when it differs from the
      * original (weights beyond kWeightThreshold, price beyond 0.001). Shared by
-     * the AMS edit overlay's spool-edit save and the standalone SpoolEditModal.
+     * the AMS edit overlay's spool-edit save and the standalone SpoolEditOverlay.
      */
     static void build_spool_patches(const SpoolInfo& original, const SpoolInfo& edited,
                                     nlohmann::json& spool_patch, nlohmann::json& filament_patch);
@@ -317,18 +303,13 @@ class SpoolmanSlotSaver {
      *        creating a new filament if none matches.
      *
      * The exact record (spoolman::find_matching_filament(): stored material,
-     * colour and normalized name) is reused. Otherwise a near one
-     * (spoolman::find_similar_filament()) goes to the chooser, when one is
-     * set, and the user picks it, a new filament, or neither. A create POSTs
-     * every field of @p filament plus the density and the printer's diameter,
-     * which Spoolman requires. On an invalid colour, calls on_error without
-     * any API call; a declined offer calls on_error with is_cancellation().
+     * colour and normalized name) is reused; any other is created. A create
+     * POSTs every field of @p filament plus the density and the printer's
+     * diameter, which Spoolman requires. On an invalid colour, calls on_error
+     * without any API call.
      */
     void find_or_create_filament(int vendor_id, const NewFilament& filament,
                                  FilamentCallback on_found, ErrorCallback on_error);
-
-    /// Whether @p err is the chooser's Cancel rather than a failure.
-    static bool is_cancellation(const MoonrakerError& err);
 
     /**
      * @brief PATCH the spool's filament_id. Used for repointing a linked spool
@@ -336,22 +317,34 @@ class SpoolmanSlotSaver {
      *
      * @param spool_id Spoolman spool ID to repoint
      * @param new_filament_id Target filament_id to set on the spool
+     * @param color_words The new color in words, for the color name the spool may carry
+     *        (spoolman::patch_recolored_spool())
      * @param on_success Called when the PATCH succeeds
      * @param on_error Called with the MoonrakerError if the PATCH fails
      */
-    void repoint_spool(int spool_id, int new_filament_id, VoidCallback on_success,
-                       ErrorCallback on_error);
+    void repoint_spool(int spool_id, int new_filament_id, const std::string& color_words,
+                       VoidCallback on_success, ErrorCallback on_error);
 
   private:
     IMoonrakerAPI* api_;
     float filament_diameter_mm_;
-    SimilarFilamentChooser similar_chooser_;
-    /// The record the user took at the offer, reported with the save's result.
-    std::optional<FilamentInfo> adopted_;
+    /// The filament record the next save files under; 0 looks one up.
+    int chosen_filament_id_ = 0;
 
-    /// POST @p filament under @p vendor_id.
+    /// @p filament's vendor and record: the chosen id when one is set, else
+    /// find_or_create_vendor() then find_or_create_filament().
+    void resolve_filament(const std::string& brand, const NewFilament& filament,
+                          ResolvedCallback on_found, ErrorCallback on_vendor_error,
+                          ErrorCallback on_filament_error);
+
+    /// POST @p filament under @p vendor_id, carrying what the filament of
+    /// NewFilament::replaces_filament_of_spool held.
     void create_filament(int vendor_id, const NewFilament& filament, FilamentCallback on_found,
                          ErrorCallback on_error);
+    /// POST @p filament, with the net weight, empty spool weight and price of
+    /// @p replaced's filament when it is given.
+    void post_filament(int vendor_id, const NewFilament& filament, const SpoolInfo* replaced,
+                       FilamentCallback on_found, ErrorCallback on_error);
 
     /**
      * @brief Convert uint32_t RGB to Spoolman's hex string, "FF0000" (no #

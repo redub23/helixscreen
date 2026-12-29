@@ -6,6 +6,7 @@
 
 #include "ams_status_json.h"
 #include "core/text_io.h"
+#include "filament_slot_override_store.h"
 #include "json_utils.h"
 
 #include <spdlog/spdlog.h>
@@ -89,8 +90,19 @@ SlotDelta read_slot(const json& slot_json) {
         d.color = parse_slot_color(*color);
     }
     d.material = read_slot_material(slot_json);
-    d.tool = read_slot_tool(slot_json, kMaxUnits * kSlotsPerUnit).value_or(-1);
     d.tag_read = read_tag_state(slot_json);
+    if (const json* source = json_util::find_member(slot_json, "source");
+        source != nullptr && source->is_number_integer() && d.tag_read != TagRead::Identified) {
+        constexpr int kSourceTag = 1;
+        constexpr int kSourceUser = 2;
+        const int value = json_util::as_int(*source, 0);
+        d.identity_is_default = value != kSourceTag && value != kSourceUser;
+    }
+    if (d.identity_is_default) {
+        d.color.reset();
+        d.material.reset();
+    }
+    d.tool = read_slot_tool(slot_json, kMaxUnits * kSlotsPerUnit).value_or(-1);
     d.park_state = read_park_state(slot_json);
     d.temp_min = read_lenient_int(slot_json, "temp_min");
     d.temp_max = read_lenient_int(slot_json, "temp_max");
@@ -162,6 +174,7 @@ ObjectDelta parse_ace_object(const json& data) {
     d.current_index = ams::read_integer_field(data, "current_index");
     d.sensors = read_path_sensors(data);
     d.target_index = ams::read_integer_field(data, "target_index");
+    d.toolchange_in_progress = ams::read_field<bool>(data, "toolchange_in_progress");
     d.ace_pro_enabled = ams::read_field<bool>(data, "ace_pro_enabled");
     d.feed_assist_slot = ams::read_integer_field(data, "feed_assist_slot");
     d.endless_spool_enabled = ams::read_field<bool>(data, "endless_spool_enabled");
@@ -198,6 +211,7 @@ StatusResponse parse_status_response(const json& data) {
         r.manager_current_index = ams::read_integer_field(manager, "current_index");
         r.manager_sensors = read_path_sensors(manager);
         r.manager_target_index = ams::read_integer_field(manager, "target_index");
+        r.manager_toolchange_in_progress = ams::read_field<bool>(manager, "toolchange_in_progress");
     }
 
     // The ValgACE bridge names the action field `action`; the ACEPRO driver names
@@ -216,6 +230,16 @@ StatusResponse parse_status_response(const json& data) {
     r.action_from_unit_status = !data.contains("action");
     r.dryer = read_dryer_state(data);
     return r;
+}
+
+bool driver_writes_lane_data(const json& settings) {
+    const json* ace = json_util::find_object(settings, "ace");
+    if (ace == nullptr) {
+        return true;
+    }
+    return json_util::safe_bool(*ace, "moonraker_lane_sync_enabled", false) &&
+           json_util::safe_string(*ace, "moonraker_lane_sync_namespace", ams::kLaneDataNamespace) ==
+               ams::kLaneDataNamespace;
 }
 
 } // namespace helix::ace

@@ -65,6 +65,7 @@ flowchart LR
 | [`src/bluetooth/bt_discovery.cpp`](../../../src/bluetooth/bt_discovery.cpp) / [`bt_pairing.cpp`](../../../src/bluetooth/bt_pairing.cpp) / [`bt_agent.cpp`](../../../src/bluetooth/bt_agent.cpp) | BlueZ device discovery, pairing/trust, and the agent that makes bonds stick |
 | [`src/bluetooth/bt_ble.cpp`](../../../src/bluetooth/bt_ble.cpp) / [`bt_rfcomm.cpp`](../../../src/bluetooth/bt_rfcomm.cpp) / [`bt_sdp.cpp`](../../../src/bluetooth/bt_sdp.cpp) | The two BT data paths (GATT, RFCOMM socket) and SDP channel lookup |
 | [`include/bluetooth_loader.h`](../../../include/bluetooth_loader.h) | `BluetoothLoader` - dlopen wrapper exposing the resolved C function-pointer table |
+| [`include/ui_bt_device_list.h`](../../../include/ui_bt_device_list.h) | `DeviceList` and the pair and forget flows behind both Bluetooth settings screens |
 | [`include/bt_discovery_run.h`](../../../include/bt_discovery_run.h) | `SharedContext` and `DiscoveryRun`: the context a settings screen owns and the scan worker it reports through |
 | [`src/label_printer/label_printer_utils.cpp`](../../../src/label_printer/label_printer_utils.cpp) | `print_spool_label()` - transport routing and printer dispatch, the one entry point |
 | [`include/label_printer.h`](../../../include/label_printer.h) | `ILabelPrinter` - the interface every backend implements (`LabelSize`, `PrintCallback`) |
@@ -209,16 +210,15 @@ of the stream:
 - Each view keeps its own fps cap; the stream decodes at the fastest one, and a slower view skips frames.
 - A view's settings are atomics, so retuning never waits on a frame being turned.
 
-The home `CameraWidget` (any number of copies), the Print Status preview card, the standalone fullscreen viewer and
-the multi-printer dashboard tiles all sit on it; each keeps its own target image, rotation and fps policy.
+The home `CameraWidget` (any number of copies), the Print Status preview card, the fullscreen view and
+the multi-printer dashboard tiles all sit on it; each keeps its own target image and fps policy. Rotation and flips
+belong to the camera, saved per printer by webcam name
+([`include/camera_view_settings.h`](../../../include/camera_view_settings.h)), and every view reads them.
 
-The standalone viewer (`StandaloneCameraViewer`, [`src/ui/panel_widgets/camera_widget.cpp#"bool StandaloneCameraViewer::open("`](../../../src/ui/panel_widgets/camera_widget.cpp))
-is the fullscreen camera opened from outside the home panel: Settings -> Devices -> Camera and Print Status ->
-More -> Camera. With a `CameraWidget` attached it opens that widget's fullscreen instead, which shows the stream
-the widget already owns. Otherwise it creates the `camera_fullscreen` overlay and starts its own `CameraView` with
-the camera's own flips, sharing the stream of the card or widget showing it; closing the overlay, or a screen
-teardown deleting it, stops that view the same way the others stop. One fullscreen view is open at a time across
-both paths.
+The fullscreen view (`CameraFullscreen`, [`include/camera_fullscreen.h#CameraFullscreen`](../../../include/camera_fullscreen.h))
+serves a Camera tile's tap, Settings -> Devices -> Camera and Print Status. It has a `CameraView` of its own, sharing
+the stream of the card or tile showing the same camera, so switching cameras there moves no other view. Closing the
+overlay, or a screen teardown deleting it, stops that view the same way the others stop. One is open at a time.
 
 The widget also throttles: `set_max_fps(0)` when an overlay covers it, `2` in edit mode, the configured cap
 otherwise (`src/ui/panel_widgets/camera_widget.cpp#update_stream_fps`). Flip, rotation, target size, and fps cap are all

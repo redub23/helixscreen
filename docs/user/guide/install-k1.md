@@ -14,7 +14,7 @@ How to put HelixScreen on the built-in screen of a Creality K1, K1C or K1 Max: g
 
 ## Two Ways to Install
 
-- **The [HelixScreen easy installer](https://helixscreen.org/installer/)**, a desktop app coming with HelixScreen 1.2. It will install on a K1 that already runs Simple AF or is rooted with Moonraker, and update an existing install; the stock-firmware path comes later. Until then, use the steps on this page. See [With the Easy Installer](#with-the-easy-installer).
+- **The [HelixScreen easy installer](https://helixscreen.org/installer/)**, a desktop app. It installs on a K1 that already runs Simple AF or is rooted with Moonraker, and it updates, removes, backs up and restores. On stock firmware, do Steps 1 to 3 first. See [With the Easy Installer](#with-the-easy-installer).
 - **By hand over SSH**, Steps 1 to 4 below. This works on every K1.
 
 ---
@@ -96,7 +96,7 @@ sh /usr/data/install.sh --local /usr/data/helixscreen-k1.zip
 
 - Recognizes the K1 and which community firmware it runs.
 - Stops the screen program that was running (Creality's own screen, GuppyScreen, or GrumpyScreen on Simple AF) and keeps it from starting at boot. On Simple AF, GrumpyScreen's boot script `/etc/init.d/S99grumpyscreen` stays on the printer but is no longer executable.
-- Keeps Creality's backend services running and starts them at every boot, so Creality Print and Creality Cloud keep working. On Simple AF those services were already removed by Simple AF.
+- Asks whether to keep Creality Print and Creality Cloud working. Both need Creality's own background services, which use about 25 MB of the printer's memory. Press Enter to leave them as they are now. If nobody can answer (a run without a terminal), they stay as they are. Updates never ask and keep your choice. On Simple AF there is no question: Simple AF already removed those services.
 - Keeps SSH working: on stock firmware, SSH was started by the screen program the installer turns off, so the installer starts it on its own.
 - Installs HelixScreen to `/usr/data/helixscreen` with the boot service `/etc/init.d/S99helixscreen`, and adds HelixScreen to Moonraker's update manager so Fluidd or Mainsail can update it on the Stable channel.
 
@@ -106,21 +106,18 @@ The installer warns if Moonraker does not seem to be running. If you see that wa
 
 ## With the Easy Installer
 
-> **Coming with HelixScreen 1.2:** the easy installer is not released yet. Until it is, install from the command line as this page describes.
+The [easy installer](https://helixscreen.org/installer/) works on a K1, K1C or K1 Max that already has root access and Moonraker (Simple AF or the Helper Script). On stock firmware, do Steps 1 to 3 first. It recognizes the model by the name the printer reports (`CR-K1`, `K1C` or `CR-K1 Max`) and stops on anything else. It signs in as `root` with the password `creality_2023`; if you changed it, type yours when asked.
 
-The [easy installer](https://helixscreen.org/installer/) recognizes the model by the name the printer reports (`CR-K1`, `K1C` or `CR-K1 Max`) and stops on anything else. It signs in as `root` with the password `creality_2023` (if you changed it, type yours when asked) and picks a path:
+- **Install:** it leaves your firmware mod alone and installs HelixScreen into `/usr/data/helixscreen`, as Step 4 does.
+- **Update:** it follows the channel you are on and never installs an older version over a newer one.
+- **Remove HelixScreen:** it backs up the printer to your computer, removes HelixScreen, restarts the printer and brings back GrumpyScreen or your Helper Script screen.
+- **Back up this printer** and **Restore from a backup:** print history, settings and config, kept on your computer.
 
-- **Moonraker is already running** (Simple AF or the Helper Script): it leaves your firmware mod alone and installs HelixScreen into `/usr/data/helixscreen`, exactly as Step 4 does.
-- **HelixScreen is already installed:** it offers an update on the channel you are on, and never installs an older version over a newer one.
-- **Stock Creality software** (once that path ships): it asks you to turn on root access (Step 1), checks the model, the firmware version and that the printer is fresh from a factory reset, installs Simple AF, then installs HelixScreen. Simple AF's install is the long step; do not switch the printer off while it runs.
-
-| What it says | What to do |
+| What happens | What to do |
 |--------------|------------|
-| No root account entry in Settings | Your unit needs a community rooting method first (see Step 1) |
-| Firmware older than 1.3.3.5 | Update the printer first; see [Firmware Upgrade Path](#firmware-upgrade-path) |
-| Something from an earlier mod is on the printer | Factory reset the printer from its Settings, then run the installer again |
-| Another model than K1, K1C or K1 Max | This page does not cover it; see [Supported Printers](supported-printers.md) |
+| It says this is another model | It handles the K1, K1C and K1 Max only; see [Supported Printers](supported-printers.md) |
 | It can't sign in | Check that root access is on (Step 1), and the password |
+| It can't set up the printer as it is | Check that Moonraker is running (Step 3) |
 
 ---
 
@@ -164,6 +161,10 @@ Both logs are kept outside the HelixScreen folder, so an update does not delete 
 
 **If SSH stops working after an update.** Every time HelixScreen starts or stops on a K1, it adds a timestamped line to `helixscreen-ssh.log` saying whether the SSH server (`dropbear`) is running and whether anything is listening on port 22. The file is in Moonraker's logs folder, so you can download it from Mainsail or Fluidd without SSH: find it in the `logs` folder of the file browser (the **Machine** page in Mainsail, the **Configure** page in Fluidd). Over SSH it is `/usr/data/printer_data/logs/helixscreen-ssh.log`. On a K1 without that folder it is `/usr/data/helixscreen-state/logs/helixscreen-ssh.log`. The file is trimmed to about 64 KB. Include it when you report the problem, and debug bundles pick it up as well.
 
+## Creality Print and Creality Cloud
+
+Turn Creality's background services on or off at any time in **Settings > System**, under **CREALITY**: the **Creality Print and Cloud** switch. It takes effect at once, stays that way after a restart and after updates, and can't be changed while a print is running. See [Settings: System](settings/system.md#your-printers-maker).
+
 ## Updating
 
 - **On the touchscreen:** **Settings > Updates**. See [Updates](settings/updates.md).
@@ -186,7 +187,7 @@ cp /usr/data/helixscreen/install.sh /tmp/install.sh && sh /tmp/install.sh --unin
 
 The installer will not uninstall from inside its own folder, so it is copied to `/tmp` first. This removes HelixScreen and brings back the screen program the printer had before: Creality's own screen, GuppyScreen, or GrumpyScreen on Simple AF.
 
-The easy installer cannot remove HelixScreen yet; use the command above.
+The [easy installer](#with-the-easy-installer) does the same with **Remove HelixScreen**, after backing up the printer.
 
 **Back to Creality's own software:** factory reset the printer from its Settings, or flash Creality's recovery firmware (see below). A factory reset turns root access off again, so repeat Step 1 before installing anything else.
 

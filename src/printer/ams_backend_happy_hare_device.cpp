@@ -79,8 +79,7 @@ void AmsBackendHappyHare::append_v4_controls_locked(
         actions.push_back(DeviceAction::toggle("sync_feedback", TR_NOOP("Sync Feedback"),
                                                "accessories", on, {},
                                                TR_NOOP("Buffer-driven gear speed control")));
-        const bool autotune = sync_feedback_autotune_sent_.value_or(
-            config_defaults_.autotune_rotation_distance.value_or(false));
+        const bool autotune = config_defaults_.autotune_rotation_distance.value_or(false);
         actions.push_back(DeviceAction::toggle(
             "sync_feedback_autotune", TR_NOOP("Save Autotuned Rotation"), "accessories", autotune,
             {}, TR_NOOP("Keep the rotation distance sync feedback tunes")));
@@ -207,12 +206,8 @@ std::optional<AmsError> AmsBackendHappyHare::execute_v4_control(const std::strin
             // refuses when none is; the status describes the selected unit either way.
             cmd = "MMU_SYNC_FEEDBACK " + args + unit_suffix_locked(active_unit_locked());
         }
-        AmsError result = execute_gcode(cmd);
-        if (result.success() && id == "sync_feedback_autotune") {
-            std::lock_guard<std::mutex> lock(mutex_);
-            sync_feedback_autotune_sent_ = args.back() == '1';
-        }
-        return result;
+        return id == "sync_feedback_autotune" ? send_unreported(action_id, value, cmd)
+                                              : execute_gcode(cmd);
     }
 
     const bool is_control = id.substr(0, kFanControlPrefix.size()) == kFanControlPrefix;
@@ -424,6 +419,7 @@ std::vector<helix::printer::DeviceAction> AmsBackendHappyHare::get_device_action
 
 #if HELIX_HAS_AMS_DEVICE_EXTRAS
     append_v4_controls_locked(actions);
+    show_sent_values_locked(actions);
 #endif
     return actions;
 }
@@ -442,12 +438,8 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
         return helix::printer::hh_default_action_range(id);
     };
 
-    // Simple button actions (no value required)
-    // `per_unit`: v4 resolves the unit from UNIT= (MMU_SERVO, MMU_CALIBRATE_GATE
-    // ALL=1) or infers it from a selected gate (MMU_TEST_GRIP), so these name
-    // a unit: the selected one, or for an action only some units' hardware
-    // takes, the first unit that has it. The calibrations that act on the
-    // selected gate's unit read no UNIT.
+    // `per_unit`: v4 needs UNIT= for these, the selected unit or the first with the hardware.
+    // The other calibrations act on the selected gate's unit and read no UNIT.
     struct ButtonAction {
         const char* id;
         const char* gcode;
@@ -501,9 +493,8 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
     if (action_id == "load_extruder" || action_id == "unload_extruder") {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            AmsError precondition = check_preconditions();
-            if (!precondition) {
-                return precondition;
+            if (AmsError refused = ready_for_locked(Need::Idle); !refused.success()) {
+                return refused;
             }
         }
         return execute_gcode(action_id == "load_extruder" ? "MMU_LOAD EXTRUDER_ONLY=1"
@@ -526,20 +517,6 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
         return execute_gcode("MMU_LED EXIT_EFFECT=" + mode);
     }
 
-    // MMU_TEST_CONFIG <param>=<value>, the parameter named as this install
-    // spells it.
-    auto test_config = [this](const char* key, const std::string& value) {
-        std::optional<std::string> cmd;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            cmd = test_config_command_locked(key, value);
-        }
-        if (!cmd) {
-            return AmsErrorHelper::not_supported(std::string("Happy Hare parameter ") + key);
-        }
-        return execute_gcode(*cmd);
-    };
-
     // Speed sliders (integer formatting)
     // clang-format off
     static const std::pair<const char*, const char*> speed_params[] = {
@@ -558,11 +535,7 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
                 return err;
             auto [lo, hi] = get_action_range(id);
             speed = std::clamp(speed, static_cast<double>(lo), static_cast<double>(hi));
-            auto result = test_config(key, fmt::format("{:.0f}", speed));
-            if (result.success()) {
-                save_override(key, static_cast<float>(speed));
-            }
-            return result;
+            return send_override(key, static_cast<float>(speed), fmt::format("{:.0f}", speed));
         }
     }
 
@@ -580,11 +553,7 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
                 return err;
             auto [lo, hi] = get_action_range(key);
             dist = std::clamp(dist, static_cast<double>(lo), static_cast<double>(hi));
-            auto result = test_config(key, fmt::format("{:.1f}", dist));
-            if (result.success()) {
-                save_override(action_id, static_cast<float>(dist));
-            }
-            return result;
+            return send_override(key, static_cast<float>(dist), fmt::format("{:.1f}", dist));
         }
     }
 
@@ -593,12 +562,7 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
         auto [enable, err] = printer::device_action_value<bool>(value, "sync state");
         if (!err)
             return err;
-        int val = enable ? 1 : 0;
-        auto result = test_config("sync_to_extruder", std::to_string(val));
-        if (result.success()) {
-            save_override(action_id, val);
-        }
-        return result;
+        return send_override(action_id, enable ? 1 : 0);
     }
 
     // eSpooler mode dropdown
@@ -621,7 +585,15 @@ AmsError AmsBackendHappyHare::do_execute_device_action(const std::string& action
         else if (mode_str == "Auto")
             mode_int = 2;
         // The mmu status reports the mode back, so nothing is kept here.
-        return test_config("clog_detection", std::to_string(mode_int));
+        std::optional<std::string> cmd;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cmd = test_config_command_locked("clog_detection", std::to_string(mode_int));
+        }
+        if (!cmd) {
+            return AmsErrorHelper::not_supported("Happy Hare parameter clog_detection");
+        }
+        return execute_gcode(*cmd);
     }
 
     // Runtime gear-motor sync (live action, distinct from config sync_to_extruder)

@@ -22,6 +22,7 @@
 #include "label_printer_settings.h"
 #include "label_printer_utils.h"
 #endif
+#include "filament_accounting_controller.h"
 #include "filament_op_execute.h"
 #include "format_utils.h"
 #include "i18n_plural.h"
@@ -39,6 +40,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace {
 constexpr const char* kPanelTitle = "Filament Management";
@@ -205,21 +207,33 @@ lv_obj_t* SpoolmanPanel::create(lv_obj_t* parent) {
 
 // Lifecycle Hooks
 
-void SpoolmanPanel::on_activate() {
-    // Call base class first
-    OverlayBase::on_activate();
-
-    spdlog::debug("[{}] on_activate()", get_name());
-
+void SpoolmanPanel::before_show() {
+    // Each open starts unfiltered; an editor closing over the list leaves it as it was.
     search_query_.clear();
     selected_location_.clear();
     lv_obj_t* search_box = helix::ui::find_required(overlay_root_, "search_box", get_name());
     if (search_box) {
         lv_textarea_set_text(search_box, "");
     }
+    fresh_open_ = true;
+    covered_by_edit_ = false;
+}
 
-    // Refresh spool list when panel becomes visible
-    refresh_spools();
+void SpoolmanPanel::on_activate() {
+    // Call base class first
+    OverlayBase::on_activate();
+
+    spdlog::debug("[{}] on_activate()", get_name());
+    covered_by_edit_ = false;
+
+    if (std::exchange(fresh_open_, false)) {
+        refresh_spools();
+    } else {
+        // Uncovered (an edit saved, a print ended): the same list again, reloaded where it
+        // stands, under the same filters.
+        preserve_scroll_ = true;
+        load_spools(/*quiet=*/true);
+    }
 
     // A reconnect starts the registry's session again with a source of its own.
     helix::set_registry_session_listener([this, tok = lifetime_.token()] {
@@ -243,9 +257,15 @@ void SpoolmanPanel::on_ui_destroyed() {
     list_view_.cleanup();
 }
 
-void SpoolmanPanel::on_deactivating(DeactivateReason) {
+void SpoolmanPanel::on_deactivating(DeactivateReason reason) {
     SpoolmanManager::instance().stop_spoolman_polling();
     helix::set_registry_session_listener({});
+    // Under the editor, or a view that opened by itself, the list will be handed back: the
+    // rows stay put under it.
+    if (reason == DeactivateReason::Suspended ||
+        (covered_by_edit_ && reason == DeactivateReason::NavigateAway)) {
+        return;
+    }
     if (source_) {
         source_->set_on_change({});
         // The printer may change before the panel opens again.
@@ -295,12 +315,13 @@ bool SpoolmanPanel::add_spool_by_hand() {
     spdlog::info("[SpoolmanPanel] Add spool clicked: opening the add form");
     // The spool belongs to no lane and no place: the editor saves it with the source's
     // create, and the source's change notice refreshes the list.
-    helix::ui::AmsEditOverlay::SpoolTarget target;
-    target.label = lv_tr("Filament Management");
-    target.read = []() { return helix::SlotInfo{}; };
-    helix::ui::get_ams_edit_overlay().show_for_target(lv_screen_active(), std::move(target),
-                                                      get_moonraker_api(), /*open_on_picker=*/false,
-                                                      /*open_on_add_form=*/true);
+    helix::ui::SpoolPlace place;
+    place.slot_index = helix::ui::AmsEditOverlay::kSpoolTargetSlot;
+    place.label = lv_tr("Filament Management");
+    place.read = []() { return helix::SlotInfo{}; };
+    helix::ui::get_ams_edit_overlay().show_for_place(lv_screen_active(), std::move(place),
+                                                     get_moonraker_api(),
+                                                     helix::ui::EditorEvent::Entry::New);
     return true;
 }
 
@@ -620,6 +641,16 @@ void SpoolmanPanel::set_active_spool(int spool_id) {
     slot.global_index = -2;
     apply_spool_to_slot(slot, *found);
 
+    // Where the printer switches the active spool nothing would be sent, so refuse
+    // and change nothing.
+    if (slot.spoolman_id > 0 &&
+        !helix::helix_sets_active_spool_on_edit(helix::AmsState::instance().get_backend(),
+                                                /*external_spool=*/true)) {
+        ToastManager::instance().show(ToastSeverity::WARNING,
+                                      lv_tr("This printer sets the active spool itself"), 3000);
+        return;
+    }
+
     helix::AmsState::instance().commit_external_spool_edit(
         slot,
         [this, spool_id, spool_name, name, tok]() {
@@ -655,14 +686,25 @@ void SpoolmanPanel::show_edit_modal(int spool_id) {
         return;
     }
 
-    edit_modal_.set_completion_callback([this](bool saved) {
-        if (saved) {
-            preserve_scroll_ = true;
-            refresh_spools();
+    // A saved edit closes the panel, and the list reloads when it is uncovered. A save
+    // that answers after the editor was discarded finds the list already showing: it
+    // reloads then. The editor covering the list ends lifetime_, so the object's token.
+    edit_panel_.set_completion_callback([this, tok = object_lifetime_.token()](bool saved) {
+        if (!saved) {
+            return;
         }
+        tok.defer("SpoolmanPanel::edit_saved_late", [this]() {
+            if (!covered_by_edit_ && is_visible()) {
+                preserve_scroll_ = true;
+                load_spools(/*quiet=*/true);
+            }
+        });
     });
 
-    edit_modal_.show_for_source(lv_screen_active(), *spool, shown_source());
+    covered_by_edit_ = true;
+    if (!edit_panel_.show_for_source(lv_screen_active(), *spool, shown_source())) {
+        covered_by_edit_ = false;
+    }
 }
 
 // Delete Spool

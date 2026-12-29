@@ -4,11 +4,9 @@
 #include "app_globals.h"
 #include "core/error_reporting.h"
 #include "core/temperature_units.h"
-#include "fan_gcode.h"
 #include "gcode_classify.h"
 #include "gcode_homing.h"
 #include "json_utils.h"
-#include "klipper_extruder_naming.h"
 #include "macro_param_cache.h"
 #include "moonraker_api.h"
 #include "moonraker_api_internal.h"
@@ -101,7 +99,7 @@ void MoonrakerAPI::set_fan_speed(const std::string& fan, double speed, SuccessCa
         return;
     }
 
-    std::string gcode = helix::fan_gcode(fan, speed);
+    std::string gcode = state_.fan_command(fan, speed);
     if (gcode.empty()) {
         report_validation_error(
             on_error, "set_fan_speed", "This fan is driven by the firmware",
@@ -178,7 +176,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
                                  SuccessCallback on_queued, bool caller_surfaces_errors,
                                  bool bypass_busy_gate) {
     // G-code leaves here VERBATIM. Nothing is appended, rewritten, or stripped —
-    // see moonraker_gcode_guards.h and tests/unit/test_gcode_verbatim.cpp.
+    // see moonraker_gcode_guards.h and tests/unit/test_gcode_file_modifier.cpp.
     //
     // Refuse to ship gcode while Klipper is halted. The user-visible bug this
     // closes: dragging the fan slider on a K2 with `key298` produced a stream
@@ -388,9 +386,10 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
     // Every early return above (klippy halted, homing-during-print, the whole
     // discretionary branch) is behind us, so a refused send never leaks a stamp.
     const bool stamp = !helix::is_discretionary_gcode(gcode);
+    const bool unload = stamp && helix::gcode_is_unload(gcode);
     helix::PrinterState* ps = &state_;
     if (stamp) {
-        ps->app_macro_activity().note_sent();
+        ps->app_macro_activity().note_sent(helix::AppMacroActivity::clock::now(), unload);
     }
     // A silent send is the app's own housekeeping (LedAutoState reacting to a
     // printer state change), so it may follow an external op's start closely
@@ -414,9 +413,9 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
     // settle nothing at all (client destructor, cancel_request).
     helix::SharedCallback<void(const json&)> success_wrapper;
     if (on_success || stamp) {
-        success_wrapper = [on_success, ps, stamp](json) {
+        success_wrapper = [on_success, ps, stamp, unload](json) {
             if (stamp) {
-                ps->app_macro_activity().note_done();
+                ps->app_macro_activity().note_done(helix::AppMacroActivity::clock::now(), unload);
             }
             if (on_success) {
                 on_success();
@@ -425,8 +424,8 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
     }
     ErrorCallback error_wrapper = on_error;
     if (stamp) {
-        error_wrapper = [on_error, ps](const MoonrakerError& err) {
-            ps->app_macro_activity().note_done();
+        error_wrapper = [on_error, ps, unload](const MoonrakerError& err) {
+            ps->app_macro_activity().note_done(helix::AppMacroActivity::clock::now(), unload);
             if (on_error) {
                 on_error(err);
             }
@@ -733,13 +732,12 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                                 updated = true;
                             }
                         }
-                        // Every extruder section carries its own min_extrude_temp;
+                        // Every extruder section carries its own min_extrude_temp, also one
+                        // that several nozzles share (extrusion_floor_c() asks for both);
                         // the primary one's is also the global floor for callers
                         // with no extruder name to hand.
                         const auto min_extrude_field =
-                            helix::is_extruder_name(key)
-                                ? helix::json_util::read_field<double>(value, "min_extrude_temp")
-                                : std::nullopt;
+                            helix::json_util::read_field<double>(value, "min_extrude_temp");
                         if (min_extrude_field) {
                             double min_extrude = *min_extrude_field;
                             safety_limits_.set_min_extrude_temp_for(key, min_extrude);

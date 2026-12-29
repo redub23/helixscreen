@@ -298,7 +298,6 @@ void LedController::discover_from_hardware(const helix::PrinterDiscovery& hardwa
         LedEffectInfo info;
         info.name = effect_name;
         info.display_name = LedEffectBackend::display_name_for_effect(effect_name);
-        info.icon_hint = LedEffectBackend::icon_hint_for_effect(effect_name);
         effects_.add_effect(info);
     }
 
@@ -988,29 +987,6 @@ void LedEffectBackend::stop_effect(const std::string& effect_name,
                         /*timeout_ms=*/0, silent, std::move(on_queued), caller_surfaces);
 }
 
-std::string LedEffectBackend::icon_hint_for_effect(const std::string& effect_name) {
-    // Convert to lowercase for matching
-    std::string lower = effect_name;
-    lower = helix::text_io::to_lower(lower);
-
-    if (lower.find("breathing") != std::string::npos || lower.find("pulse") != std::string::npos) {
-        return "air";
-    }
-    if (lower.find("fire") != std::string::npos || lower.find("flame") != std::string::npos) {
-        return "local_fire_department";
-    }
-    if (lower.find("rainbow") != std::string::npos) {
-        return "palette";
-    }
-    if (lower.find("chase") != std::string::npos || lower.find("comet") != std::string::npos) {
-        return "fast_forward";
-    }
-    if (lower.find("static") != std::string::npos) {
-        return "lightbulb";
-    }
-    return "auto_awesome";
-}
-
 std::string LedEffectBackend::display_name_for_effect(const std::string& config_name) {
     if (config_name.empty()) {
         return "";
@@ -1261,6 +1237,9 @@ void OutputPinBackend::set_value(const std::string& pin_id, double value,
     if (!is_pwm(pin_id)) {
         value = (value > 0.0) ? 1.0 : 0.0;
     }
+
+    // Cache the value we're sending: a reader may ask before Klipper's next status.
+    pin_values_[pin_id] = value;
 
     // Extract pin name from "output_pin <name>" format
     std::string pin_name = pin_id;

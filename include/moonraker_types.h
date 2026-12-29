@@ -251,6 +251,8 @@ inline std::string readable_root_path(const std::vector<FileRoot>& roots, const 
  * @brief Thumbnail info with dimensions
  */
 struct ThumbnailInfo {
+    /// Relative to the gcode file's directory, or, with a leading '/', to the
+    /// gcodes root. resolve_thumbnail_path() reads both.
     std::string relative_path;
     int width = 0;
     int height = 0;
@@ -306,9 +308,13 @@ select_thumbnail(const std::vector<ThumbnailInfo>& thumbnails, int target_w, int
  *   resolve_thumbnail_path(".thumbs/file-300x300.png", "")       -> ".thumbs/file-300x300.png"
  *   resolve_thumbnail_path(".thumbs/file-300x300.png", "prints") ->
  * "prints/.thumbs/file-300x300.png"
+ *   resolve_thumbnail_path("/.thumbs/prints/plate.png", "prints") -> ".thumbs/prints/plate.png"
  */
 [[nodiscard]] inline std::string resolve_thumbnail_path(const std::string& thumb_relative_path,
                                                         const std::string& gcode_dir) {
+    if (!thumb_relative_path.empty() && thumb_relative_path.front() == '/') {
+        return thumb_relative_path.substr(1);
+    }
     if (thumb_relative_path.empty() || gcode_dir.empty()) {
         return thumb_relative_path;
     }
@@ -392,6 +398,7 @@ struct WebcamInfo {
     bool enabled = true;          ///< Whether the webcam is enabled
     bool flip_horizontal = false; ///< Moonraker's own flip, applied before any user transform
     bool flip_vertical = false;
+    int rotation = 0;    ///< Moonraker's rotation: 0, 90, 180 or 270
     int target_fps = 15; ///< Configured frame rate (Moonraker default 15)
     /// Registered by a built-in screen server (its extra_data carries the marker), so
     /// it stays recognizable whatever the user renames it to.

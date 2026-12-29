@@ -18,6 +18,7 @@ HelixScreen's translation system is built on LVGL's native XML translations. Sou
 | pt   | Portuguese |
 | ru   | Russian    |
 | tr   | Turkish    |
+| uk   | Ukrainian (awaiting translation) |
 | zh   | Chinese    |
 
 ## Architecture
@@ -200,7 +201,7 @@ over every locale file with every template unit set, gives each file back byte f
 
 ### How our Weblate component is set up
 
-The project has two components: `helixscreen` (the 12 locale files) and `glossary` (a local
+The project has two components: `helixscreen` (the locale files) and `glossary` (a local
 TBX component, no repository). `translations/weblate/component.json` records two things for
 the `helixscreen` component, in the field names of Weblate's component REST API:
 
@@ -323,6 +324,13 @@ coverage (`check_font_tier_coverage.py`); right-to-left and complex-shaping scri
 out of scope for now. The steps are in
 [TRANSLATION_CONTRIBUTOR_GUIDE.md](TRANSLATION_CONTRIBUTOR_GUIDE.md#adding-a-new-language).
 Once the file exists on `main`, Weblate finds it through the file mask.
+
+A language may be added before anyone has translated it. Its locale file holds every key
+with an empty value, its plural file every count string with empty forms, and its code goes
+in `AWAITING_TRANSLATION` (`scripts/translations/locale_variants.py`). An empty value is left
+out of the pack, so the UI shows English, and Weblate lists it as untranslated. The coverage
+gates require such a language's keys but not its values, and the glossary does not wait for
+its terms. Remove the code once the file is complete.
 
 ### Glossary
 
@@ -567,7 +575,7 @@ Python twin `scripts/translations/extractor.py#implied_tag_value`, which the
 extractor and the coverage gate both use. The key verdict is
 `src/core/translation_loader.cpp#is_translation_key`, the engine's key
 callback; `tests/python/test_implied_tags.py` and
-`tests/unit/test_translation_key_filter.cpp` hold the two sides to the same
+`tests/unit/test_translation_loader.cpp` hold the two sides to the same
 answers.
 
 ### Semantic Text Widgets
@@ -716,7 +724,7 @@ generation. Locales with flat strings get no variant tags and keep their one/oth
 The category comes from `helix::ui::plural_category(lang, n)`, CLDR's integer rules for
 every shipped language: `ja`/`ko`/`zh` are always `other`; `en`/`de` are `one` for 1; `es`/`it`
 are `one` for 1 and `many` for exact millions; `fr`/`pt` are `one` for 0 and 1 and `many` for
-exact millions; `ru` is `one` for 1, 21, 101..., `few` for 2-4, 22-24..., `many` otherwise; `pl` is `one` for exactly 1, `few` for 2-4, 22-24... (not 12-14), `many` otherwise. A
+exact millions; `ru` and `uk` are `one` for 1, 21, 101..., `few` for 2-4, 22-24..., `many` otherwise; `pl` is `one` for exactly 1, `few` for 2-4, 22-24... (not 12-14), `many` otherwise. A
 new language needs its rule there.
 
 Both keys must be string literals: `make translation-sync` extracts them from the
@@ -847,7 +855,7 @@ A string formatted in C++ from a cached Celsius value keeps its unit until its o
 
 `src/settings/region_defaults.cpp#region_defaults` turns a language and an IANA timezone into the defaults: a United States zone reads Fahrenheit and month-first, every other zone reads Celsius, an English speaker in a known non-US zone writes the day first, and with no zone the language alone decides the date order (Chinese and Japanese year first, US English month first, British English and the other languages day first). The same table answers the clock: `default_24h_clock_for_language()` is 12-hour for US English and 24-hour for every other offered language, British English included. `/display/time_format` follows it the way the date order follows the language: while nothing is saved, `DisplaySettingsManager` (`src/settings/display_settings_manager.cpp#follow_language_clock`) sets the clock subject to the language's format at startup and on every language change without saving it, so the Settings row and the wizard's row both show it. A pick on either row saves it and stops it following. `helix::locale::locale_default_24h()` reads the same table.
 
-The setup wizard's Appearance & Region step (`src/ui/wizard/ui_wizard_appearance.cpp`, `ui_xml/wizard_appearance.xml`) follows the Language step. It offers timezone, 12 or 24-hour clock, theme (applied live), dark mode, speed and flow units, temperature unit and date order. Each row reuses its Settings twin's subject and callback, so there is one copy of the state. Picking a timezone applies the region defaults to the unit rows that still follow the region, meaning rows nobody had saved when the page opened and nobody has picked on it since. A pick on a row stops that row following the region. The step is skipped when a printer is added after the first run, because every row is global.
+The setup wizard's Region & Units step (`src/ui/wizard/ui_wizard_region_units.cpp`, `ui_xml/wizard_region_units.xml`) follows the Appearance step (UI Scale, theme and dark mode; `ui_wizard_appearance.cpp`), which follows Language. It offers timezone, 12 or 24-hour clock, date order, speed and flow units and temperature unit. Each row reuses its Settings twin's subject and callback, so there is one copy of the state. Picking a timezone applies the region defaults to the unit rows that still follow the region, meaning rows nobody had saved when the page opened and nobody has picked on it since. A pick on a row stops that row following the region. Both steps are skipped when a printer is added after the first run, because every row is global.
 
 ## Key Files Reference
 
@@ -894,9 +902,19 @@ Fill in missing translations in the appropriate YAML files.
 
 ### CJK text renders as tofu
 
-The runtime CJK fonts (`assets/fonts/cjk/*.bin`) are subset to the characters `scripts/translations/cjk_charset.py` finds in the translations, C++ sources, XML layouts and `assets/config/printer_database.json`; this includes Hangul in `translations/ko.yml`. `scripts/check_cjk_font_staleness.sh` (run by the commit hook) fails when that set holds a character the baked manifest lacks, and `make regen-text-fonts` fixes it. The first-run language chooser renders before any `.bin` loads, from the compiled `.c` fonts, so its characters must also be in `WIZARD_CJK` in `scripts/regen_text_fonts.sh`; the same gate enforces that (#1622).
+The runtime CJK fonts (`assets/fonts/cjk/*.bin`, one per pixel size, shared by every weight) are subset to the characters `scripts/translations/cjk_charset.py` finds in the translations, C++ sources, XML layouts and `assets/config/printer_database.json`; this includes Hangul in `translations/ko.yml`. `scripts/check_cjk_font_staleness.sh` (run by the commit hook) fails when that set holds a character the baked manifest lacks, and `make regen-text-fonts` fixes it. The first-run language chooser renders before any `.bin` loads, from the compiled `.c` fonts, so its characters must also be in `WIZARD_CJK` in `scripts/regen_text_fonts.sh`; the same gate enforces that (#1622).
 
 Print filenames are user text, so they get a second, larger set whatever the UI language (#2093). `scripts/translations/cjk_filename_fonts.py` defines it from `include/core/cjk_ranges.inc`, the ranges `contains_cjk()` detects: every codepoint of an `ALL` range (CJK punctuation, kana, fullwidth ASCII, halfwidth katakana), and from a `LISTED` range only level 1 of the Table of General Standard Chinese Characters (`scripts/translations/hanzi_level1.txt`, 3,500 hanzi) and the Joyo kanji (`joyo_kanji.txt`, 2,136). Traditional-only hanzi and rarer kanji render as boxes. The bins under `assets/fonts/cjk/filename/` hold only the part of that set the translation bins lack, one per pixel size that `font_body`, `font_small` or `font_xs` (the `text_body`, `text_small` and `text_xs` widgets every filename label is) takes at any breakpoint and any UI scale. The scale steps a face up through `DisplayMetrics::scaled_font_name()`; `scripts/translations/font_scale_reach.txt` lists what each face can become, and `[display_metrics]` fails when it disagrees with that function. A scaled face is adopted only when AssetManager registers it at the breakpoint: `scripts/translations/registered_text_fonts.txt` lists those names per breakpoint, written from `AssetManager::text_font_names_for_breakpoint()` (the registration table in `src/application/asset_manager.cpp`) and pinned by `[font_tier]`. `HELIX_UPDATE_GOLDEN=1` rewrites either file. Nothing loads until a filename containing CJK is formatted for display: `strip_gcode_extension()` and `get_display_filename()` in `include/core/gcode_filename.h` call `note_displayed_filename()`, as do the sites that show a raw name (a folder, a history row), and the hook `init_cjk_fonts()` (`src/application/cjk_filename_glyphs.cpp`) registers makes `CjkFontManager::ensure_filename_glyphs()` chain each size's filename bin behind a translation bin of the same size. A load then refreshes every object's style, so a label laid out before it, measured with missing glyphs, measures and wraps its text again. `check_cjk_font_coverage.py` fails when a size has no bin, a character of the set is in neither bin, or a listed character lies outside every `LISTED` range, and `platform_manifest.py prune-assets` ships a fixed panel only the sizes its breakpoint reaches at any scale in a build of its font tier. The ESP32 build (`HELIX_HAS_CJK=0`) loads none of it.
+
+### Hangul in user text
+
+File names, printer names, spool and macro names can all hold Korean, in any UI language. `assets/fonts/cjk/hangul/` carries one bin per pixel size, shared by every weight: the 2,350 syllables of KS X 1001 and the compatibility jamo (`scripts/translations/hangul_fonts.py`; `scripts/regen_hangul_fonts.sh` bakes only these). Rarer syllables render as boxes. The set is separate from the filename bins, so a Chinese or Japanese name loads no Hangul and a Korean one loads no hanzi.
+
+No caller reports its text. `CjkFontManager::enable_hangul()` puts a stub font at the end of every face's fallback chain. Its range check passes every other codepoint through. The first Hangul codepoint LVGL asks it for loads that pixel size's bin, and the stub answers for it from then on; nothing is relinked, and the parent face keeps its line height and baseline. Only the main thread loads: a lookup on a draw thread (desktop SDL and iOS builds) returns not found, queues the load and refreshes styles so the text is laid out again. The bin is opened with LVGL's on-demand glyph loading (`dynamic_glyph_load`): the glyph table stays in memory, and each bitmap is read from the open file when it is drawn. A font stays loaded until `CjkFontManager::shutdown()`.
+
+A missing or unreadable bin leaves boxes and logs one warning. A size the package does not carry takes the nearest one below it, then above. The sizes come from the text styles that show user text at any UI scale; `platform_manifest.py prune-assets` ships a fixed panel only its own, and `check_cjk_font_coverage.py` fails when a size has no bin or a bin lacks a glyph.
+
+macOS writes Korean file names as conjoining jamo, which nothing draws. `compose_hangul()` (`include/core/gcode_filename.h`) turns them into syllables in the display name; requests keep the file's own bytes. The ESP32 build (`HELIX_HAS_CJK=0`) has none of this.
 
 ### Plural form not working
 

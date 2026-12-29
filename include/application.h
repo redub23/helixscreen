@@ -6,6 +6,7 @@
 #include "async_lifetime_guard.h"
 #include "cli_args.h"
 #include "core/observer_guard.h"
+#include "freeze_report.h"
 #include "gcode_preview_sweep.h"
 #include "gcode_response_routing.h"
 #include "lvgl/lvgl.h"
@@ -112,6 +113,11 @@ class Application {
     bool register_xml_components();
     bool init_translations();
     void apply_startup_cli_actions();
+    /// Open the touch calibration overlay; accepting it clears force_calibration.
+    /// @p close_when_idle: see TouchCalibrationOverlay::show().
+    void show_touch_calibration(bool close_when_idle = false);
+    /// A finger held still anywhere opens touch calibration (TouchHoldGesture).
+    void install_touch_hold_recalibrate();
     bool run_wizard();
 
     int main_loop();
@@ -139,9 +145,22 @@ class Application {
     /// background until it returns. Any thread: the monitor thread reads it.
     static bool app_backgrounded();
 
+    /// True while the platform has the app's window on screen. Android's own answer
+    /// where there is one: app_backgrounded() is written by the main loop, so a loop
+    /// stuck on the way back from the background leaves it set. Any thread.
+    static bool host_shows_app();
+
     /// What the memory monitor calls once the main loop has stopped ticking for
     /// the hang threshold. Runs on the monitor thread.
     static void report_main_loop_stall(uint32_t stalled_ms);
+
+#ifdef __ANDROID__
+    /// Save a freeze report when frames stop reaching the screen while the loop runs.
+    void watch_presented_frames(uint32_t now_ms);
+
+    /// Start judging frames afresh: called on the return from the background.
+    void restart_presented_frame_watch();
+#endif
 
     // Owned managers (in initialization order)
     /// Expires the callbacks Application defers to the main thread — the
@@ -197,6 +216,10 @@ class Application {
     void on_enter_background();
     void on_enter_foreground();
     bool m_backgrounded = false;
+#ifdef __ANDROID__
+    helix::freeze_report::PresentFailureWatch m_present_watch;
+    uint32_t m_present_serial = 0; ///< the last frame watch_presented_frames() judged
+#endif
 
     // Debounce for force_reconnect: on_enter_foreground and the DisplayManager
     // sleep callback can both fire for the same wake event. Without this, the

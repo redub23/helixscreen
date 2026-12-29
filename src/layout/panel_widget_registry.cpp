@@ -29,7 +29,7 @@ namespace helix {
 //
 // The grid divides each panel axis by the same cell edge, so a track is very
 // nearly the same number of pixels on every panel and these numbers are authored
-// once for all of them. tests/unit/test_registry_span_bands.cpp pins the pixel
+// once for all of them. tests/unit/test_ui_layout_helpers.cpp pins the pixel
 // band each span lands in, per shipping geometry.
 
 // Max colspan for a band-shaped widget — one that reads as a full-width strip
@@ -60,7 +60,8 @@ static std::vector<PanelWidgetDef> s_widget_defs = {
     {"power_device",     TR_NOOP("Power"),            "power_cycle",      TR_NOOP("Switch a power device on or off"),            "power_device_count", "Requires Moonraker power device",     kCatControls, false, 2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true},
     {"network",          TR_NOOP("Network"),          "wifi_strength_4",  TR_NOOP("Wi-Fi or ethernet connection status"),          nullptr,              nullptr,                               kCatSystem,   false, 2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true, true, nullptr, nullptr, WidgetScope::Screen},
     {"firmware_restart", TR_NOOP("Firmware Restart"),  "cog_refresh",      TR_NOOP("Restart Klipper without rebooting"), nullptr,              nullptr,                               kCatSystem,   false, 2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true},
-    {"tool_switcher",    TR_NOOP("Tool Switcher"),     "arrow_left_right", TR_NOOP("Switch the active tool or extruder"),    nullptr,              nullptr,                               kCatControls, false, 2, 2, 1, 1, 8, 4, true, true, true},
+    {"estop",            TR_NOOP("Emergency Stop"),    "alert_octagon",    TR_NOOP("Stop the printer at once"),  nullptr,              nullptr,                               kCatSystem,   false, 2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true},
+    {"tool_switcher",    TR_NOOP("Tool Switcher"),     "arrow_left_right", TR_NOOP("Switch the active tool or extruder"),    nullptr,              nullptr,                               kCatControls, false, 2, 2, 1, 1, kBandColspan, 6, true, true, true},
     {"led",              TR_NOOP("LED Light"),         "lightbulb_outline",TR_NOOP("Turn the printer's lights on or off"),        "led_controllable",   "No LED strips detected",              kCatControls, true,  2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true},
     {"led_controls",     TR_NOOP("LED Controls"),      "led_strip",        TR_NOOP("Open color and brightness controls"),     "led_has_devices",    "No LED strips detected",              kCatControls, false, 2, 2, 1, 1, kBandColspan, kBandColspan, true, true, true},
     {"fan_stack",        TR_NOOP("Fan Speeds"),        "fan",              TR_NOOP("Part, hotend, and auxiliary fan speeds"),       nullptr,              nullptr,                               kCatTemp,     true,  2, 2, 2, 2, 6, 4, true, true, true},

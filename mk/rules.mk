@@ -170,11 +170,14 @@ atomic-link = $(build_lock_link) tmp='$(dir $@).$(notdir $@).link.'$$$$; \
 
 # Link binary (SDL2_LIB is empty if using system SDL2). The prerequisites include
 # headers such as hv/json.hpp and the hot-code linker script, which the link command filters out of $^.
-$(TARGET): $(SDL2_LIB) $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(CONTRIBUTORS_H) $(APP_C_OBJS) $(APP_OBJS) $(APP_MODULE_OBJS) $(REMOTE_LINENOISE_OBJ) $(OBJCPP_OBJS) $(LVGL_OBJS) $(HELIX_XML_OBJS) $(THORVG_OBJS) $(SPDLOG_OBJS) $(LVGL_OPENGLES_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(APP_DNS_RESOLV_OBJ) $(WPA_DEPS) $(HOTCODE_LD) $(HOTCODE_LINK_STAMP)
+$(TARGET): $(SDL2_LIB) $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(CONTRIBUTORS_H) $(APP_C_OBJS) $(APP_OBJS) $(APP_MODULE_OBJS) $(REMOTE_LINENOISE_OBJ) $(OBJCPP_OBJS) $(LVGL_OBJS) $(HELIX_XML_OBJS) $(THORVG_OBJS) $(SPDLOG_OBJS) $(LVGL_OPENGLES_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(PQ_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(APP_DNS_RESOLV_OBJ) $(WPA_DEPS) $(HOTCODE_LD) $(HOTCODE_LINK_STAMP)
 	$(call check_abi_unchanged)
 	$(Q)mkdir -p $(BIN_DIR) $(HOTCODE_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) $@"
-	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(filter-out %.a %.h %.hh %.hpp %.hxx %.ld $(HOTCODE_LINK_STAMP),$^),$(LDFLAGS) $(HOTCODE_LINK_FLAGS)) || { \
+	@# A response file: inline, the object list exceeds Linux's 128 KB per-argument
+	@# limit where the object paths are long (build/x86-desktop/obj/...).
+	$(file >$(OBJ_DIR)/$(notdir $@).objs,$(filter-out %.a %.h %.hh %.hpp %.hxx %.ld $(HOTCODE_LINK_STAMP),$^))
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) @$(OBJ_DIR)/$(notdir $@).objs,$(LDFLAGS) $(HOTCODE_LINK_FLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Linking failed!$(RESET)"; \
 		echo "$(YELLOW)Command:$(RESET) $(CXX) $(CXXFLAGS) [objects] -o $@ $(LDFLAGS) $(HOTCODE_LINK_FLAGS)"; \
 		exit 1; \
@@ -235,6 +238,7 @@ SPDLOG_COMPILE = $(CXX) $(SUBMODULE_CXXFLAGS) $(1) $(SPDLOG_DEFINES) $(SPDLOG_IN
 LV_MARKDOWN_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(1) $(INCLUDES) $(LV_CONF)
 QUIRC_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(1) $(INCLUDES)
 MONOCYPHER_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(1) $(INCLUDES)
+PQ_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(PQ_CFLAGS) $(1)
 VTERM_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(1) -I$(VTERM_DIR)/include
 LUA_COMPILE = $(CXX) -x c++ $(SUBMODULE_CXXFLAGS) $(1) $(INCLUDES)
 FONT_COMPILE = $(CC) $(SUBMODULE_CFLAGS) $(1) $(INCLUDES) $(LV_CONF)
@@ -340,6 +344,20 @@ $(OBJ_DIR)/rendering/gcode_data_source.o: override CXXFLAGS += -D_FILE_OFFSET_BI
 $(OBJ_DIR)/core/text_io.o: override CXXFLAGS += -D_FILE_OFFSET_BITS=64
 # helix_fs stats and lists the same files; a 32-bit stat fails a >2GB file with EOVERFLOW.
 $(OBJ_DIR)/core/helix_fs.o: override CXXFLAGS += -D_FILE_OFFSET_BITS=64
+
+# The toolchain image whose OpenSSL docker/build-openssl.sh builds, for the platforms that
+# have one. tls_trust.cpp refuses to compile on an older OpenSSL there and names the target
+# that rebuilds the image. The U1, ad5m-br, Yocto and native builds use their system's own.
+OPENSSL_IMAGE := $(strip \
+    $(if $(filter pi pi-fbdev pi-both,$(PLATFORM_TARGET)),pi) \
+    $(if $(filter pi32 pi32-fbdev pi32-both,$(PLATFORM_TARGET)),pi32) \
+    $(if $(filter armv7 ad5m cc1,$(PLATFORM_TARGET)),armv7) \
+    $(if $(filter mips k1 ad5x,$(PLATFORM_TARGET)),mips) \
+    $(if $(filter k2,$(PLATFORM_TARGET)),k2) \
+    $(if $(filter x86 x86-fbdev x86-both x86-desktop,$(PLATFORM_TARGET)),x86))
+ifneq ($(OPENSSL_IMAGE),)
+$(OBJ_DIR)/network/tls_trust.o: override CXXFLAGS += -DHELIX_OPENSSL_IMAGE_TARGET=\"docker-toolchain-$(OPENSSL_IMAGE)\"
+endif
 
 # A size-tuned build still compiles the screensavers for speed: on the AD5M their per-pixel
 # loops take a quarter less CPU at -O2 for about 100 KB of binary and no resident memory,
@@ -486,6 +504,19 @@ $(OBJ_DIR)/monocypher/%.o: $(MONOCYPHER_DIR)/%.c $(ABI_STAMP) $(FLAGS_STAMP)
 		exit 1; \
 	}
 	$(call emit-compile-command,$(call MONOCYPHER_COMPILE),$<,$@)
+
+# Compile the post-quantum verifiers (vendored C libraries - use SUBMODULE_CFLAGS)
+$(OBJ_DIR)/pq/%.o: $(MLDSA_DIR)/%.c $(ABI_STAMP) $(FLAGS_STAMP)
+	$(Q)mkdir -p $(dir $@)
+	$(ECHO) "$(CYAN)[CC]$(RESET) $<"
+	$(Q)$(call PQ_COMPILE) -c $< -o $@
+	$(call emit-compile-command,$(call PQ_COMPILE),$<,$@)
+
+$(OBJ_DIR)/pq/%.o: $(SLHDSA_DIR)/%.c $(ABI_STAMP) $(FLAGS_STAMP)
+	$(Q)mkdir -p $(dir $@)
+	$(ECHO) "$(CYAN)[CC]$(RESET) $<"
+	$(Q)$(call PQ_COMPILE) -c $< -o $@
+	$(call emit-compile-command,$(call PQ_COMPILE),$<,$@)
 
 # Compile libyuv sources (vendored C++ library; tests only, see Makefile)
 $(OBJ_DIR)/libyuv/%.o: $(LIBYUV_DIR)/%.cc $(ABI_STAMP) $(FLAGS_STAMP)

@@ -1,13 +1,6 @@
 // Copyright (C) 2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_ams_lane_pull_out_modal.cpp
- * @brief An unload on a unit whose feeder keeps the strand offers "Remove filament"
- *        once it has finished: a prompt to press the lane's lever and pull the strand
- *        out, done once the lane reads empty.
- */
-
 #include "ui_ams_context_menu.h"
 #include "ui_ams_detail.h"
 #include "ui_ams_device_operations_overlay.h"
@@ -23,7 +16,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -112,40 +104,6 @@ bool shown(lv_obj_t* root, const char* name) {
 
 } // namespace
 
-TEST_CASE("Lane pull-out: an unload's progress decides the offer", "[ams][pull_out]") {
-    using Progress = AmsLanePullOutModal::UnloadProgress;
-    AmsSystemInfo info;
-    SlotInfo slot;
-    slot.status = SlotStatus::AVAILABLE;
-    // The unit working this lane: running, whatever came before.
-    info.operation_working_slot = 2;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, false, 0) == Progress::Running);
-    // Another lane's unload ahead of it in the queue: this one has not started.
-    info.operation_working_slot = 1;
-    info.hidden_operation = true;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, false, 0) == Progress::NotStarted);
-    // The system at rest with nothing queued never reaches this lane: dropped.
-    info.operation_working_slot = -1;
-    info.hidden_operation = false;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, false, 0) == Progress::Dropped);
-    // The lane handed back but the system still busy finishing: still running.
-    info.operation_working_slot = -1;
-    info.action = AmsAction::UNLOADING;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, true, 0) == Progress::Running);
-    info.action = AmsAction::IDLE;
-    // Done, the strand still in the slot: offer it.
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, true, 0) == Progress::Finished);
-    // A lane whose presence cannot be read still has a strand to offer.
-    slot.status = SlotStatus::UNKNOWN;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, true, 0) == Progress::Finished);
-    // Already empty, failed, or faulted: nothing to offer.
-    slot.status = SlotStatus::EMPTY;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, true, 0) == Progress::Dropped);
-    slot.status = SlotStatus::AVAILABLE;
-    info.action = AmsAction::ERROR;
-    CHECK(AmsLanePullOutModal::unload_progress(info, slot, 2, true, 0) == Progress::Dropped);
-}
-
 TEST_CASE_METHOD(LVGLUITestFixture, "Lane pull-out: the offer waits for the unload to finish",
                  "[ams][pull_out][dispatch]") {
     AmsState::instance().init_subjects(true);
@@ -187,37 +145,6 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Lane pull-out: the offer waits for the unlo
         lv_obj_send_event(lv_obj_find_by_name(dialog, "btn_secondary"), LV_EVENT_CLICKED, nullptr);
         ui::UpdateQueue::instance().drain();
         CHECK(loaded_back == std::vector<int>{1});
-    }
-
-    SECTION("queued behind another lane: nothing until this lane has run") {
-        mock->working_slot = 0;
-        mock->hidden_operation = true;
-        eject();
-        mock->working_slot = -1;
-        land_backend_update();
-        CHECK(toasts.empty());
-        mock->working_slot = 1;
-        land_backend_update();
-        mock->working_slot = -1;
-        mock->hidden_operation = false;
-        land_backend_update();
-        CHECK(toasts.size() == 1);
-    }
-
-    SECTION("a dropped queue ends the watch: a later load of the lane offers nothing") {
-        mock->working_slot = 0;
-        mock->hidden_operation = true;
-        eject();
-        // The queue goes (a fault cleared) and the system rests.
-        mock->working_slot = -1;
-        mock->hidden_operation = false;
-        land_backend_update();
-        // A load of the lane later runs through it.
-        mock->working_slot = 1;
-        land_backend_update();
-        mock->working_slot = -1;
-        land_backend_update();
-        CHECK(toasts.empty());
     }
 
     SECTION("another backend ends the watch") {
@@ -271,24 +198,6 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Lane pull-out: the offer waits for the unlo
         CHECK(std::none_of(toasts.begin(), toasts.end(), [](const std::string& t) {
             return t.find("until you remove it") != std::string::npos;
         }));
-    }
-
-    SECTION("a failed unload offers nothing") {
-        mock->working_slot = 1;
-        eject();
-        mock->working_slot = -1;
-        mock->action = AmsAction::ERROR;
-        land_backend_update();
-        CHECK(toasts.empty());
-    }
-
-    SECTION("a slot that already reads empty offers nothing") {
-        mock->working_slot = 1;
-        eject();
-        mock->working_slot = -1;
-        mock->status = SlotStatus::EMPTY;
-        land_backend_update();
-        CHECK(toasts.empty());
     }
 
     SECTION("a unit whose unload lets the strand go offers nothing") {

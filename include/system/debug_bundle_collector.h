@@ -10,23 +10,27 @@
 #include "system/moonraker_local_probe.h"
 #include "touch_calibration.h"
 
+#include <chrono>
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace helix {
 
+class BundleTimeline;
+
 /**
  * @brief PrinterState/LVGL-derived inputs to the bundle's `printer` section.
  *
  * Captured on the main thread by snapshot_printer_state(), then carried into
- * the collect worker as plain data. The section used to read the subjects
- * itself, which meant lv_subject_get_string() / lv_subject_get_int() and a
- * reference into PrinterState's unguarded printer_type_ all ran on the
+ * the collect worker as plain data. The worker must not read the subjects
+ * itself: lv_subject_get_string() / lv_subject_get_int() and a
+ * reference into PrinterState's unguarded printer_type_ would run on the
  * HttpExecutor slow lane — a torn read at best, a use-after-free if
- * set_printer_type() landed mid-copy. Same shape as UpdateDiagnostics below,
+ * set_printer_type() lands mid-copy. Same shape as UpdateDiagnostics below,
  * and it makes the section assemblable in a test without a live PrinterState.
  */
 struct PrinterSnapshot {
@@ -65,6 +69,9 @@ struct BundleOptions {
     /// The `ui_perf` section as serialized JSON, filled by upload_async() on the main
     /// thread from the registered provider. Empty leaves the section out.
     std::string ui_perf_json;
+    /// Why the UI thread's share is missing ("screen frozen for 40 s"). Set, the
+    /// `printer` and `ui_perf` sections say so instead of reading as empty.
+    std::string ui_unavailable;
     /// Where the on-disk logs are. Set, collect() reads every log it names off
     /// disk, as this host's, and never asks Moonraker for one. Unset, the
     /// launcher log comes from the install roots and the Klipper logs from
@@ -81,7 +88,19 @@ struct BundleResult {
     /// failure: the caller shows the "unavailable in this build" message
     /// instead of a retryable error.
     bool uploads_disabled = false;
+    /// The server's HTTP status; 0 when it never answered.
+    int http_status = 0;
+    /// Refused because another bundle is being sent right now.
+    bool busy = false;
+    /// Refused because one was sent moments ago: seconds until the next may start,
+    /// and that bundle's share code when it had one.
+    int retry_after_s = 0;
+    std::string previous_code;
 };
+
+/// @p result as one plain English sentence, with the share code or why there is none:
+/// for the printer's console, Web Setup and the command line, which are not translated.
+std::string bundle_outcome_text(const BundleResult& result);
 
 /// One config file as the include walker sees it. `status` is the HTTP status
 /// (404 = a stale [include] of a deleted file, skipped silently).
@@ -123,7 +142,33 @@ class DebugBundleCollector {
     /// Collect, compress, and upload asynchronously.
     /// Callback is invoked on the UI thread via helix::ui::queue_update().
     using ResultCallback = std::function<void(const BundleResult&)>;
-    static void upload_async(const BundleOptions& options, ResultCallback callback);
+    /// @p on_uploading, when set, is invoked on the UI thread once collection and
+    /// compression are done and the POST starts.
+    static void upload_async(const BundleOptions& options, ResultCallback callback,
+                             std::function<void()> on_uploading = nullptr);
+
+    /// How long upload_from_worker() waits for the UI thread's share.
+    static constexpr std::chrono::milliseconds kUiAnswerWait{2000};
+
+    /// Whether a bundle may be sent now: the build's upload gate, then
+    /// BundleSendLimiter. nullopt claims the send, and the claim is @p ticket.
+    static std::optional<BundleResult> refuse_send(uint64_t& ticket);
+
+    /// upload_async() for a caller that must not depend on the UI thread: collects,
+    /// compresses and uploads on the calling thread and returns the outcome there. The
+    /// UI thread is asked for its share and given kUiAnswerWait to answer; without an
+    /// answer the bundle carries BundleOptions::ui_unavailable instead. @p ticket comes
+    /// from refuse_send(). Blocking and slow: an HttpExecutor worker only.
+    static BundleResult upload_from_worker(const BundleOptions& options, uint64_t ticket);
+
+    /// upload_from_worker() where there is no UI thread to ask: the sections it fills
+    /// carry @p why instead. Blocking.
+    static BundleResult upload_without_ui(const BundleOptions& options, uint64_t ticket,
+                                          const std::string& why);
+
+    /// The Moonraker to read from in a process that has no connection of its own. Before
+    /// any bundle is made.
+    static void use_moonraker_url(const std::string& url);
 
     /// What a bundle is built from once the main thread has read its share.
     struct PreparedBundle;
@@ -136,6 +181,10 @@ class DebugBundleCollector {
     /// The bundle as gzip-compressed JSON; empty when compression failed. Blocking
     /// and slow (it asks Moonraker and walks the host): HttpExecutor::slow() only.
     static std::vector<uint8_t> build_compressed(const PreparedBundle& prepared);
+
+    /// build_compressed() recording its steps into @p timeline.
+    static std::vector<uint8_t> build_compressed_timed(const PreparedBundle& prepared,
+                                                       BundleTimeline& timeline);
 
     /// Replaces collect() inside upload_async's worker, so a test can exercise the
     /// gate/compress/upload path without walking the host's /proc or asking
@@ -704,29 +753,22 @@ class DebugBundleCollector {
     /// don't exist (404) are skipped silently; other errors are recorded in-line.
     static nlohmann::json collect_platform_files();
 
-    /// Sanitize a string value for PII patterns (emails, credentials, webhooks, tokens, MACs)
-    static std::string sanitize_value(const std::string& value);
-
     /// Recursively strip sensitive keys from JSON (public for integration testing)
     static nlohmann::json sanitize_json(const nlohmann::json& input, int depth = 0);
-
-    /**
-     * @brief Run sanitize_value() over each line of a multi-line body.
-     *
-     * Applied to every text section that leaves the machine. Line-at-a-time so
-     * sanitize_value()'s 4 KB ReDoS guard does not redact a whole log as one
-     * oversized value.
-     *
-     * Catches MACs, tokens, credentials and emails. It cannot catch an SSID —
-     * that is an arbitrary user-chosen string with no pattern — so SSIDs are
-     * kept out of the logs at the call site instead (include/core/log_redact.h).
-     */
-    static std::string sanitize_text_block(const std::string& body);
 
     /// Gzip compression using zlib
     static std::vector<uint8_t> gzip_compress(const std::string& data);
 
   private:
+    /// @p options with why the UI thread's share is missing. A print is assumed to run:
+    /// the steps that are held back during one are held back.
+    static PreparedBundle prepare_without_ui(const BundleOptions& options, const std::string& why);
+
+    /// Build and POST @p prepared, and give @p ticket back. Worker thread.
+    static BundleResult build_and_upload(const PreparedBundle& prepared, const std::string& url,
+                                         uint64_t ticket,
+                                         const std::function<void()>& on_uploading);
+
     static constexpr const char* kWorkerUrl = "https://crash.helixscreen.org/v1/debug-bundle";
 
     /// kWorkerUrl with the HELIX_BUNDLE_WORKER_URL test override applied. The
@@ -744,7 +786,8 @@ class DebugBundleCollector {
     static nlohmann::json query_objects_bounded(const std::string& base_url,
                                                 const nlohmann::json& names);
 
-    /// Get the Moonraker HTTP base URL (from IMoonrakerAPI if connected)
+    /// Get the Moonraker HTTP base URL (from IMoonrakerAPI if connected, else what
+    /// use_moonraker_url() was given)
     static std::string get_moonraker_url();
     /// Whether the configured Moonraker runs on this machine, so that our own
     /// /proc, disk and clock describe the printer's host too.

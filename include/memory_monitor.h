@@ -204,6 +204,14 @@ class MemoryMonitor {
     void set_hang_callback(HangCallback cb);
 
     /**
+     * @brief Set the question asked before each liveness check: is the platform
+     *        showing the app? While it says no, a still loop is parked, not hung.
+     *
+     * Runs on the monitor thread. Unset means always shown.
+     */
+    void set_app_shown_query(std::function<bool()> query);
+
+    /**
      * @brief Set the main-loop hang threshold. 0 disables detection.
      *
      * Default is MainLoopHangDetector::kDefaultThresholdMs. It has to clear the
@@ -212,6 +220,10 @@ class MemoryMonitor {
      */
     void set_hang_threshold_ms(uint32_t ms);
     uint32_t hang_threshold_ms() const;
+
+    /// How long the main loop has gone without ticking, to within one sample; 0 while
+    /// it ticks, and before the monitor has sampled it. Any thread.
+    uint32_t main_loop_stalled_ms() const;
 
   private:
     MemoryMonitor() = default;
@@ -249,6 +261,11 @@ class MemoryMonitor {
     MainLoopHangDetector hang_detector_{};
     std::atomic<uint32_t> hang_threshold_ms_{MainLoopHangDetector::kDefaultThresholdMs};
     HangCallback hang_callback_;
+    std::function<bool()> app_shown_query_;
+    uint64_t last_liveness_check_ms_ = 0; ///< monitor thread only
+    // What the detector last saw, for main_loop_stalled_ms() on other threads.
+    std::atomic<uint64_t> loop_seen_count_{0};
+    std::atomic<uint64_t> loop_seen_change_ms_{0};
     std::vector<std::pair<PressureResponderId, std::function<void(MemoryPressureLevel)>>>
         pressure_responders_;
     std::atomic<uint32_t> next_responder_id_{1};

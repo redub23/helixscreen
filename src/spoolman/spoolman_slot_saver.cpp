@@ -9,6 +9,7 @@
 #include "filament_variants.h"
 #include "i_moonraker_api.h"
 #include "lane_translation.h"
+#include "spool_recolor.h"
 #include "spoolman_catalog_search.h"
 #include "spoolman_manager.h"
 
@@ -36,17 +37,6 @@ MissingFilamentFields SpoolmanSlotSaver::missing_filament_fields(const SlotInfo&
 
 bool SpoolmanSlotSaver::is_filament_complete(const SlotInfo& slot) {
     return !missing_filament_fields(slot).any();
-}
-
-namespace {
-
-/// The error a declined similar-filament offer travels as.
-constexpr int kCancelledByUserCode = -32800;
-
-} // namespace
-
-bool SpoolmanSlotSaver::is_cancellation(const MoonrakerError& err) {
-    return err.type == MoonrakerErrorType::VALIDATION_ERROR && err.code == kCancelledByUserCode;
 }
 
 NewFilament SpoolmanSlotSaver::new_filament_for(const SlotInfo& original, const SlotInfo& slot) {
@@ -121,10 +111,9 @@ ChangeSet SpoolmanSlotSaver::detect_changes(const SlotInfo& original, const Slot
     }
 
     // Spool-level: remaining_weight_g / total_weight_g (float comparison with
-    // threshold) or spoolman_id. total_weight_g maps to Spoolman's initial_weight
-    // and was previously only ever sent at spool-creation time, so an edit to it on
-    // a linked spool lit up Save and persisted locally while Spoolman kept the old
-    // value indefinitely.
+    // threshold) or spoolman_id. total_weight_g maps to Spoolman's initial_weight,
+    // which must be sent for a linked spool too, not only at spool creation, or an
+    // edit persists locally while Spoolman keeps the old value.
     if (std::abs(original.remaining_weight_g - edited.remaining_weight_g) > kWeightThreshold ||
         std::abs(original.total_weight_g - edited.total_weight_g) > kWeightThreshold ||
         original.spoolman_id != edited.spoolman_id) {
@@ -180,7 +169,8 @@ void SpoolmanSlotSaver::build_spool_patches(const SpoolInfo& original, const Spo
         filament_patch["multi_color_hexes"] = nullptr;
         filament_patch["multi_color_direction"] = nullptr;
         filament_patch["color_hex"] = edited.color_hex;
-    } else if (edited.color_hex != original.color_hex) {
+    } else if (spoolman::normalize_color_hex(edited.color_hex) !=
+               spoolman::normalize_color_hex(original.color_hex)) {
         filament_patch["color_hex"] = edited.color_hex;
     }
 }
@@ -211,22 +201,15 @@ void SpoolmanSlotSaver::save(const SlotInfo& original, const SlotInfo& edited, L
     // is mutex-guarded, shutdown-guarded and touches no LVGL, so no marshalling.
     const int original_id = original.spoolman_id;
     const int edited_id = edited.spoolman_id;
-    adopted_.reset();
-    CompletionCallback invalidating = [this, original_id, edited_id,
-                                       on_complete =
-                                           std::move(on_complete)](const SaveResult& result) {
-        SpoolmanManager::invalidate_identity(original_id);
-        SpoolmanManager::invalidate_identity(edited_id);
-        SpoolmanManager::invalidate_identity(result.new_spool_id);
-        SaveResult reported = result;
-        if (reported.success && adopted_ &&
-            (reported.created_new_spool || reported.repointed_filament)) {
-            reported.adopted = adopted_;
-        }
-        if (on_complete) {
-            on_complete(reported);
-        }
-    };
+    CompletionCallback invalidating =
+        [original_id, edited_id, on_complete = std::move(on_complete)](const SaveResult& result) {
+            SpoolmanManager::invalidate_identity(original_id);
+            SpoolmanManager::invalidate_identity(edited_id);
+            SpoolmanManager::invalidate_identity(result.new_spool_id);
+            if (on_complete) {
+                on_complete(result);
+            }
+        };
     on_complete = std::move(invalidating);
 
     // UnlinkLocalOnly never touches Spoolman: the lane stops being tracked and
@@ -278,54 +261,45 @@ void SpoolmanSlotSaver::save_impl(const SlotInfo& original, const SlotInfo& edit
             edited.total_weight_g > 0 ? static_cast<double>(edited.total_weight_g) : 1000.0;
 
         const NewFilament filament = new_filament_for(original, edited);
-        find_or_create_vendor(
-            edited.brand,
-            [this, filament, weight, initial_weight, on_complete](int vendor_id) {
-                find_or_create_filament(
-                    vendor_id, filament,
-                    [this, vendor_id, weight, initial_weight, on_complete](int filament_id) {
-                        nlohmann::json payload;
-                        payload["filament_id"] = filament_id;
-                        payload["initial_weight"] = initial_weight;
-                        if (weight > 0.0f) {
-                            payload["remaining_weight"] = static_cast<double>(weight);
-                        }
-                        spdlog::info("[SpoolmanSlotSaver] Creating new spool "
-                                     "(filament_id={}, initial={:.1f}g, remaining={:.1f}g)",
-                                     filament_id, initial_weight, weight);
-                        api_->spoolman().create_spoolman_spool(
-                            payload,
-                            [vendor_id, filament_id, on_complete](const SpoolInfo& info) {
-                                SaveResult out;
-                                out.success = true;
-                                out.created_new_spool = true;
-                                out.new_spool_id = info.id;
-                                out.new_filament_id = filament_id;
-                                out.new_vendor_id = vendor_id;
-                                if (on_complete)
-                                    on_complete(out);
-                            },
-                            [filament_id, on_complete](const MoonrakerError& err) {
-                                spdlog::error(
-                                    "[SpoolmanSlotSaver] create_spoolman_spool failed: {}",
-                                    err.message);
-                                if (on_complete)
-                                    on_complete(SaveResult{.success = false,
-                                                           .new_filament_id = filament_id});
-                            });
-                    },
-                    [on_complete](const MoonrakerError& err) {
-                        const bool cancelled = is_cancellation(err);
-                        if (!cancelled) {
-                            spdlog::error("[SpoolmanSlotSaver] create filament failed: {}",
-                                          err.message);
-                        }
+        resolve_filament(
+            edited.brand, filament,
+            [this, weight, initial_weight, on_complete](int vendor_id, int filament_id) {
+                nlohmann::json payload;
+                payload["filament_id"] = filament_id;
+                payload["initial_weight"] = initial_weight;
+                if (weight > 0.0f) {
+                    payload["remaining_weight"] = static_cast<double>(weight);
+                }
+                spdlog::info("[SpoolmanSlotSaver] Creating new spool "
+                             "(filament_id={}, initial={:.1f}g, remaining={:.1f}g)",
+                             filament_id, initial_weight, weight);
+                api_->spoolman().create_spoolman_spool(
+                    payload,
+                    [vendor_id, filament_id, on_complete](const SpoolInfo& info) {
+                        SaveResult out;
+                        out.success = true;
+                        out.created_new_spool = true;
+                        out.new_spool_id = info.id;
+                        out.new_filament_id = filament_id;
+                        out.new_vendor_id = vendor_id;
                         if (on_complete)
-                            on_complete(SaveResult{.success = false, .cancelled = cancelled});
+                            on_complete(out);
+                    },
+                    [filament_id, on_complete](const MoonrakerError& err) {
+                        spdlog::error("[SpoolmanSlotSaver] create_spoolman_spool failed: {}",
+                                      err.message);
+                        if (on_complete)
+                            on_complete(
+                                SaveResult{.success = false, .new_filament_id = filament_id});
                     });
             },
             [on_complete](const MoonrakerError& err) {
                 spdlog::error("[SpoolmanSlotSaver] create vendor failed: {}", err.message);
+                if (on_complete)
+                    on_complete(SaveResult{.success = false});
+            },
+            [on_complete](const MoonrakerError& err) {
+                spdlog::error("[SpoolmanSlotSaver] create filament failed: {}", err.message);
                 if (on_complete)
                     on_complete(SaveResult{.success = false});
             });
@@ -388,91 +362,83 @@ void SpoolmanSlotSaver::save_impl(const SlotInfo& original, const SlotInfo& edit
         }
 
         NewFilament filament = new_filament_for(original, edited);
-        filament.linked_filament_id = original.spoolman_filament_id;
+        filament.replaces_filament_of_spool = spool_id;
+        const std::string color_words =
+            spoolman::color_words(filament.color_hex, filament.multi_color_hexes);
         const float weight = edited.remaining_weight_g;
         const int original_filament_id = original.spoolman_filament_id;
         const bool weight_changed = changes.spool_level;
 
-        find_or_create_vendor(
-            edited.brand,
-            [this, filament, spool_id, weight, original_filament_id, weight_changed,
-             on_complete](int vendor_id) {
-                find_or_create_filament(
-                    vendor_id, filament,
-                    [this, spool_id, weight, vendor_id, original_filament_id, weight_changed,
-                     on_complete](int filament_id) {
-                        // If we resolved to the SAME filament, skip repoint
-                        // (but still do weight if that also changed).
-                        if (filament_id == original_filament_id) {
-                            spdlog::debug("[SpoolmanSlotSaver] Resolved to same filament_id={}, "
-                                          "skipping repoint",
-                                          filament_id);
-                            if (weight_changed) {
-                                update_weight(
-                                    spool_id, weight,
-                                    [vendor_id, filament_id, on_complete](const SaveResult& r) {
-                                        SaveResult out = r;
-                                        out.new_vendor_id = vendor_id;
-                                        out.new_filament_id = filament_id;
-                                        if (on_complete)
-                                            on_complete(out);
-                                    });
-                                return;
-                            }
-                            SaveResult out;
-                            out.success = true;
-                            out.new_vendor_id = vendor_id;
-                            out.new_filament_id = filament_id;
-                            if (on_complete)
-                                on_complete(out);
+        resolve_filament(
+            edited.brand, filament,
+            [this, spool_id, weight, original_filament_id, weight_changed, color_words,
+             on_complete](int vendor_id, int filament_id) {
+                // If we resolved to the SAME filament, skip repoint
+                // (but still do weight if that also changed).
+                if (filament_id == original_filament_id) {
+                    spdlog::debug("[SpoolmanSlotSaver] Resolved to same filament_id={}, "
+                                  "skipping repoint",
+                                  filament_id);
+                    if (weight_changed) {
+                        update_weight(spool_id, weight,
+                                      [vendor_id, filament_id, on_complete](const SaveResult& r) {
+                                          SaveResult out = r;
+                                          out.new_vendor_id = vendor_id;
+                                          out.new_filament_id = filament_id;
+                                          if (on_complete)
+                                              on_complete(out);
+                                      });
+                        return;
+                    }
+                    SaveResult out;
+                    out.success = true;
+                    out.new_vendor_id = vendor_id;
+                    out.new_filament_id = filament_id;
+                    if (on_complete)
+                        on_complete(out);
+                    return;
+                }
+
+                // Different filament — repoint the spool at it.
+                repoint_spool(
+                    spool_id, filament_id, color_words,
+                    [this, spool_id, weight, vendor_id, filament_id, weight_changed,
+                     on_complete]() {
+                        if (weight_changed) {
+                            update_weight(
+                                spool_id, weight,
+                                [vendor_id, filament_id, on_complete](const SaveResult& r) {
+                                    SaveResult out = r;
+                                    out.repointed_filament = true;
+                                    out.new_vendor_id = vendor_id;
+                                    out.new_filament_id = filament_id;
+                                    if (on_complete)
+                                        on_complete(out);
+                                });
                             return;
                         }
-
-                        // Different filament — repoint the spool at it.
-                        repoint_spool(
-                            spool_id, filament_id,
-                            [this, spool_id, weight, vendor_id, filament_id, weight_changed,
-                             on_complete]() {
-                                if (weight_changed) {
-                                    update_weight(
-                                        spool_id, weight,
-                                        [vendor_id, filament_id, on_complete](const SaveResult& r) {
-                                            SaveResult out = r;
-                                            out.repointed_filament = true;
-                                            out.new_vendor_id = vendor_id;
-                                            out.new_filament_id = filament_id;
-                                            if (on_complete)
-                                                on_complete(out);
-                                        });
-                                    return;
-                                }
-                                SaveResult out;
-                                out.success = true;
-                                out.repointed_filament = true;
-                                out.new_vendor_id = vendor_id;
-                                out.new_filament_id = filament_id;
-                                if (on_complete)
-                                    on_complete(out);
-                            },
-                            [on_complete](const MoonrakerError& err) {
-                                spdlog::error("[SpoolmanSlotSaver] repoint_spool failed: {}",
-                                              err.message);
-                                if (on_complete)
-                                    on_complete(SaveResult{.success = false});
-                            });
+                        SaveResult out;
+                        out.success = true;
+                        out.repointed_filament = true;
+                        out.new_vendor_id = vendor_id;
+                        out.new_filament_id = filament_id;
+                        if (on_complete)
+                            on_complete(out);
                     },
                     [on_complete](const MoonrakerError& err) {
-                        const bool cancelled = is_cancellation(err);
-                        if (!cancelled) {
-                            spdlog::error("[SpoolmanSlotSaver] find_or_create_filament failed: {}",
-                                          err.message);
-                        }
+                        spdlog::error("[SpoolmanSlotSaver] repoint_spool failed: {}", err.message);
                         if (on_complete)
-                            on_complete(SaveResult{.success = false, .cancelled = cancelled});
+                            on_complete(SaveResult{.success = false});
                     });
             },
             [on_complete](const MoonrakerError& err) {
                 spdlog::error("[SpoolmanSlotSaver] find_or_create_vendor failed: {}", err.message);
+                if (on_complete)
+                    on_complete(SaveResult{.success = false});
+            },
+            [on_complete](const MoonrakerError& err) {
+                spdlog::error("[SpoolmanSlotSaver] find_or_create_filament failed: {}",
+                              err.message);
                 if (on_complete)
                     on_complete(SaveResult{.success = false});
             });
@@ -523,6 +489,73 @@ void SpoolmanSlotSaver::find_or_create_vendor(const std::string& vendor_name,
         on_error);
 }
 
+const SpoolInfo* SpoolmanSlotSaver::find_unheld_spool(const std::vector<SpoolInfo>& spools,
+                                                      const std::set<int>& held_ids,
+                                                      const std::string& brand,
+                                                      const NewFilament& filament,
+                                                      int chosen_filament_id) {
+    const std::string wanted_name = spoolman::normalized_name(filament.name);
+    const std::string wanted_color = spoolman::normalize_color_hex(filament.color_hex);
+    const std::string wanted_list = spoolman::normalize_color_list(filament.multi_color_hexes);
+    const auto same_record = [&](const SpoolInfo& spool) {
+        if (chosen_filament_id > 0) {
+            return spool.filament_id == chosen_filament_id;
+        }
+        if (!text_io::equals_ignore_case(spool.vendor, brand) ||
+            !text_io::equals_ignore_case(filament::slicer_material(spool.material),
+                                         filament.material) ||
+            spoolman::normalized_name(spool.filament_name) != wanted_name) {
+            return false;
+        }
+        const std::string list = spoolman::normalize_color_list(spool.multi_color_hexes);
+        return wanted_list.empty()
+                   ? list.empty() && !wanted_color.empty() &&
+                         spoolman::normalize_color_hex(spool.color_hex) == wanted_color
+                   : list == wanted_list;
+    };
+    const SpoolInfo* best = nullptr;
+    // A spool of unknown weight sorts after every known one.
+    const auto left = [](const SpoolInfo& spool) {
+        return spool.remaining_known() ? spool.remaining_weight_g : 1e18;
+    };
+    for (const SpoolInfo& spool : spools) {
+        if (spool.id <= 0 || spool.local_registry || spool.archived ||
+            (spool.remaining_known() && spool.remaining_weight_g <= 0) ||
+            held_ids.count(spool.id) > 0 || !same_record(spool)) {
+            continue;
+        }
+        if (!best || left(spool) < left(*best) ||
+            (left(spool) == left(*best) && spool.id < best->id)) {
+            best = &spool;
+        }
+    }
+    return best;
+}
+
+void SpoolmanSlotSaver::resolve_filament(const std::string& brand, const NewFilament& filament,
+                                         ResolvedCallback on_found, ErrorCallback on_vendor_error,
+                                         ErrorCallback on_filament_error) {
+    if (chosen_filament_id_ > 0) {
+        spdlog::debug("[SpoolmanSlotSaver] Filing under the chosen filament id={}",
+                      chosen_filament_id_);
+        if (on_found)
+            on_found(0, chosen_filament_id_);
+        return;
+    }
+    find_or_create_vendor(
+        brand,
+        [this, filament, on_found, on_filament_error](int vendor_id) {
+            find_or_create_filament(
+                vendor_id, filament,
+                [vendor_id, on_found](int filament_id) {
+                    if (on_found)
+                        on_found(vendor_id, filament_id);
+                },
+                on_filament_error);
+        },
+        on_vendor_error);
+}
+
 void SpoolmanSlotSaver::find_or_create_filament(int vendor_id, const NewFilament& filament,
                                                 FilamentCallback on_found, ErrorCallback on_error) {
     const std::string needle_color = spoolman::normalize_color_hex(filament.color_hex);
@@ -542,8 +575,8 @@ void SpoolmanSlotSaver::find_or_create_filament(int vendor_id, const NewFilament
     api_->spoolman().get_spoolman_filaments(
         vendor_id,
         [this, vendor_id, wanted, on_found, on_error](const std::vector<FilamentInfo>& filaments) {
-            // Only the exact record this save would file is reused without
-            // asking; anything near it goes to the chooser below.
+            // Only the exact record this save would file is reused; any other color is
+            // a record of its own.
             if (const FilamentInfo* f = spoolman::find_matching_filament(
                     filaments, wanted.material, wanted.name, wanted.color_hex,
                     wanted.multi_color_hexes, wanted.multi_color_direction)) {
@@ -554,51 +587,47 @@ void SpoolmanSlotSaver::find_or_create_filament(int vendor_id, const NewFilament
                     on_found(f->id);
                 return;
             }
-            // A near match is offered by its one color, which says nothing
-            // about a multi-color filament: that one is filed exactly or anew.
-            const FilamentInfo* similar =
-                wanted.multi_color_hexes.empty()
-                    ? spoolman::find_similar_filament(filaments, wanted.material, wanted.color_hex,
-                                                      wanted.linked_filament_id)
-                    : nullptr;
-            if (!similar || !similar_chooser_) {
-                create_filament(vendor_id, wanted, on_found, on_error);
-                return;
-            }
-            const FilamentInfo offered = *similar;
-            const int similar_id = similar->id;
-            spdlog::info("[SpoolmanSlotSaver] Offering filament id={} ('{}') before creating '{}'",
-                         similar_id, similar->filament_name, wanted.name);
-            similar_chooser_(*similar, [this, vendor_id, wanted, offered, similar_id, on_found,
-                                        on_error](SimilarChoice choice) {
-                switch (choice) {
-                case SimilarChoice::UseExisting:
-                    adopted_ = offered;
-                    if (on_found)
-                        on_found(similar_id);
-                    return;
-                case SimilarChoice::CreateNew:
-                    create_filament(vendor_id, wanted, on_found, on_error);
-                    return;
-                case SimilarChoice::Cancel:
-                    break;
-                }
-                spdlog::info("[SpoolmanSlotSaver] Save declined at the similar-filament offer");
-                if (on_error) {
-                    MoonrakerError err;
-                    err.type = MoonrakerErrorType::VALIDATION_ERROR;
-                    err.code = kCancelledByUserCode;
-                    err.message = "Cancelled";
-                    on_error(err);
-                }
-            });
+            create_filament(vendor_id, wanted, on_found, on_error);
         },
         on_error);
 }
 
 void SpoolmanSlotSaver::create_filament(int vendor_id, const NewFilament& filament,
                                         FilamentCallback on_found, ErrorCallback on_error) {
+    if (filament.replaces_filament_of_spool <= 0) {
+        post_filament(vendor_id, filament, nullptr, on_found, on_error);
+        return;
+    }
+    // A spool Spoolman cannot read back still gets its new record, only
+    // without what the old one carried.
+    api_->spoolman().get_spoolman_spool(
+        filament.replaces_filament_of_spool,
+        [this, vendor_id, filament, on_found, on_error](const std::optional<SpoolInfo>& spool) {
+            post_filament(vendor_id, filament, spool ? &*spool : nullptr, on_found, on_error);
+        },
+        [this, vendor_id, filament, on_found, on_error](const MoonrakerError& err) {
+            spdlog::warn("[SpoolmanSlotSaver] Spool {} unreadable ({}); its new filament "
+                         "starts without weight or price",
+                         filament.replaces_filament_of_spool, err.message);
+            post_filament(vendor_id, filament, nullptr, on_found, on_error);
+        });
+}
+
+void SpoolmanSlotSaver::post_filament(int vendor_id, const NewFilament& filament,
+                                      const SpoolInfo* replaced, FilamentCallback on_found,
+                                      ErrorCallback on_error) {
     nlohmann::json payload;
+    if (replaced) {
+        if (replaced->filament_weight_g > 0) {
+            payload["weight"] = replaced->filament_weight_g;
+        }
+        if (replaced->filament_spool_weight_g > 0) {
+            payload["spool_weight"] = replaced->filament_spool_weight_g;
+        }
+        if (replaced->filament_price > 0) {
+            payload["price"] = replaced->filament_price;
+        }
+    }
     payload["vendor_id"] = vendor_id;
     payload["material"] = filament.material;
     if (filament.multi_color_hexes.empty()) {
@@ -637,13 +666,15 @@ void SpoolmanSlotSaver::create_filament(int vendor_id, const NewFilament& filame
         on_error);
 }
 
-void SpoolmanSlotSaver::repoint_spool(int spool_id, int new_filament_id, VoidCallback on_success,
+void SpoolmanSlotSaver::repoint_spool(int spool_id, int new_filament_id,
+                                      const std::string& color_words, VoidCallback on_success,
                                       ErrorCallback on_error) {
     nlohmann::json patch;
     patch["filament_id"] = new_filament_id;
     spdlog::info("[SpoolmanSlotSaver] Repointing spool {} -> filament {}", spool_id,
                  new_filament_id);
-    api_->spoolman().update_spoolman_spool(spool_id, patch, on_success, on_error);
+    spoolman::patch_recolored_spool(api_->spoolman(), spool_id, patch, color_words, on_success,
+                                    on_error);
 }
 
 } // namespace helix

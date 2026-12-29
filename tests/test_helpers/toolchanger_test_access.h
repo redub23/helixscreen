@@ -9,6 +9,7 @@
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
 #include "json_fwd.h"
+#include "test_helpers/ams_job_test_access.h"
 #include "test_helpers/seeded_override.h"
 
 #include <chrono>
@@ -20,15 +21,13 @@
 
 namespace helix {
 
-// Friend-class shim for AmsBackendToolChanger -- declared as friend in the
-// backend header (`friend class ToolChangerTestAccess;`). Gives tests direct
-// access to the private optimistic-dispatch surface (dispatch_operation) that
-// AmsBackendToolChanger::change_tool() normally guards behind
-// check_preconditions()/validate_slot_index(), which need a fully configured
-// tool topology this shim lets a bare backend skip. Same pattern as
-// CfsTestAccess (tests/test_helpers/cfs_test_access.h).
+// Reaches what the changer's own guards keep a bare backend from: they want a full topology.
 class ToolChangerTestAccess {
   public:
+    /// The action on show began @p elapsed ago.
+    static void age_action(AmsBackendToolChanger& b, std::chrono::minutes elapsed) {
+        AmsJobTestAccess::since(b.job_) = std::chrono::steady_clock::now() - elapsed;
+    }
     /// The request a mount-to-feed Load or Unload of @p heads would run.
     static helix::mount_feed::Request build_feed_request(AmsBackendToolChanger& b,
                                                          const std::vector<int>& heads, bool load) {
@@ -45,16 +44,6 @@ class ToolChangerTestAccess {
         }
     }
 
-    /// Call the REAL dispatch_operation implementation directly: sets the
-    /// AmsAction optimistically (begin_dispatch_locked), routes @p gcode
-    /// through ensure_homed_then(), and resolves on the macro's ack -- or
-    /// undoes the optimistic set if the gcode never left (dispatch_operation's
-    /// own `if (!result) abandon_dispatch(...)` net).
-    static AmsError call_dispatch_operation(AmsBackendToolChanger& b, std::string gcode,
-                                            AmsAction action) {
-        return b.dispatch_operation(std::move(gcode), action);
-    }
-
     /// Point the backend at a lane-record store without a live Moonraker,
     /// which is what a resync re-reads.
     static void inject_override_store(AmsBackendToolChanger& b,
@@ -62,19 +51,17 @@ class ToolChangerTestAccess {
         b.override_store_ = std::move(s);
     }
 
-    /// Whether an optimistic dispatch is still armed and awaiting resolution.
-    /// A cancelled home confirmation must clear this -- otherwise the next
-    /// macro ack (or a superseding dispatch) resolves against a generation
-    /// that no longer describes anything in flight.
-    /// Set the optimistic action the way a dispatch does, without sending.
+    /// Start an operation the way a user's tap does, without sending it.
     static void arm_dispatch(AmsBackendToolChanger& b, AmsAction action) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        b.begin_dispatch_locked(action);
+        const JobPlan plan{"", action};
+        b.job_.begin(plan);
+        b.on_job_started_locked({JobKind::ChangeTool}, plan);
     }
 
     static bool has_pending_dispatch(const AmsBackendToolChanger& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.pending_dispatch_action_.has_value();
+        return b.job_.running();
     }
 
     /// Deliver the operator's prompt reply to the mount-to-feed run, the
@@ -134,13 +121,6 @@ class ToolChangerTestAccess {
         b.handle_swap_check_elapsed();
     }
 
-    /// A sensor fault flagged under no live run, as a path that never consumes
-    /// it would leave it.
-    static void set_feed_sensor_fault(AmsBackendToolChanger& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.feed_sensor_fault_ = true;
-    }
-
     /// The severity of the last toast a feed run raised.
     static helix::NoticeSeverity feed_last_toast_severity(const AmsBackendToolChanger& b) {
         return b.feed_last_toast_severity_;
@@ -159,12 +139,6 @@ class ToolChangerTestAccess {
     static void watch_console(AmsBackendToolChanger& b, helix::IMoonrakerClient* client) {
         b.client_ = client;
         b.register_zmod_marker_listener();
-    }
-
-    /// The controller's latched phase word.
-    static std::string last_operation_word(const AmsBackendToolChanger& b) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        return b.last_operation_word_;
     }
 
     /// Run the REAL on_started(), which is where the backend builds its

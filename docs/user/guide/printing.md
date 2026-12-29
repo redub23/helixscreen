@@ -57,7 +57,7 @@ Once connected, OrcaSlicer's **Print** button uploads the sliced file and, if yo
 
 > **Older OrcaSlicer (2.3.x):** the native Moonraker option is not available. Upgrade to 2.4.0 or newer, use the older **Octo (Klipper)** host type, or export the G-code and copy it through Mainsail or Fluidd.
 
-> **Filament presets come along for the ride:** if your AMS slots are configured in HelixScreen, OrcaSlicer pre-selects matching filament presets automatically. See the [Filament guide](filament.md#syncing-with-orcaslicer-232-and-later).
+> **Filament presets come along for the ride:** if your AMS slots are configured in HelixScreen, OrcaSlicer can set up matching filament presets when you press its sync button. See [Filament Sync with OrcaSlicer](orca-filament-sync.md).
 
 ---
 
@@ -186,7 +186,7 @@ When you open a file, HelixScreen compares it with your printer's own limits and
 | Sliced for a different nozzle size | The slicer assumed a 0.6 mm nozzle and the printer is set up for 0.4 mm | Warning, with **Start Anyway**. A print another app starts gets the same warning once it is running, with **Cancel Print** and **Keep Printing** |
 | Sliced for a High Flow nozzle on a standard one | The slicer assumed a High Flow nozzle and the printer reports a standard one | Warning, with **Start Anyway** |
 | Sliced for a standard nozzle on a High Flow one | The slicer assumed a standard nozzle and the printer reports High Flow | Warning, with **Start Anyway** |
-| Sliced for a different printer | The slicer profile names another printer model (not your own preset name) | Shown in the card only; Print is not interrupted |
+| Sliced for a different printer | The slicer profile names another printer model (not your own preset name) | Shown in the card only; Print is not interrupted. **Settings > Printing > Warn about another printer's files** turns it off |
 
 On a Creality K1, K1C or K1 Max with the CFS upgrade, the CFS takes 5 mm of the bed's Y travel, so the check allows 5 mm less in Y while the CFS is connected.
 
@@ -255,15 +255,15 @@ until the first layer actually begins.
 The Print Status panel shows:
 
 - **A job tile** with the live preview of the print (including the exclude-object button), the filename, and the current layer and Z height
-- **A printer tile** with a picture of your printer and a chip for each heater, fan, the light, and speed/flow. On printers whose picture has been mapped, each chip sits beside its part with a dotted line to it, and the part glows while it is active (the nozzle warming up, a fan spinning, the light on). The bed's plate and a heated chamber glow by how hot they are, and where the picture knows the enclosure's windows the chamber's red stays inside the glass; when the chamber is warm, its glow takes the place of the light's. A heater chip turns amber when it is off its target. The speed/flow chip shows how fast the toolhead is moving right now in mm/s, with the volumetric flow in mm³/s under it, and turns amber when speed or flow is not 100%. Tap a chip for its detail; tapping speed/flow opens Tune, and tapping the light toggles it. Chips that show an ordinary value (a fan at 0%, the light off) are the first to be left out when the screen is too small for all of them
+- **A printer tile** with a picture of your printer and a chip for each heater, fan, the light, and speed/flow. On printers whose picture has been mapped, each chip sits beside its part with a dotted line to it, and the part glows while it is active (the nozzle warming up, a fan spinning, the light on). The bed's plate and a heated chamber glow by how hot they are, and where the picture knows the enclosure's windows the chamber's red stays inside the glass; when the chamber is warm, its glow takes the place of the light's. A heater chip turns amber when it is off its target. The speed/flow chip shows how fast the toolhead is moving right now in mm/s, with the volumetric flow in mm³/s under it, and is highlighted when speed or flow is not 100%. Tap a chip for its detail; tapping speed/flow opens Tune, and tapping the light toggles it. Chips that show an ordinary value (a fan at 0%, the light off) are the first to be left out when the screen is too small for all of them
 - **A strip** along the bottom with the percentage, time remaining, finish time, time elapsed, the filament in use, the next queued job, and the buttons
 
 Print Status shows a shortened job name: a slicer's trailing settings, such as `_0.2_1h54m` or a filament name and layer time, are trimmed so the name you recognize fits. The file browser and Print History keep the full name. On the smallest screens, time remaining and finish time sit at the right edge, and the heater duty and tool-change count are left out to make room.
 
 **On ultrawide and portrait screens** the panel has room for more:
 
-- **The lane tray.** On a printer with a multi-material system or several toolheads, a card shows your slots with their filament colors and follows the active slot through the print. Tap it to open the Filament System panel. On an ultrawide screen it takes the place of the readings column, since the chips on the printer picture already show those readings. On a portrait screen it sits as a strip under the progress strip, using only height the job tile can spare. While the pre-print steps are showing, the checklist keeps the room it needs for every step, so the tray may be smaller or hidden until printing begins. On a screen too short for it, there is no tray.
-- **Tune on the screen.** While a print runs, if there is room, the Print Tuning controls (Print Speed, Flow Rate, PA and Z-Offset) appear right on the Print Status panel, and the **Tune** button disappears because you no longer need it. On an ultrawide screen they are a column just left of the buttons. On a tall portrait screen they are a card under the lane tray, without the help lines. Where there is not enough room, the **Tune** button stays and opens the overlay as usual. See [Print Tune Overlay](#print-tune-overlay) for what each control does.
+- **The lane tray.** On a printer with a multi-material system or several toolheads, a card shows your slots with their filament colors and follows the active slot through the print. Tap it to open the Filament System panel. On an ultrawide screen it takes the place of the readings column, since the chips on the printer picture already show those readings. On a tall portrait screen it sits as a strip under the progress strip, where the preview has height to spare. On other portrait screens your slots show as small colored bars beside the filament line instead; tap those for the same panel.
+- **Tune on the screen.** While a print runs, if there is room, the Print Tuning controls (Z-Offset, Speed, Flow and pressure advance) appear right on the Print Status panel, and the **Tune** button disappears because you no longer need it. On an ultrawide screen they are a column just left of the buttons. On a tall portrait screen they are a card under the lane tray. Where they would crowd the preview, the **Tune** button stays and opens the overlay as usual. See [Print Tune Overlay](#print-tune-overlay) for what each control does.
 
 ![Print Status during a print on a 1920x440 ultrawide screen: the lane tray in place of the readings and the Tune column left of the buttons](../../images/user/print-status-ultrawide.png)
 
@@ -277,7 +277,7 @@ Print Status shows a shortened job name: a slicer's trailing settings, such as `
 
 | Button | Action |
 |--------|--------|
-| **More** | Opens a small menu with **Camera**, **Timelapse** and **Light**. Each appears only when it applies (a webcam on a remote screen, timelapse support, a controllable light), and More is hidden when none do. The light can also be toggled from its chip on the printer picture. |
+| **More** | Opens a small menu with **Camera**, **Timelapse** and **Light**. Each appears only when it applies (a webcam on a remote screen, timelapse support, a controllable light), and More is hidden when none do. While a print is paused it holds more: see **More while paused** below. The light can also be toggled from its chip on the printer picture. |
 | **Pause** | Parks nozzle safely, pauses print |
 | **Resume** | Continues from paused state |
 | **Cancel** | Stops print (confirmation required). By default, waits for the printer's cancel routine to finish. If **Cancel Escalation** is enabled in **Settings > Safety & Alerts**, an emergency stop triggers automatically after the configured timeout. |
@@ -286,6 +286,13 @@ Print Status shows a shortened job name: a slicer's trailing settings, such as `
 **Files button.** While a print runs, a folder icon in the print screen's header opens the file list, so you can line up the next job without leaving the print view. A second print can never start while one runs; when your printer has a job queue, the button becomes **Add to Queue** instead (see [Queueing a Print](#queueing-a-print)).
 
 **Camera button.** If HelixScreen runs on a separate screen or device from the printer (see [Camera](camera.md)) and the printer has a webcam, **More** holds a **Camera** item that opens the full-screen webcam view. On the printer's own screen it stays hidden - you can already see the print.
+
+**More while paused.** While a print is paused, **More** also holds:
+
+- **Load Filament**, **Unload Filament** and **Purge**, to change filament by hand without leaving the print screen. Each appears when your printer has a macro or a built-in routine for it (see [Standard Macros](settings/printing.md#standard-macros)). They heat and ask for values as the Filament panel does, and are grayed out when it would gray them out. None appear on a printer with a filament system (AMS, tool changer), which loads its own way.
+- Up to two macros of your own, chosen under [Paused Print Menu](settings/printing.md#paused-print-menu).
+
+You stay on the print screen, with **Resume** in reach. The rows are gone once the print resumes.
 
 **Why a print paused or stopped.** When a print pauses, the preview card shows **Print Paused** with the reason under it, when the printer gave one: Klipper's own message for the pause, or the last error the printer reported just before it (for example a filament system that failed to load). A filament runout reads **Filament Runout**, with the slot when HelixScreen knows it. The reason clears when you resume. A canceled or failed print shows its reason the same way under **Print Canceled** or **Print Failed**, in the completion dialog or the "Print canceled" message, so a print canceled after a failed command (a gantry level that never converged, say) says which command failed. Canceling a paused print keeps the pause's reason.
 
@@ -374,28 +381,35 @@ You don't have to wait for a print to end before picking the next one. While a p
 
 ![The Print Tune overlay with its main controls numbered](../../images/user/print-tune-callouts.png)
 
-1. Print Speed.
-2. Flow Rate.
-3. Reset Speed & Flow, which returns both to 100%.
-4. Z-Offset, with its step sizes and the two arrow buttons.
+1. Z-Offset, with its ruler, the raise and lower buttons and the step size.
+2. Speed.
+3. Flow.
+4. Pressure advance. Tap it to change it.
+5. Reset, which appears once you have changed something.
 
-Tap **Tune** during a print to open **Print Tuning**. On an ultrawide or tall portrait screen the same controls may already be on the Print Status panel itself, with no **Tune** button (see [During a Print](#during-a-print)); they work exactly as they do here. You can also keep the Speed / Flow and Z-Offset readings on the home screen and tap them to open it: see the [Speed / Flow](home-widgets-print.md#speed--flow-widget) and [Z-Offset](home-widgets-print.md#z-offset-widget) widgets.
+Tap **Tune** during a print to open **Print Tuning**. On an ultrawide or tall portrait screen the same controls may already be on the Print Status panel itself, with no **Tune** button (see [During a Print](#during-a-print)); they work exactly as they do here. You can also keep the Speed / Flow and Z-Offset readings on the home screen and tap them: see the [Speed / Flow](home-widgets-print.md#speed--flow-widget) and [Z-Offset](home-widgets-print.md#z-offset-widget) widgets.
 
-| Setting | Range | Buttons |
-|---------|-------|---------|
-| **Print Speed** | 50 to 200% | -10, -5, +5, +10 |
-| **Flow Rate** | 75 to 125% | -5, -1, +1, +5 |
-| **PA** (pressure advance) | 0 to 2 | -.001, +.001, and -.005, +.005 on wider screens |
+| Setting | Range | Step sizes |
+|---------|-------|------------|
+| **Z-Offset** | 2 mm either way each time you open it | 0.05, 0.025, 0.01, 0.005 mm |
+| **Speed** | 50 to 200% | 1, 5, 10%, or 5, 10, 25 mm/s |
+| **Flow** | 75 to 125% | 1, 5, 10%, or 0.1, 0.5, 1.0 mm³/s |
+| **Pressure advance** | 0 to 2 | .001 and .005 |
 
-Next to each percentage, the overlay shows what it means right now: how fast the toolhead is actually moving in mm/s (0 when it is standing still) and the live volumetric flow in mm³/s. **Reset Speed & Flow to 100%** puts both back.
+**Changing a value.** The outer buttons change it right away. The button between them shows the step size: tap it to pick another. The sizes you pick are remembered.
 
-**Percent or mm/s.** Tap either readout (marked with the swap icon) to switch which reading the overlay leads with: the percentages (default), or the live toolhead speed and volumetric flow with the percentage beside them. The choice is remembered and also applies on the Print Status screen.
+**Reset.** A value you have changed is highlighted, and **Reset** appears at the top. It puts back what the print was using before you changed anything, so a print sliced to run at 90% returns to 90%, not 100%. The Z-Offset goes back too, unless you saved it. Changes made by the print file itself are left alone.
+
+**Percent or mm/s.** Tap the speed or flow reading to switch which one leads: the percentages (default), or the live toolhead speed and volumetric flow with the percentage beside them. The step sizes follow. The choice is remembered and also applies to the Speed / Flow home widget.
+
+- The printer takes whole percentages, so a step in mm/s is rounded to the nearest one, and is never less than 1%.
+- It is worked out from the fastest the print has moved in the last half minute. Until something has printed, the steps are percentages.
 
 > **Note:** Volumetric flow uses the filament diameter set in your printer's `[extruder]` section, and 1.75 mm when none is set.
 
-**Pressure advance.** The **PA** row shows the pressure advance the printer reports for the active extruder. Like speed and flow, a change lasts until the printer restarts or something else sets it (many slicers set it at the start of each print). While a [pressure advance test tower](calibration.md#pressure-advance-tuning-test-tower) is printing, a **Tuner** button appears in this row and takes you back to the full-screen tuner.
+**Pressure advance.** This line shows the pressure advance the printer reports for the active extruder and where it came from (the print file, a lane, the filament, the material, the printer default, or set by hand); see [Pressure advance per filament](filament-tracking.md#pressure-advance-per-filament). Tap it to change it. Like speed and flow, a change lasts until the printer restarts or something else sets it (many slicers set it at the start of each print). While a [pressure advance test tower](calibration.md#pressure-advance-tuning-test-tower) is printing, a **Tuner** button on that screen takes you back to the full-screen tuner.
 
-The overlay also holds the Z-Offset controls (see [Z-Offset / Baby Steps](#z-offset--baby-steps)).
+**More Z-Offset controls.** Tap the Z-Offset tile anywhere but its buttons for a larger ruler, the saved offset and, on a tool changer, which tool to adjust (see [Z-Offset / Baby Steps](#z-offset--baby-steps)).
 
 **When to adjust:**
 
@@ -416,14 +430,14 @@ The [Z-Offset widget](home-widgets-print.md#z-offset-widget) puts the live offse
 
 **Getting there:**
 
-- **During a print:** the **Tune** button on the Print Status screen.
-- **Any time:** the **Z-Offset** row on the Controls panel. It shows the current offset and opens the same controls.
+- **During a print:** the **Tune** button on the Print Status screen, then the Z-Offset tile for all its controls.
+- **Any time:** the **Z-Offset** row on the Controls panel. It shows the current offset and opens the Z-Offset screen.
 
 **Adjusting:**
 
-Choose a step size (0.05, 0.025, 0.01 or 0.005 mm), then tap the two arrow buttons to move the nozzle closer to the bed or farther from it. The help line reads "Closer = more squish | Farther = less squish". On a printer whose bed moves in Z the arrow icons differ, so go by that line. The step size you pick is remembered: next time the controls open, they start at that size.
+Choose a step size (0.05, 0.025, 0.01 or 0.005 mm), then tap **Raise nozzle** or **Lower nozzle**. On a printer whose bed moves in Z they read **Raise bed** and **Lower bed**: raising the bed brings it closer to the nozzle. The step size you pick is remembered: next time the controls open, they start at that size.
 
-**On multi-tool printers** (tool changers, and printers with more than one nozzle), a selector below the buttons chooses what the offset applies to: **Global** moves every tool together, and the tool button adjusts only that tool. Adjusting one tool's offset leaves the others alone, which helps when one nozzle sits slightly higher or lower than its siblings. The other target's offset shows in muted text beside the selector.
+**On multi-tool printers** (tool changers, and printers with more than one nozzle), a selector on the Z-Offset screen chooses what the offset applies to: **Global** moves every tool together, and the tool button adjusts only that tool. Adjusting one tool's offset leaves the others alone, which helps when one nozzle sits slightly higher or lower than its siblings. The other target's offset shows in muted text beside the selector.
 
 **Signs you need to adjust:**
 
@@ -440,7 +454,7 @@ Choose a step size (0.05, 0.025, 0.01 or 0.005 mm), then tap the two arrow butto
 2. After the print finishes or is canceled, tap **Save Z-Offset** on the Controls panel (it appears once you have an unsaved change). The button is grayed out while a print is running or paused, so your adjustment waits until then. HelixScreen asks you to confirm, because saving restarts Klipper and the printer briefly disconnects.
 3. Future prints use the saved value as their starting point.
 
-Next to the Z-Offset reading, the Tune overlay can show a line such as "Saved 0.150 mm", the offset stored in your printer config, or "Saved 0.150 mm, 0.200 mm after Save" when saving now would change it. The line does not appear on printers whose firmware keeps the Z offset itself, when saving is turned off, or on printers that keep a separate Z offset for each tool.
+Next to the reading, the Z-Offset screen can show a line such as "Saved 0.150 mm", the offset stored in your printer config, or "Saved 0.150 mm, 0.200 mm after Save" when saving now would change it. The line does not appear on printers whose firmware keeps the Z offset itself, when saving is turned off, or on printers that keep a separate Z offset for each tool.
 
 An adjustment made from the Tune overlay is temporary: it lasts for this print unless you save it.
 
@@ -507,9 +521,9 @@ If the power dies mid-print, the print can often be picked back up. There are tw
 Either way, when HelixScreen connects to the printer and finds a recovery waiting, a dialog asks **Resume interrupted print?** and names the file when it knows it:
 
 - **Resume** continues the interrupted print from where the power failed.
-- **Discard** clears the recovery data so the printer starts fresh next time.
+- **Discard** clears the recovery data so the printer starts fresh next time. It asks once more first; **Keep** goes back to the offer.
 
-The offer appears once per connection while the printer is idle; if it went unanswered, it comes back the next time HelixScreen connects.
+The offer appears once per connection while the printer is idle; if it went unanswered, it comes back the next time HelixScreen connects. If a guided resume fails, the offer comes back as soon as you close the message.
 
 ### Printers with their own recovery
 
@@ -530,7 +544,8 @@ With the plugin installed, the printer saves the print's position about once a s
 **What it needs**
 
 - The [HelixPrint plugin](helixprint-plugin.md) installed on the printer, and recent enough: if **Power-loss recovery** shows "Requires a newer HelixPrint plugin", update the plugin.
-- A printer the plugin can resume safely. Every Klipper printer qualifies unless it is one of the following, where the **Power-loss recovery** switch does not appear and the plugin's overview page says why: a printer with its own firmware recovery (above); a delta printer, which cannot home X and Y without moving the nozzle down; a printer whose gantry drops when the power is cut (a Voron 2.4 or Micron, or any other printer with a `[quad_gantry_level]` section except the Sovol SV08 and SV08 Max, whose Z lead screws hold the gantry); and a printer whose homing override moves or sets Z while homing X and Y.
+- A printer the plugin can resume safely. Every Klipper printer qualifies unless it is one of the following, where the **Power-loss recovery** switch does not appear and the plugin's overview page says why: a printer with its own firmware recovery (above); a delta printer, which cannot home X and Y without moving the nozzle down; a printer whose bed or gantry can tilt when the power is cut (a Voron 2.4, Micron, Sovol SV08 or SV08 Max, any other printer with a `[quad_gantry_level]` section, or one with two or more separate Z motors on belts or on screws with a lead over 4 mm, such as a Voron Trident); and a printer whose homing override moves or sets Z while homing X and Y.
+- For a print that makes its objects one at a time: room to lift the nozzle over the tallest finished one. On QIDI printers such a print can't be resumed once a taller object is finished.
 - Saving switched on. It is on by default only when the printer stores its data on eMMC or similar storage that tolerates constant small writes. On a printer that runs from an SD card it starts off, because saving once a second adds wear to the card. To change it, open **Settings > Printing** and use **Power-loss recovery** in the **Extras** group.
 
 **When the offer appears**
@@ -540,22 +555,22 @@ After the power comes back and HelixScreen connects, it offers the resume when t
 **Resuming step by step**
 
 1. **Finding where the print stopped.** The printer reads the file up to the last saved position. A large file can take a minute.
-2. Next, the screen shows the file, the layer and height it stopped at, how long ago the power was lost, and the bed's temperature against what the print needs. Tick every box shown:
-   - **The print is still stuck to the bed**
-   - **The nozzle is clear of the print** (only when you will lower the nozzle yourself, see below)
-   - **Resume without the bed mesh this print used**, when the printer cannot reload the mesh the print started with. See the mesh setting below.
-   - **Skip the rest of this layer and resume at the next one**, when the exact stopping point could not be found. The rest of the interrupted layer is left out rather than printed twice.
-   - **Resume even though the bed cooled down**, when the bed has cooled more than 10 °C below the print's temperature.
+2. Next, the screen shows the file and, except on the smallest screens, the layer and height it stopped at. Tick every box shown:
+   - **Print is still stuck to the bed**
+   - **Nozzle is clear of the print** (only when you will lower the nozzle yourself, see below)
+   - **Resume without the bed mesh**, when the printer cannot reload the mesh the print started with. See the mesh setting below.
+   - **Skip the rest of this layer**, when the exact stopping point could not be found. The print resumes at the start of the next layer, so nothing is printed twice.
+   - **Resume on the cooled bed**, when the bed has cooled more than 10 °C below the print's temperature.
 
    Then tap **Heat and Home** (on QIDI printers, **Start Heating**).
 3. **Preparing the printer.** The bed and the nozzle heat together with the nozzle left where it stopped, so the print grips the bed again and the nozzle lets go of the plastic before anything moves. Then the nozzle lifts clear of the print, cools to a standby temperature while you check the print, and X and Y home. On QIDI printers the nozzle heats and drops to standby but nothing moves yet. The screen names each step and shows the bed temperature. The large red **Cancel** stops everything and turns the heaters off.
 4. Next comes the height check. What you see depends on the printer:
-   - On most printers: *"Lower the nozzle until it just touches the top of the print, then resume."* Pick a step size (**0.05 mm**, **0.1 mm** or **1 mm**) and tap **Lower** or **Raise** until the nozzle just touches the top of the print. **Resume Print** becomes available once you have lowered the nozzle.
-   - On QIDI printers: *"The nozzle hasn't moved since the power went out. Check that it sits just above the top of the print, then resume."*
-   - On a printer known to hold its height while unpowered: *"The nozzle is lifted clear of the print and X and Y are homed. Resuming lowers it back to the height it stopped at."*
+   - On most printers: *"Lower the nozzle until it just touches the print."* On a printer whose bed moves up and down, it asks you to raise the bed instead. Pick a step size (**0.05 mm**, **0.1 mm** or **1 mm**) and tap **Lower** or **Raise** until the nozzle just touches the top of the print. **Resume Print** becomes available once you have lowered the nozzle.
+   - On QIDI printers: *"Check that the nozzle sits just above the print."* It hasn't moved since the power went out.
+   - On a printer known to hold its height while unpowered: *"Ready. The print continues from where it stopped."*
 
    Tap **Resume Print**.
-5. **Resuming the print.** The nozzle heats back to printing temperature, purges away from the part, moves back over the print and lowers to the right height, and the print continues. **Cancel** stays available until the print actually starts.
+5. **Resuming the print.** The nozzle heats back to printing temperature, primes away from the part, moves back over the print and lowers to the right height, and the print continues. **Cancel** stays available until the print actually starts.
 6. **Print resumed.** Tap **Done**. The print carries on like any other.
 
 The resume deliberately reprints a short stretch before the stopping point, so the new plastic bonds to the old. A faint line at the resume point is normal.

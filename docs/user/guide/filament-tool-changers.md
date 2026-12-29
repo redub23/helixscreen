@@ -6,7 +6,7 @@ Printers with one toolhead or hot end per slot: the Snapmaker U1, MedusaHC, Bond
 
 ## Choosing and picking up a tool
 
-Which tool the Filament panel acts on, the **Pick up** and **Park** button, and what **Confirm tool changes** does are on the Filament page: see [Choosing a tool on a multi-head printer](filament.md#choosing-a-tool-on-a-multi-head-printer). The Filament panel, the Controls Temperature card and the temperature graph share that aimed tool. The sidebar's **Mounted** line and the **Mount...** and **Park** buttons are described under [The sidebar](filament-ams-panel.md#sidebar). The temperature screen chooses its nozzle with the same row of heads (see [Temperature Control](temperature.md)).
+Which tool the Filament panel acts on, the **Pick up** and **Park** button, and what **Confirm tool changes** does are on the Filament page: see [Choosing a tool on a multi-head printer](filament.md#choosing-a-tool-on-a-multi-head-printer). The Filament panel, the Controls Temperature card and the temperature graph share that aimed tool. The sidebar's **Mounted** line and the **Pick up...** and **Park** buttons are described under [The sidebar](filament-ams-panel.md#sidebar). The temperature screen chooses its nozzle with the same row of heads (see [Temperature Control](temperature.md)).
 
 ## Other tool changers
 
@@ -186,7 +186,7 @@ means you'll pick up the newer commands for free if you migrate later.
 
 You can point a G-code tool number at a different physical tool, which is useful when a
 slicer project expects a different tool order than your machine is loaded with. See
-[Filament Mapping](filament-mapping.md#filament-mapping) for the dialog itself.
+[Filament Mapping](filament-mapping.md#filament-mapping) for the page itself.
 
 Your printer's own `T0`, `T1`, ... macros decide which hot end each tool number picks, and
 nothing can remap them (klipper-toolchanger's mapping does not reach them either). So

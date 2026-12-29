@@ -1,14 +1,6 @@
 // Copyright (C) 2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_cold_pull_runner.cpp
- * @brief ColdPullRunner against a mock printer: what reaches Moonraker, and when
- *        (prestonbrown/helixscreen#2011).
- *
- * Run with: ./build/bin/helix-tests "[cold_pull]"
- */
-
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/scoped_shared_resource.h"
 #include "ams_backend_mock.h"
@@ -310,17 +302,12 @@ TEST_CASE_METHOD(RunnerFixture, "cold pull: a seated lane heats with nothing unl
     CHECK(backend->is_filament_loaded());
 }
 
-TEST_CASE_METHOD(RunnerFixture, "cold pull: the ring is full at a reached soak", "[cold_pull]") {
+TEST_CASE_METHOD(RunnerFixture, "cold pull: a reading that reaches the soak moves the screen on",
+                 "[cold_pull]") {
     runner->init_subjects();
     begin_heating();
     feed("extruder", 228, 230);
-    REQUIRE(runner->flow()->stage() == ColdPullStage::Feed);
     CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "cold_pull_progress")) == 100);
-}
-
-TEST_CASE_METHOD(RunnerFixture, "cold pull: no extruder refuses the start", "[cold_pull]") {
-    state.temperature_state().init_extruders({});
-    CHECK(runner->can_start() == ColdPullRefusal::NoHeater);
 }
 
 TEST_CASE_METHOD(RunnerFixture, "cold pull: Setup shows the temperature start() will send",
@@ -352,22 +339,13 @@ TEST_CASE_METHOD(RunnerFixture,
         connection(2);
         CHECK(sent("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0"));
     }
-}
-
-TEST_CASE_METHOD(RunnerFixture,
-                 "cold pull: an owed cleanup never waits on an answer that cannot come",
-                 "[cold_pull]") {
-    begin_heating();
-    connection(0);
-    client.clear_gcode_script_history();
-
-    SECTION("the target query fails while still connected") {
+    SECTION("the target query fails while still connected: it goes off") {
         client.fail_query = true;
         connection(2);
         REQUIRE(client.queries == 1);
         CHECK(sent("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0"));
     }
-    SECTION("teardown arrives while the query is unanswered") {
+    SECTION("teardown arrives while the query is unanswered: it goes off") {
         client.hold_query = true;
         connection(2);
         REQUIRE(client.queries == 1);

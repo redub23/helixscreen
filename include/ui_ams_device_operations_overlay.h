@@ -16,7 +16,7 @@
 #pragma once
 
 #include "ui_bypass_toggle_controller.h"
-#include "ui_color_picker_modal.h"
+#include "ui_color_picker_page.h"
 
 #include "ams_types.h"
 #include "ams_unit_type_menu.h"
@@ -78,9 +78,6 @@ bool open_device_section(const std::string& section_id, const std::string& focus
  */
 class AmsDeviceOperationsOverlay : public OverlayBase {
   public:
-    /**
-     * @brief Destructor
-     */
     ~AmsDeviceOperationsOverlay() override;
 
     //
@@ -148,8 +145,11 @@ class AmsDeviceOperationsOverlay : public OverlayBase {
     /// matching BypassWidget::detach() and AmsOperationSidebar::cleanup(): the
     /// controller's self-observer must not fire an enable nobody is waiting on.
     void on_ui_destroyed() override;
+    /// Every close, kept tree or not: the same abort.
+    void on_dismissed() override;
 
   private:
+    void abandon_pending_bypass();
     //
     // Internal Methods
     //
@@ -323,7 +323,7 @@ class AmsDeviceOperationsOverlay : public OverlayBase {
     bool unit_colors_custom_ = false;
     /// The unit unit_colors_custom_ belongs to.
     std::string unit_colors_identity_;
-    ColorPickerModal unit_color_picker_;
+    ColorPickerPanel unit_color_picker_;
 
     /// AMS action, can-cancel and hidden-operation observers that keep
     /// can_abort_subject_ current while the overlay exists.

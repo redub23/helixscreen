@@ -67,6 +67,7 @@ K-Touch owners: see also [Install the HelixPrint plugin on your printer](install
 | [Does the file fit this printer?](#does-the-file-fit-this-printer) | **Settings > Safety & Alerts > Hold slicer prints that do not fit** (off) | The screen still checks its own prints; slicer prints are not held |
 | [Start options for prints from other apps](#start-options-for-prints-from-other-apps) | **Settings > Printing > Apply start options to prints from other apps** (off) | Only while HelixScreen is connected |
 | [Faster starts for edited prints](#faster-starts-for-edited-prints) | none | The screen copies the file there and back |
+| [Bed temperature for the plate on the printer](settings/printing.md#bed-plate) | **Settings > Printing > Bed plate** (not set) | Only the warning |
 | [Spool switching at each tool change](#spool-switching-at-each-tool-change) | none (on whenever Spoolman is connected) | Only while HelixScreen is connected, fewer printers, no per-print record |
 | [Printer Events](#printer-events) | none | Each screen keeps its own record |
 | [Print photos](#print-photos) | **Settings > Devices > Print photos** (on) | Only while HelixScreen is connected |
@@ -117,7 +118,7 @@ names.
   the softer **Sliced for a Different Setup** warning, with **Start Anyway**. So does a file using a tool that exists only as a tool-change
   macro, since HelixScreen cannot be sure the printer lacks it.
 - A file sliced for a different printer model only shows a note in the file's details. It
-  never stops a print.
+  never stops a print, and **Settings > Printing > Warn about another printer's files** turns it off.
 - A print another app starts shows the nozzle-size warning once it is running, with **Cancel Print** and **Keep Printing**; see [Print Monitoring](print-monitoring.md#file-does-not-fit-this-printer).
 
 Everything found shows in a card at the top of the file's details, before you tap **Start

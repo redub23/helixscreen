@@ -8,6 +8,8 @@
 #include "filament_insert_policy.h"
 #include "i_moonraker_api.h"
 
+#include <lvgl/lvgl.h>
+
 #include <optional>
 #include <vector>
 
@@ -28,6 +30,9 @@ class AmsBackend;
 class FilamentInsertWatcher {
   public:
     explicit FilamentInsertWatcher(IMoonrakerAPI* api);
+    ~FilamentInsertWatcher();
+    FilamentInsertWatcher(const FilamentInsertWatcher&) = delete;
+    FilamentInsertWatcher& operator=(const FilamentInsertWatcher&) = delete;
     void start(); ///< One-shot; installs the observers
 
     /// One judging pass over the lanes: updates each lane's baseline and held
@@ -36,14 +41,26 @@ class FilamentInsertWatcher {
     /// (setting, print, operation, editor); its presence fields are per lane.
     int judge_lanes(const AmsBackend& backend, FilamentInsertContext ctx);
 
+    /// Judges a hand-fed insert at the entry or toolhead sensor: true when the
+    /// external spool's editor opens. @p ctx carries the guards and the presence now.
+    bool judge_sensor(FilamentInsertContext ctx);
+
     /// Forget every baseline, held insert and prompt claim: a reconnect, Klipper
     /// restart or sensor reconfiguration moves readings with no insert.
     void reseed();
 
+    /// True while an insert waits for the busy or editor-open guard to clear.
+    [[nodiscard]] bool has_held_insert() const;
+
   private:
     void on_ams_changed();
     void on_sensor_changed();
-    [[nodiscard]] bool operation_busy() const;
+    /// Fills the print, operation, setting and editor guards of @p ctx.
+    void fill_guards(FilamentInsertContext& ctx) const;
+    /// Re-judges held inserts once the busy guard may have cleared.
+    void recheck_held();
+    /// Runs the recheck timer exactly while an insert is held.
+    void sync_recheck_timer();
     void open_lane(int slot_index);
     void open_external();
 
@@ -58,7 +75,12 @@ class FilamentInsertWatcher {
     std::vector<std::optional<bool>> lane_prev_;
     /// Lanes whose insert waits on the tag reader's verdict (slot_insert_identity).
     std::vector<bool> lane_waiting_;
+    /// Lanes whose insert only a waiting guard blocked; judged as an edge until it clears.
+    std::vector<bool> lane_held_;
     std::optional<bool> sensor_prev_;
+    bool sensor_held_ = false;
+    /// macro activity is time-based and has no subject, so a held insert polls.
+    lv_timer_t* recheck_timer_ = nullptr;
 };
 
 } // namespace helix

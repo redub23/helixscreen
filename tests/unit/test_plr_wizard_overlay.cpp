@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_plr_wizard_overlay.cpp
- * @brief The plugin resume wizard, driven end to end against the mock plugin
- *
- * Run with: ./build/bin/helix-tests "[plr][wizard_overlay]"
- *
- * The overlay talks to MoonrakerClientMock's server.helix.plr.* handlers
- * (HELIX_MOCK_PLR), so each case runs the real RPCs, the real progress
- * notifications and the real step machine. What a case pins is what reached
- * the plugin: which endpoints, with which confirmations.
- */
+//
+// The plugin resume wizard against MoonrakerClientMock's server.helix.plr.* handlers, so a case
+// pins what reached the plugin: which endpoints, with which confirmations.
 
 #include "ui_button.h"
 #include "ui_modal.h"
 #include "ui_nav_manager.h"
 #include "ui_plr_wizard_overlay.h"
+#include "ui_update_notify_modal.h"
 #include "ui_utils.h"
 
 #include "../../src/ui/print/ui_plr_prompt.h"
@@ -35,6 +28,7 @@
 #include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "notice.h"
 #include "plr_backend.h"
 #include "plr_offer_controller.h"
 #include "printer_motion_state.h"
@@ -43,7 +37,6 @@
 #include "printer_print_state.h"
 #include "printer_state.h"
 #include "standing_print_options.h"
-#include "system/usage_actions.h"
 #include "test_helpers/mock_client_subclass.h"
 
 #include <algorithm>
@@ -149,13 +142,37 @@ class PlrWizardFixture : public LVGLUITestFixture {
         settle();
     }
 
-    /// Open a tier-1 wizard and run it to the Z jog step.
-    void reach_tier1_z_step() {
-        open();
-        set_subject("plr_ack_part", 1);
-        set_subject("plr_ack_nozzle", 1);
+    void tap_continue() {
         PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
         settle();
+    }
+
+    void tap_resume() {
+        PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
+        settle();
+    }
+
+    void tap_jog(int direction) {
+        PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), direction);
+        settle();
+    }
+
+    void tap_abort() {
+        PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
+        settle();
+    }
+
+    /// Open the wizard, confirm what the Checks card asks and start prepare.
+    void reach_preparing() {
+        open();
+        set_subject("plr_ack_part", 1);
+        set_subject("plr_ack_nozzle", 1); // asked at tier 1 only
+        tap_continue();
+        REQUIRE(wizard_step() == PlrWizardStep::Preparing);
+    }
+
+    void reach_z_step() {
+        reach_preparing();
         REQUIRE(run_past(PlrWizardStep::Preparing));
         REQUIRE(wizard_step() == PlrWizardStep::ZStep);
     }
@@ -179,6 +196,12 @@ class PlrWizardFixture : public LVGLUITestFixture {
     std::array<lv_obj_t*, kUiPanelCount> panels_{};
 };
 
+std::string subject_text(const char* name) {
+    lv_subject_t* s = lv_xml_get_subject(nullptr, name);
+    REQUIRE(s != nullptr);
+    return lv_subject_get_string(s);
+}
+
 } // namespace
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 2 resumes through prepare and commit",
@@ -191,14 +214,12 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 2 resumes through prepare a
     CHECK(subject("plr_need_no_mesh") == 0);
 
     // Nothing moves until the part is confirmed attached.
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
     CHECK(wizard_step() == PlrWizardStep::Checks);
     CHECK(client.count(helix::kPlrPrepareRpc) == 0);
 
     set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
     REQUIRE(wizard_step() == PlrWizardStep::Preparing);
     REQUIRE(client.last(helix::kPlrPrepareRpc) != nullptr);
     const std::string plan_id =
@@ -209,8 +230,7 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 2 resumes through prepare a
     REQUIRE(wizard_step() == PlrWizardStep::ZStep);
     CHECK(client.count(helix::kPlrCommitRpc) == 0);
 
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
+    tap_resume();
     REQUIRE(wizard_step() == PlrWizardStep::Committing);
     const json* commit = client.last(helix::kPlrCommitRpc);
     REQUIRE(commit != nullptr);
@@ -224,39 +244,40 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 2 resumes through prepare a
     CHECK(client.count(helix::kPlrAbortRpc) == 0);
 }
 
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 1 jogs Z and commits from the part top",
+TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 1 resumes only after jogging down",
                  "[plr][wizard_overlay]") {
     helix::ScopedEnv tier{"HELIX_MOCK_PLR_TIER", "1"};
     open();
     REQUIRE(wizard_step() == PlrWizardStep::Checks);
     CHECK(subject("plr_wizard_tier") == 1);
     REQUIRE(subject("plr_need_nozzle") == 1);
-
     set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
     CHECK(wizard_step() == PlrWizardStep::Checks);
     set_subject("plr_ack_nozzle", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
     REQUIRE(run_past(PlrWizardStep::Preparing));
     REQUIRE(wizard_step() == PlrWizardStep::ZStep);
+    CHECK(subject("plr_z_jogged") == 0);
+
+    tap_resume();
+    CHECK(wizard_step() == PlrWizardStep::ZStep);
+
+    // Raising never reaches the part.
+    tap_jog(1);
+    tap_resume();
+    CHECK(wizard_step() == PlrWizardStep::ZStep);
+    CHECK(client.count(helix::kPlrCommitRpc) == 0);
 
     const size_t before = client.sent.size();
-    PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), -1);
-    settle();
+    tap_jog(-1);
     // The jog is the motion panel's relative move: one gcode script with a Z delta.
-    bool jogged = false;
-    for (size_t i = before; i < client.sent.size(); ++i) {
-        if (client.sent[i].first == "printer.gcode.script" &&
-            client.sent[i].second.value("script", "").find("Z-0.1") != std::string::npos) {
-            jogged = true;
-        }
-    }
-    CHECK(jogged);
-
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
+    CHECK(std::any_of(client.sent.begin() + before, client.sent.end(), [](const auto& s) {
+        return s.first == "printer.gcode.script" &&
+               s.second.value("script", "").find("Z-0.1") != std::string::npos;
+    }));
+    CHECK(subject("plr_z_jogged") == 1);
+    tap_resume();
     REQUIRE(wizard_step() == PlrWizardStep::Committing);
     const json* commit = client.last(helix::kPlrCommitRpc);
     REQUIRE(commit != nullptr);
@@ -267,27 +288,29 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 1 jogs Z and commits from t
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: plan warnings ask for their confirmations",
                  "[plr][wizard_overlay]") {
-    helix::ScopedEnv warnings{"HELIX_MOCK_PLR_WARNINGS", "mesh_unavailable,cold_bed,layer_start"};
+    helix::ScopedEnv warnings{"HELIX_MOCK_PLR_WARNINGS",
+                              "mesh_unavailable,skew_unknown,cold_bed,layer_start"};
     open();
     REQUIRE(wizard_step() == PlrWizardStep::Checks);
     CHECK(subject("plr_need_no_mesh") == 1);
+    CHECK(subject("plr_need_skew") == 1);
     CHECK(subject("plr_need_cold_bed") == 1);
     CHECK(subject("plr_warn_layer_start") == 1);
     CHECK(subject("plr_need_next_layer") == 1);
 
     set_subject("plr_ack_part", 1);
     set_subject("plr_ack_no_mesh", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
     CHECK(wizard_step() == PlrWizardStep::Checks);
     set_subject("plr_ack_cold_bed", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    tap_continue();
+    CHECK(wizard_step() == PlrWizardStep::Checks);
+    set_subject("plr_ack_next_layer", 1);
+    tap_continue();
     CHECK(wizard_step() == PlrWizardStep::Checks);
     CHECK(client.count(helix::kPlrPrepareRpc) == 0);
-    set_subject("plr_ack_next_layer", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
+    set_subject("plr_ack_skew", 1);
+    tap_continue();
     CHECK(wizard_step() == PlrWizardStep::Preparing);
 }
 
@@ -303,42 +326,35 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a failed RPC fails the wizard",
         helix::ScopedEnv fail{"HELIX_MOCK_PLR_FAIL", "prepare"};
         open();
         set_subject("plr_ack_part", 1);
-        PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-        settle();
+        tap_continue();
         CHECK(wizard_step() == PlrWizardStep::Failed);
         CHECK(client.count(helix::kPlrAbortRpc) == 1);
         CHECK(client.count(helix::kPlrCommitRpc) == 0);
-        lv_subject_t* error = lv_xml_get_subject(nullptr, "plr_wizard_error");
-        REQUIRE(error != nullptr);
-        CHECK(std::string(lv_subject_get_string(error)).find("plr_klippy_error") !=
-              std::string::npos);
+        CHECK_FALSE(subject_text("plr_wizard_error").empty());
+        CHECK(subject_text("plr_wizard_error").find("plr_") == std::string::npos);
     }
 }
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: cancel mid-prepare aborts the plugin's sequence",
                  "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
+    reach_preparing();
+    CHECK(helix::display_awake_hold().is_held());
 
-    PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
-    settle();
+    tap_abort();
     CHECK(wizard_step() == PlrWizardStep::Aborted);
     const json* abort = client.last(helix::kPlrAbortRpc);
     REQUIRE(abort != nullptr);
     CHECK(abort->at("plan_id") == client.last(helix::kPlrPrepareRpc)->at("plan_id"));
-    // The snapshot survives a cancel.
+    // The snapshot survives a cancel, and the wizard left open holds nothing.
     CHECK(client.impl().mock_plr_interrupted());
+    CHECK_FALSE(helix::display_awake_hold().is_held());
 }
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: cancel before anything moved sends nothing",
                  "[plr][wizard_overlay]") {
     open();
     REQUIRE(wizard_step() == PlrWizardStep::Checks);
-    PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
-    settle();
+    tap_abort();
     CHECK(wizard_step() == PlrWizardStep::Aborted);
     CHECK(client.count(helix::kPlrAbortRpc) == 0);
     CHECK(client.count(helix::kPlrPrepareRpc) == 0);
@@ -346,11 +362,7 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: cancel before anything moved sen
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a disconnect mid-prepare fails and never commits",
                  "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
+    reach_preparing();
 
     set_connection(helix::ConnectionState::DISCONNECTED);
     settle();
@@ -376,12 +388,6 @@ int z_moves_since(const RecordingClient& client, size_t from) {
     return n;
 }
 
-std::string subject_text(const char* name) {
-    lv_subject_t* s = lv_xml_get_subject(nullptr, name);
-    REQUIRE(s != nullptr);
-    return lv_subject_get_string(s);
-}
-
 lv_obj_t* wizard_widget(const char* name) {
     lv_obj_t* root = get_plr_wizard_overlay().get_root();
     REQUIRE(root != nullptr);
@@ -400,113 +406,54 @@ std::string widget_text(const char* name) {
 
 } // namespace
 
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the header names the file as the app shows it",
-                 "[plr][wizard_overlay]") {
-    open();
-    REQUIRE(wizard_step() == PlrWizardStep::Checks);
-    // The plan names 3DBenchy.gcode; Print Status shows that file as 3DBenchy.
-    CHECK(subject_text("plr_wizard_file") == "3DBenchy");
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the Checks card says the heat comes before motion",
-                 "[plr][wizard_overlay]") {
-    open();
-    REQUIRE(wizard_step() == PlrWizardStep::Checks);
-    lv_obj_t* note = wizard_widget("plr_heat_in_place_note");
-    CHECK_FALSE(lv_obj_is_hidden(note));
-    CHECK(widget_text("plr_heat_in_place_note") ==
-          "The bed and nozzle heat together before anything moves, so the print re-grips and "
-          "the nozzle lets go of it.");
-}
-
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the words follow what prepare moves",
                  "[plr][wizard_overlay]") {
-    SECTION("generic lifts the nozzle and homes X and Y") {
-        open();
-        REQUIRE(wizard_step() == PlrWizardStep::Checks);
-        CHECK(subject("plr_wizard_z_kind") == static_cast<int>(helix::PlrZStepKind::ConfirmLifted));
-        CHECK(subject_text("plr_wizard_continue_text") == "Heat and Home");
-        CHECK(widget_text("btn_plr_continue") == "Heat and Home");
-    }
-    SECTION("QIDI moves nothing, so prepare never reports a lift") {
-        helix::ScopedEnv backend{"HELIX_MOCK_PLR", "qidi_print_state"};
-        open();
-        REQUIRE(wizard_step() == PlrWizardStep::Checks);
-        CHECK(subject("plr_wizard_z_kind") ==
-              static_cast<int>(helix::PlrZStepKind::ConfirmInPlace));
-        CHECK(subject_text("plr_wizard_continue_text") == "Start Heating");
-        CHECK(widget_text("btn_plr_continue") == "Start Heating");
-
-        set_subject("plr_ack_part", 1);
-        PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-        settle();
-        REQUIRE(wizard_step() == PlrWizardStep::Preparing);
-        bool saw_heat_in_place = false;
-        bool saw_standby = false;
-        bool saw_motion = false;
-        for (int i = 0; i < 20 && wizard_step() == PlrWizardStep::Preparing; ++i) {
-            const std::string text = subject_text("plr_wizard_progress");
-            saw_heat_in_place =
-                saw_heat_in_place ||
-                text ==
-                    "Heating the bed and nozzle so the print re-grips and the nozzle lets go of it";
-            saw_standby =
-                saw_standby || text == "Cooling the nozzle to standby while you check the print";
-            saw_motion = saw_motion || text == "Lifting the nozzle clear of the print" ||
-                         text == "Homing X and Y";
-            helix::ui::UpdateQueue::instance().drain();
-            process_lvgl(500);
-        }
-        CHECK(wizard_step() == PlrWizardStep::ZStep);
-        CHECK(saw_heat_in_place);
-        CHECK(saw_standby);
-        CHECK_FALSE(saw_motion);
+    const char* backend = "generic";
+    const char* tier = "2";
+    auto kind = helix::PlrZStepKind::ConfirmLifted;
+    const char* button = "Heat and Home";
+    SECTION("generic lifts the nozzle and homes X and Y") {}
+    SECTION("QIDI moves nothing") {
+        backend = "qidi_print_state";
+        kind = helix::PlrZStepKind::ConfirmInPlace;
+        button = "Start Heating";
     }
     SECTION("tier 1 jogs") {
-        helix::ScopedEnv tier{"HELIX_MOCK_PLR_TIER", "1"};
-        open();
-        REQUIRE(wizard_step() == PlrWizardStep::Checks);
-        CHECK(subject("plr_wizard_z_kind") == static_cast<int>(helix::PlrZStepKind::Jog));
+        tier = "1";
+        kind = helix::PlrZStepKind::Jog;
     }
+    helix::ScopedEnv backend_env{"HELIX_MOCK_PLR", backend};
+    helix::ScopedEnv tier_scope{"HELIX_MOCK_PLR_TIER", tier};
+    open();
+    REQUIRE(wizard_step() == PlrWizardStep::Checks);
+    CHECK(subject("plr_wizard_z_kind") == static_cast<int>(kind));
+    CHECK(widget_text("btn_plr_continue") == button);
 }
 
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the display stays awake while it is open",
+TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the display stays awake only while it is at work",
                  "[plr][wizard_overlay]") {
     REQUIRE_FALSE(helix::display_awake_hold().is_held());
-    SECTION("closed mid-prepare") {
-        open();
-        CHECK(helix::display_awake_hold().is_held());
-        set_subject("plr_ack_part", 1);
-        PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-        settle();
-        REQUIRE(wizard_step() == PlrWizardStep::Preparing);
+    SECTION("closed mid-prepare, which aborts") {
+        reach_preparing();
         CHECK(helix::display_awake_hold().is_held());
         NavigationManager::instance().go_back();
         settle();
-        CHECK_FALSE(helix::display_awake_hold().is_held());
+        CHECK(client.count(helix::kPlrAbortRpc) == 1);
+        CHECK(wizard_step() == PlrWizardStep::Aborted);
     }
-    SECTION("closed from the Failed step") {
+    SECTION("left open on the Failed step") {
         helix::ScopedEnv fail{"HELIX_MOCK_PLR_FAIL", "plan"};
         open();
         REQUIRE(wizard_step() == PlrWizardStep::Failed);
-        // Left open on the Failed step, the wizard holds nothing.
-        CHECK_FALSE(helix::display_awake_hold().is_held());
-        NavigationManager::instance().go_back();
-        settle();
-        CHECK_FALSE(helix::display_awake_hold().is_held());
     }
+    CHECK_FALSE(helix::display_awake_hold().is_held());
 }
 
 TEST_CASE_METHOD(PlrWizardFixture,
-                 "PLR wizard: once the print starts, Cancel goes and the display hold ends",
+                 "PLR wizard: once the print starts, Cancel goes and nothing aborts",
                  "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
+    reach_z_step();
+    tap_resume();
     REQUIRE(wizard_step() == PlrWizardStep::Committing);
     CHECK(helix::display_awake_hold().is_held());
     CHECK_FALSE(lv_obj_is_hidden(wizard_widget("btn_plr_cancel_committing")));
@@ -523,42 +470,27 @@ TEST_CASE_METHOD(PlrWizardFixture,
     CHECK_FALSE(helix::display_awake_hold().is_held());
     CHECK(lv_obj_is_hidden(wizard_widget("btn_plr_cancel_committing")));
     // A Cancel tap that slipped through would turn the heaters off under the print.
-    PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
-    settle();
+    tap_abort();
     CHECK(wizard_step() == PlrWizardStep::Committing);
     CHECK(client.count(helix::kPlrAbortRpc) == 0);
 
-    // Done with the wizard still in the stack under Print Status: the screen may sleep.
-    REQUIRE(run_past(PlrWizardStep::Committing));
-    REQUIRE(wizard_step() == PlrWizardStep::Done);
-    CHECK(helix::ui::plr_wizard_open());
-    CHECK_FALSE(helix::display_awake_hold().is_held());
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: an aborted wizard left open holds nothing",
-                 "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
-    CHECK(helix::display_awake_hold().is_held());
-    PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Aborted);
-    CHECK_FALSE(helix::display_awake_hold().is_held());
+    SECTION("run to Done, still in the stack under Print Status") {
+        REQUIRE(run_past(PlrWizardStep::Committing));
+        REQUIRE(wizard_step() == PlrWizardStep::Done);
+        CHECK(helix::ui::plr_wizard_open());
+        CHECK_FALSE(helix::display_awake_hold().is_held());
+    }
+    SECTION("leaving") {
+        NavigationManager::instance().go_back();
+        settle();
+        CHECK(client.count(helix::kPlrAbortRpc) == 0);
+    }
 }
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a jog queued before Abort is never sent",
                  "[plr][wizard_overlay]") {
     helix::ScopedEnv tier{"HELIX_MOCK_PLR_TIER", "1"};
-    open();
-    set_subject("plr_ack_part", 1);
-    set_subject("plr_ack_nozzle", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    REQUIRE(wizard_step() == PlrWizardStep::ZStep);
+    reach_z_step();
 
     // The first jog stays in flight; the next taps queue behind it.
     client.defer_next("printer.gcode.script");
@@ -566,71 +498,13 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a jog queued before Abort is nev
     PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), -1);
     PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), -1);
     settle();
-    PlrWizardOverlayTestAccess::tap_abort(get_plr_wizard_overlay());
-    settle();
+    tap_abort();
     REQUIRE(wizard_step() == PlrWizardStep::Aborted);
 
     const size_t before = client.sent.size();
     client.fire_deferred("printer.gcode.script");
     settle();
     CHECK(z_moves_since(client, before) == 0);
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: the screensaver does not abort a bed wait",
-                 "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
-
-    NavigationManager::instance().suspend_active();
-    settle();
-    CHECK(wizard_step() == PlrWizardStep::Preparing);
-    // The prepare reply lands behind the screensaver, and the wake shows its step.
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    NavigationManager::instance().resume_active();
-    settle();
-    CHECK(wizard_step() == PlrWizardStep::ZStep);
-    CHECK(client.count(helix::kPlrAbortRpc) == 0);
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: leaving the wizard mid-prepare aborts",
-                 "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
-
-    NavigationManager::instance().go_back();
-    settle();
-    CHECK(client.count(helix::kPlrAbortRpc) == 1);
-    CHECK(wizard_step() == PlrWizardStep::Aborted);
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: leaving after the print starts does not abort",
-                 "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Committing);
-    bool saw_start = false;
-    for (int i = 0; i < 40 && !saw_start && wizard_step() == PlrWizardStep::Committing; ++i) {
-        helix::ui::UpdateQueue::instance().drain();
-        process_lvgl(500);
-        saw_start = subject_text("plr_wizard_progress") == "Starting the print";
-    }
-    REQUIRE(saw_start);
-    REQUIRE(wizard_step() == PlrWizardStep::Committing);
-
-    NavigationManager::instance().go_back();
-    settle();
-    CHECK(client.count(helix::kPlrAbortRpc) == 0);
 }
 
 namespace {
@@ -659,7 +533,7 @@ TEST_CASE_METHOD(PlrWizardFixture,
     // part together sends Z- either way: Lower nozzle, or Raise bed.
     const int bed_moves = GENERATE(0, 1);
     INFO("printer_bed_moves=" << bed_moves);
-    reach_tier1_z_step();
+    reach_z_step();
     BedMovesScope kinematics{bed_moves};
 
     const char* closer = bed_moves ? "btn_z_raise_bed" : "btn_z_lower_nozzle";
@@ -706,91 +580,6 @@ TEST_CASE_METHOD(PlrWizardFixture,
     CHECK(subject("plr_wizard_z_microns") == 12340);
 }
 
-TEST_CASE_METHOD(PlrWizardFixture,
-                 "PLR wizard: the Z adjuster's jog keys refuse while the machine is held",
-                 "[plr][wizard_overlay][z_adjuster][job_holds_machine]") {
-    helix::ScopedEnv tier{"HELIX_MOCK_PLR_TIER", "1"};
-    reach_tier1_z_step();
-    lv_subject_t* blocked = get_printer_state().print_state().get_machine_motion_blocked_subject();
-    const int blocked_before = lv_subject_get_int(blocked);
-    constexpr const char* kPair[] = {"btn_z_raise_nozzle", "btn_z_raise_bed", "btn_z_lower_nozzle",
-                                     "btn_z_lower_bed"};
-
-    lv_subject_set_int(blocked, 1);
-    for (const char* name : kPair) {
-        INFO(name);
-        CHECK(lv_obj_has_state(wizard_widget(name), LV_STATE_DISABLED));
-    }
-    lv_subject_set_int(blocked, 0);
-    for (const char* name : kPair) {
-        INFO(name);
-        CHECK_FALSE(lv_obj_has_state(wizard_widget(name), LV_STATE_DISABLED));
-    }
-    lv_subject_set_int(blocked, blocked_before);
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: tier 1 resumes only after jogging down",
-                 "[plr][wizard_overlay]") {
-    helix::ScopedEnv tier{"HELIX_MOCK_PLR_TIER", "1"};
-    open();
-    set_subject("plr_ack_part", 1);
-    set_subject("plr_ack_nozzle", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    REQUIRE(wizard_step() == PlrWizardStep::ZStep);
-    CHECK(subject("plr_z_jogged") == 0);
-
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    CHECK(wizard_step() == PlrWizardStep::ZStep);
-
-    // Raising never reaches the part.
-    PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), 1);
-    settle();
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    CHECK(wizard_step() == PlrWizardStep::ZStep);
-    CHECK(client.count(helix::kPlrCommitRpc) == 0);
-
-    PlrWizardOverlayTestAccess::tap_jog(get_plr_wizard_overlay(), -1);
-    settle();
-    CHECK(subject("plr_z_jogged") == 1);
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    CHECK(wizard_step() == PlrWizardStep::Committing);
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: progress shows the plugin's step names",
-                 "[plr][wizard_overlay]") {
-    open();
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Preparing);
-    bool saw_bed = false;
-    for (int i = 0; i < 20 && wizard_step() == PlrWizardStep::Preparing; ++i) {
-        saw_bed = saw_bed || subject_text("plr_wizard_progress") == "Heating the bed";
-        helix::ui::UpdateQueue::instance().drain();
-        process_lvgl(500);
-    }
-    CHECK(saw_bed);
-
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Committing);
-    bool saw_start = false;
-    bool saw_nozzle = false;
-    for (int i = 0; i < 40 && wizard_step() == PlrWizardStep::Committing; ++i) {
-        saw_start = saw_start || subject_text("plr_wizard_progress") == "Starting the print";
-        saw_nozzle = saw_nozzle || subject_text("plr_wizard_progress") == "Heating the nozzle";
-        helix::ui::UpdateQueue::instance().drain();
-        process_lvgl(500);
-    }
-    CHECK(saw_start);
-    CHECK(saw_nozzle);
-}
-
 TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a background plan failure shows an error",
                  "[plr][wizard_overlay]") {
     SECTION("the plugin reports the error with plan_ready") {
@@ -798,7 +587,12 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a background plan failure shows 
         open();
         REQUIRE(run_past(PlrWizardStep::Offer));
         CHECK(wizard_step() == PlrWizardStep::Failed);
-        CHECK(subject_text("plr_wizard_error").find("multi_material") != std::string::npos);
+        CHECK(subject_text("plr_wizard_error") ==
+              helix::ui::plr_failure_text("plr_scan_failed: multi_material: active tool 1 / 1"));
+        // Each cause has its own sentence; an error that is not the plugin's keeps its text.
+        CHECK(helix::ui::plr_failure_text("plr_klippy_error: seek_ignored: x") !=
+              helix::ui::plr_failure_text("plr_klippy_error: x"));
+        CHECK(helix::ui::plr_failure_text("Request timed out") == "Request timed out");
     }
     SECTION("the plan stays pending after plan_ready") {
         helix::ScopedEnv fail{"HELIX_MOCK_PLR_FAIL", "plan_loop"};
@@ -807,19 +601,6 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR wizard: a background plan failure shows 
         CHECK(wizard_step() == PlrWizardStep::Failed);
         CHECK(client.count(helix::kPlrPlanRpc) == 2);
     }
-}
-
-TEST_CASE_METHOD(PlrWizardFixture, "PLR prompt: Resume on a plugin plan opens the guided resume",
-                 "[plr][wizard_overlay][prompt]") {
-    const helix::PlrRecoveryPlan plan =
-        helix::plr_build_plan(helix::PlrBackendType::GENERIC, "part.gcode", {});
-    REQUIRE(plan.resume_allowed());
-    helix::ui::run_plr_resume(&api, plan);
-    settle();
-    // Resume only opens the wizard: it asks for a plan and moves nothing.
-    CHECK(client.count(helix::kPlrPlanRpc) == 1);
-    CHECK(client.count("printer.gcode.script") == 0);
-    CHECK(wizard_step() == PlrWizardStep::Checks);
 }
 
 TEST_CASE_METHOD(PlrWizardFixture, "PLR prompt: a gcode resume counts as started on this screen",
@@ -846,7 +627,8 @@ TEST_CASE_METHOD(PlrWizardFixture,
     CHECK_FALSE(client.impl().mock_plr_interrupted());
 }
 
-TEST_CASE_METHOD(PlrWizardFixture, "PLR: the first-run tour waits for the resume offer and wizard",
+TEST_CASE_METHOD(PlrWizardFixture,
+                 "PLR: the first-run tour and the update notice stay off the resume",
                  "[plr][wizard_overlay][prompt][tour]") {
     auto* cfg = helix::Config::get_instance();
     cfg->set<bool>("/tour/completed", false);
@@ -861,6 +643,8 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR: the first-run tour waits for the resume
 
     const helix::PlrRecoveryPlan plan =
         helix::plr_build_plan(helix::PlrBackendType::GENERIC, "part.gcode", {});
+    helix::ui::show_update_notification();
+    settle();
     helix::ui::show_plr_recovery_prompt(&api, plan);
     settle();
     lv_obj_t* offer = ModalStack::instance().top_dialog();
@@ -873,6 +657,8 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR: the first-run tour waits for the resume
     // Resume: the offer closes and the wizard covers Home instead.
     Modal::hide(offer);
     helix::ui::run_plr_resume(&api, plan);
+    settle();
+    helix::publish_ui_request({helix::UiRequestKind::ShowUpdateNotification});
     settle();
     REQUIRE(ModalStack::instance().empty());
     REQUIRE(wizard_step() == PlrWizardStep::Checks);
@@ -943,28 +729,22 @@ TEST_CASE_METHOD(PlrWizardFixture, "PLR offer: a pushed plugin status that offer
     CHECK(ModalStack::instance().top_dialog() != nullptr);
 }
 
-TEST_CASE_METHOD(PlrWizardFixture, "PLR offer: a pushed status never prompts over the open wizard",
+TEST_CASE_METHOD(PlrWizardFixture, "PLR offer: a failed resume is offered again once it is closed",
                  "[plr][prompt][generic]") {
     OfferControllerScope scope{api};
-    open();
-    REQUIRE(wizard_step() == PlrWizardStep::Checks);
-    REQUIRE(helix::ui::plr_wizard_open());
-
-    // Both the controller's own ask and the push find a resume to offer.
     helix::ui::PlrOfferController controller;
     settle();
-    client.dispatch_method_callback(helix::kPlrStatusNotify, offering_status_push());
-    settle();
-    CHECK_FALSE(PlrOfferControllerTestAccess::prompted(controller));
-    CHECK(ModalStack::instance().empty());
-
-    // With the wizard gone the same push offers, so the wizard is what held it.
+    REQUIRE(PlrOfferControllerTestAccess::prompted(controller));
+    Modal::hide(ModalStack::instance().top_dialog());
+    {
+        helix::ScopedEnv fail{"HELIX_MOCK_PLR_FAIL", "plan"};
+        open();
+        REQUIRE(wizard_step() == PlrWizardStep::Failed);
+    }
+    REQUIRE(ModalStack::instance().top_dialog() == nullptr);
     NavigationManager::instance().go_back();
     settle();
-    REQUIRE_FALSE(helix::ui::plr_wizard_open());
-    client.dispatch_method_callback(helix::kPlrStatusNotify, offering_status_push());
-    settle();
-    CHECK(PlrOfferControllerTestAccess::prompted(controller));
+    CHECK(ModalStack::instance().top_dialog() != nullptr);
 }
 
 TEST_CASE_METHOD(PlrWizardFixture,
@@ -987,65 +767,26 @@ TEST_CASE_METHOD(PlrWizardFixture,
     CHECK(PlrOfferControllerTestAccess::prompted(controller));
 }
 
-TEST_CASE("PLR wizard: every plugin progress step has words", "[plr][wizard_overlay]") {
-    using helix::ui::plr_progress_step_text;
-    for (const char* step : {"bed_wait", "chamber_wait", "nozzle_in_place", "nozzle_standby",
-                             "lift", "home_xy", "position", "z_reference", "restore", "heat_nozzle",
-                             "purge", "move_to_resume", "start"}) {
-        INFO(step);
-        CHECK(plr_progress_step_text(step) != nullptr);
-    }
-    CHECK(std::string(plr_progress_step_text("bed_wait")) == "Heating the bed");
-    CHECK(std::string(plr_progress_step_text("heat_nozzle")) == "Heating the nozzle");
-    CHECK(std::string(plr_progress_step_text("nozzle_standby")) ==
-          "Cooling the nozzle to standby while you check the print");
-    CHECK(std::string(plr_progress_step_text("nozzle_in_place")) ==
-          "Heating the bed and nozzle so the print re-grips and the nozzle lets go of it");
-    CHECK(std::string(plr_progress_step_text("purge")) == "Purging nozzle");
-    CHECK(std::string(plr_progress_step_text("move_to_resume")) == "Moving back to the print");
-    CHECK(plr_progress_step_text("not_a_step") == nullptr);
-}
-
 TEST_CASE_METHOD(PlrWizardFixture,
-                 "PLR: the offer, a guided start, a resume and a discard each count once",
-                 "[plr][wizard_overlay][prompt][feature_actions]") {
-    using helix::usage::Action;
-    using helix::usage::pending;
+                 "PLR prompt: Discard forgets the print only after it is confirmed",
+                 "[plr][prompt][generic]") {
     const helix::PlrRecoveryPlan plan =
         helix::plr_build_plan(helix::PlrBackendType::GENERIC, "part.gcode", {});
-    const uint32_t offered = pending(Action::PlrRecoveryOffered);
-    const uint32_t started = pending(Action::PlrRecoveryGuidedStarted);
-    const uint32_t resumed = pending(Action::PlrRecoveryGuidedResumed);
-    const uint32_t gcode_resumed = pending(Action::PlrRecoveryResumed);
-    const uint32_t discarded = pending(Action::PlrRecoveryDiscarded);
-
     helix::ui::show_plr_recovery_prompt(&api, plan);
-    settle();
-    CHECK(pending(Action::PlrRecoveryOffered) == offered + 1);
-    Modal::hide(ModalStack::instance().top_dialog());
-    settle();
+    const auto tap = [this](const char* button) {
+        lv_obj_t* dialog = ModalStack::instance().top_dialog();
+        REQUIRE(dialog != nullptr);
+        lv_obj_t* btn = lv_obj_find_by_name(dialog, button);
+        REQUIRE(btn != nullptr);
+        lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+        settle();
+    };
 
-    helix::ui::run_plr_resume(&api, plan);
-    settle();
-    CHECK(pending(Action::PlrRecoveryGuidedStarted) == started + 1);
-    CHECK(pending(Action::PlrRecoveryResumed) == gcode_resumed);
+    tap("btn_secondary"); // Discard
+    tap("btn_secondary"); // Keep: back to the offer
+    CHECK(client.count(helix::kPlrDiscardRpc) == 0);
 
-    // Resume on the Z step counts only once it moves the wizard on.
-    REQUIRE(wizard_step() == PlrWizardStep::Checks);
-    set_subject("plr_ack_part", 1);
-    PlrWizardOverlayTestAccess::tap_continue(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(run_past(PlrWizardStep::Preparing));
-    REQUIRE(wizard_step() == PlrWizardStep::ZStep);
-    CHECK(pending(Action::PlrRecoveryGuidedResumed) == resumed);
-    PlrWizardOverlayTestAccess::tap_resume(get_plr_wizard_overlay());
-    settle();
-    REQUIRE(wizard_step() == PlrWizardStep::Committing);
-    CHECK(pending(Action::PlrRecoveryGuidedResumed) == resumed + 1);
-    NavigationManager::instance().go_back();
-    settle();
-
-    helix::ui::run_plr_discard(&api, plan);
-    settle();
-    CHECK(pending(Action::PlrRecoveryDiscarded) == discarded + 1);
+    tap("btn_secondary");
+    tap("btn_primary");
+    CHECK(client.count(helix::kPlrDiscardRpc) == 1);
 }

@@ -251,12 +251,14 @@ FBDEV_WHOLE_DISPLAY_LIB = -Wl,--whole-archive $(DISPLAY_LIB_FBDEV) -Wl,--no-whol
 
 $(FBDEV_TARGET): $(APP_C_OBJS) $(FBDEV_APP_OBJS) $(FBDEV_GLES_VARIANT_OBJS) $(FBDEV_CRASH_OBJ) \
                  $(FBDEV_LVGL_OBJS) $(HELIX_XML_OBJS) $(THORVG_OBJS) $(SPDLOG_OBJS) $(LV_MARKDOWN_OBJS) \
-                 $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(REMOTE_LINENOISE_OBJ) \
+                 $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(PQ_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(REMOTE_LINENOISE_OBJ) \
                  $(APP_DNS_RESOLV_OBJ) $(DISPLAY_LIB_FBDEV) $(WPA_DEPS) \
                  | $(TARGET)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD/fbdev]$(RESET) $@"
-	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(filter-out %.a,$^) $(FBDEV_WHOLE_DISPLAY_LIB),$(FBDEV_LDFLAGS)) || { \
+	@# A response file, as for $(TARGET) (mk/rules.mk).
+	$(file >$(OBJ_DIR)/$(notdir $@)-fbdev.objs,$(filter-out %.a,$^))
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) @$(OBJ_DIR)/$(notdir $@)-fbdev.objs $(FBDEV_WHOLE_DISPLAY_LIB),$(FBDEV_LDFLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Fbdev linking failed!$(RESET)"; \
 		exit 1; \
 	}

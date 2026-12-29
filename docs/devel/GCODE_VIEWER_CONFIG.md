@@ -28,6 +28,20 @@ degrades to 2D rather than reaching anything.
 `HELIX_GCODE_MODE=3D|2D` overrides for one run. `3D` on a build without a 3D
 renderer falls back to 2D and says so in the log.
 
+### The K1 series shows only the thumbnail during a print
+
+`board::Info::preview_waits_for_print` marks a board whose previews wait for the print to
+end. `preview_waits_for_print()` (`include/gcode_preview_setup.h`) is the one reader:
+`preview_viewer_enabled()` and the preview gate both ask it, so nothing is downloaded,
+indexed or drawn, and a preview loaded or loading as the print starts is dropped. It holds
+in every render mode, an explicit 2D or 3D choice included.
+
+Measured on a K1C (X2000E), printer idle: double-precision multiplies return wrong results
+now and then, about 20 in 640,000 runs of 12,000 multiplies, and about 21,000 while
+`GCodeParser` runs on the other core. Creality's stock step generator, run without a
+printer beside that parser, computed wrong steps in 10 of 10 runs, and one stopped with
+Klipper's "Invalid sequence". Integer and single-precision math were never wrong.
+
 ### Auto drops to the thumbnail when a preview would cost too much
 
 In Auto, and only there, a streamed preview also has to be affordable in CPU on
@@ -36,7 +50,7 @@ cores. The projected cost is one index scan of the file plus a ghost pass of
 about the same size (`include/gcode_preview_cost.h`), against a budget of 15
 CPU-seconds with the printer idle and 5 while a print runs. Over budget, the
 slicer thumbnail is shown instead, silently: no toast, a single info line in the
-log. An explicit 2D or 3D choice is the user's and is never overridden.
+log. This limit never overrides an explicit 2D or 3D choice.
 
 The projection needs this board's index-scan speed, in MB of G-code per CPU
 second. It is learned from the first idle scan and stored at
@@ -148,13 +162,15 @@ noise, and `free()` does not lower it without `malloc_trim`.
 `helix-screen bench-gcode <file> [width height]` times what a streamed preview of
 that file costs here, without the UI: the layer index scan, the renderer's own
 ghost pass (fit, sampling, parse and raster) on a canvas of that size (default
-320x240, about a CC1's print-status preview), and single mid-file layer parses.
-It prints wall and CPU time for each. It reads no config and takes no lock, so it
+320x240, about a CC1's print-status preview), single mid-file layer parses, and
+the printed layers drawn one at a time as a print adds them (`step`: main-thread
+CPU per layer change, drawing and shading only, no parsing). It prints wall and CPU time for each. It reads no config and takes no lock, so it
 runs beside a live instance; keep the file on real storage, since `/tmp` is RAM
 on most boards. `HELIX_BENCH_REPEAT=N` repeats the ghost pass, cold each time,
 so a profiler can catch it; `HELIX_BENCH_VERBOSE=1` adds the renderer's debug
 lines (fit, sampled layer count); `HELIX_BENCH_GHOST_PNG=<path>` writes the ghost
-as the print-status screen blends it, for comparing sampling changes by eye.
+as the print-status screen blends it, for comparing sampling changes by eye;
+`HELIX_BENCH_SOLID_PNG=<path>` writes the finished printed layers, alpha included.
 
 ## Example
 

@@ -24,7 +24,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <sstream>
 #include <string_view>
@@ -117,16 +119,18 @@ WiFiError WifiBackendNetworkManager::start() {
     // Compute 5GHz support once (blocking here is fine — only happens at startup)
     if (!supports_5ghz_resolved_) {
         try {
-            std::string props = exec_nmcli("-t -f WIFI-PROPERTIES device show " + wifi_interface_);
-            supports_5ghz_cached_ = wifi_parse_nm_wifi_properties_has_5ghz(props);
-
+            const std::string props =
+                exec_nmcli("-t -f WIFI-PROPERTIES device show " + wifi_interface_);
             // Fallback: try iw if nmcli didn't give us a clear answer
-            if (!supports_5ghz_cached_) {
-                int iw_exit = -1;
-                const std::string iw_output =
-                    helix::run_capture("iw phy phy0 info 2>/dev/null", iw_exit);
-                supports_5ghz_cached_ = wifi_parse_iw_phy_has_5ghz(iw_output);
+            int iw_exit = -1;
+            std::string iw_output;
+            if (!wifi_parse_nm_wifi_properties_has_5ghz(props)) {
+                iw_output = helix::run_capture("iw phy phy0 info 2>/dev/null", iw_exit);
             }
+            const helix::wifi::RadioBands bands =
+                helix::wifi::radio_bands(props, iw_exit, iw_output);
+            supports_5ghz_cached_ = bands.supports_5ghz;
+            known_24ghz_only_ = bands.known_24ghz_only;
         } catch (const std::exception& e) {
             spdlog::warn("[WifiBackend] NM: Error detecting 5GHz support: {}", e.what());
             // Keep cached = false (safe default)
@@ -417,7 +421,7 @@ void WifiBackendNetworkManager::scan_thread_func() {
         return;
     }
 
-    auto networks = parse_scan_output(output);
+    auto networks = read_scan(output);
     const auto saved = saved_ssids();
     for (auto& net : networks) {
         net.saved = std::find(saved.begin(), saved.end(), net.ssid) != saved.end();
@@ -434,6 +438,24 @@ void WifiBackendNetworkManager::scan_thread_func() {
 
     if (scan_active_) {
         fire_event("SCAN_COMPLETE");
+    }
+}
+
+std::vector<WiFiNetwork> WifiBackendNetworkManager::read_scan(const std::string& output) {
+    auto networks = parse_scan_output(output);
+    note_scanned_bands(networks);
+    return networks;
+}
+
+void WifiBackendNetworkManager::note_scanned_bands(const std::vector<WiFiNetwork>& networks) {
+    // A 5 GHz network in the scan proves the radio receives the band,
+    // whatever WIFI-PROPERTIES said at start.
+    if (!supports_5ghz_cached_ &&
+        std::any_of(networks.begin(), networks.end(),
+                    [](const WiFiNetwork& net) { return (net.band_mask & WIFI_BAND_5GHZ) != 0; })) {
+        supports_5ghz_cached_ = true;
+        known_24ghz_only_ = false;
+        spdlog::debug("[WifiBackend] NM: 5GHz support detected from scan results");
     }
 }
 
@@ -505,6 +527,18 @@ std::vector<std::string> WifiBackendNetworkManager::saved_ssids() {
     // Deleted profiles drop out of the cache with the list.
     profile_ssids_ = std::move(current);
     return ssids;
+}
+
+std::vector<std::string> WifiBackendNetworkManager::saved_profile_uuids(const std::string& ssid) {
+    saved_ssids(); // refreshes profile_ssids_
+    std::lock_guard<std::mutex> lock(saved_profiles_mutex_);
+    std::vector<std::string> uuids;
+    for (const auto& [uuid, profile_ssid] : profile_ssids_) {
+        if (profile_ssid == ssid) {
+            uuids.push_back(uuid);
+        }
+    }
+    return uuids;
 }
 
 // Parsing
@@ -618,6 +652,11 @@ std::vector<WiFiNetwork> WifiBackendNetworkManager::parse_scan_output(const std:
         }
 
         networks.emplace_back(ssid, signal, is_secured, security_type, freq_mhz);
+        // nmcli lists every key management a BSS offers ("WPA2 WPA3" for a
+        // transition network), so WPA3 with no WPA1/WPA2 beside it is WPA3-only.
+        networks.back().wpa3_only = security.find("WPA3") != std::string::npos &&
+                                    security.find("WPA2") == std::string::npos &&
+                                    security.find("WPA1") == std::string::npos;
     }
 
     // Collapse per-BSS rows into one per SSID, keeping the union of their bands
@@ -741,7 +780,8 @@ WiFiError WifiBackendNetworkManager::start_connect(const std::string& clean_ssid
 std::vector<std::string> WifiBackendNetworkManager::connect_argv(const std::string& ssid,
                                                                  const std::string& password,
                                                                  bool is_hidden,
-                                                                 const std::string& iface) {
+                                                                 const std::string& iface,
+                                                                 const std::string& profile_name) {
     std::vector<std::string> argv = {"device", "wifi", "connect", ssid};
     if (!password.empty()) {
         argv.push_back("password");
@@ -751,6 +791,10 @@ std::vector<std::string> WifiBackendNetworkManager::connect_argv(const std::stri
         argv.push_back("hidden");
         argv.push_back("yes");
     }
+    if (!profile_name.empty()) {
+        argv.push_back("name");
+        argv.push_back(profile_name);
+    }
     argv.push_back("ifname");
     argv.push_back(iface);
     return argv;
@@ -758,66 +802,40 @@ std::vector<std::string> WifiBackendNetworkManager::connect_argv(const std::stri
 
 WifiBackendNetworkManager::ConnectAttempt
 WifiBackendNetworkManager::try_nmcli_connect(const std::string& ssid, const std::string& password,
-                                             bool is_hidden) {
+                                             bool is_hidden, const std::string& profile_name,
+                                             std::chrono::milliseconds timeout) {
+    return run_nmcli(connect_argv(ssid, password, is_hidden, wifi_interface_, profile_name),
+                     timeout);
+}
+
+WifiBackendNetworkManager::ConnectAttempt
+WifiBackendNetworkManager::run_nmcli(const std::vector<std::string>& args,
+                                     std::chrono::milliseconds timeout, bool cancellable) {
     ConnectAttempt result;
 
-    // SECURITY: fork/exec (no shell) so SSID/password can't be interpreted by sh.
-    // Capture child's stderr via pipe so the caller can distinguish failure modes
+    // SECURITY: argv, no shell, so SSID/password can't be interpreted by sh.
+    // stderr is captured so the caller can distinguish failure modes
     // (polkit denial, stale-profile key-mgmt error, etc.).
+    std::vector<std::string> argv = {"nmcli"};
+    argv.insert(argv.end(), args.begin(), args.end());
 
-    // Built before fork(): the child of a multithreaded process must not
-    // allocate between fork and exec, so it inherits ready-to-use pointers.
-    std::vector<std::string> args = connect_argv(ssid, password, is_hidden, wifi_interface_);
-    std::vector<char*> exec_args;
-    exec_args.reserve(args.size() + 2);
-    exec_args.push_back(const_cast<char*>("nmcli"));
-    for (const std::string& arg : args) {
-        exec_args.push_back(const_cast<char*>(arg.c_str()));
-    }
-    exec_args.push_back(nullptr);
-
-    int stderr_pipe[2];
-    if (pipe(stderr_pipe) < 0) {
-        spdlog::error("[WifiBackend] NM: pipe() failed: {}", strerror(errno));
+    helix::CaptureOptions options;
+    options.capture_stdout = false;
+    options.capture_stderr = true;
+    options.poll_interval = std::chrono::milliseconds(100);
+    options.keep_waiting = [this, cancellable] { return !cancellable || connect_active_.load(); };
+    const helix::ChildCapture nmcli = helix::run_child_capture(argv, timeout, options);
+    if (!nmcli.started) {
+        spdlog::error("[WifiBackend] NM: could not start nmcli: {}", strerror(nmcli.start_errno));
         return result; // exit_code stays -1
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        spdlog::error("[WifiBackend] NM: Fork failed: {}", strerror(errno));
-        close(stderr_pipe[0]);
-        close(stderr_pipe[1]);
-        return result;
-    }
-
-    if (pid == 0) {
-        // Child: stderr → pipe, exec nmcli with no shell interpretation
-        close(stderr_pipe[0]);
-        dup2(stderr_pipe[1], STDERR_FILENO);
-        close(stderr_pipe[1]);
-
-        execvp("nmcli", exec_args.data());
-        _exit(127); // exec failed
-    }
-
-    close(stderr_pipe[1]);
-
-    constexpr auto kConnectTimeout = std::chrono::seconds(30);
-    constexpr auto kPollInterval = std::chrono::milliseconds(100);
-    constexpr auto kTermGrace = std::chrono::milliseconds(500);
-
-    const helix::ChildWaitResult wait = helix::terminate_and_reap(
-        pid, std::chrono::steady_clock::now() + kConnectTimeout, kTermGrace, kPollInterval,
-        [this] { return connect_active_.load(); });
-
-    switch (wait.outcome) {
+    switch (nmcli.wait.outcome) {
     case helix::ChildWaitOutcome::Cancelled:
-        close(stderr_pipe[0]);
         spdlog::debug("[WifiBackend] NM: Connect cancelled");
         return result; // caller will see !connect_active_ and bail
     case helix::ChildWaitOutcome::WaitFailed:
-        spdlog::error("[WifiBackend] NM: waitpid error: {}", strerror(wait.wait_errno));
-        close(stderr_pipe[0]);
+        spdlog::error("[WifiBackend] NM: waitpid error: {}", strerror(nmcli.wait.wait_errno));
         return result;
     case helix::ChildWaitOutcome::TimedOut:
         result.timed_out = true;
@@ -826,43 +844,154 @@ WifiBackendNetworkManager::try_nmcli_connect(const std::string& ssid, const std:
         break;
     }
 
-    char buf[512];
-    ssize_t n;
-    while ((n = read(stderr_pipe[0], buf, sizeof(buf) - 1)) > 0) {
-        buf[n] = '\0';
-        result.stderr_out += buf;
-    }
-    close(stderr_pipe[0]);
-
-    result.exit_code = wait.exit_code();
+    result.stderr_out = nmcli.output;
+    result.exit_code = nmcli.wait.exit_code();
     return result;
 }
 
-bool WifiBackendNetworkManager::delete_connection_profile(const std::string& profile_id) {
-    // SECURITY: fork/exec so profile_id (SSID-derived) can't be shell-interpreted.
-    pid_t pid = fork();
-    if (pid < 0) {
-        spdlog::warn("[WifiBackend] NM: delete profile fork failed: {}", strerror(errno));
-        return false;
+std::optional<WifiBackendNetworkManager::SavedKey>
+WifiBackendNetworkManager::updatable_profile(const std::vector<std::string>& uuids) {
+    if (uuids.empty()) {
+        return std::nullopt;
     }
-    if (pid == 0) {
-        // Suppress stdout/stderr — we only care about exit code
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+    const NmcliResult active = exec_nmcli_full("-t -f UUID,DEVICE connection show --active");
+    if (active.exit_code != 0) {
+        return std::nullopt;
+    }
+    auto active_on = parse_terse_fields(active.stdout_output);
+    // The profile this radio has up is the one in use, so it goes first.
+    std::vector<std::string> ordered = uuids;
+    std::stable_partition(ordered.begin(), ordered.end(), [&](const std::string& uuid) {
+        return active_on[uuid] == wifi_interface_;
+    });
+    for (const auto& uuid : ordered) {
+        if (!active_on[uuid].empty() && active_on[uuid] != wifi_interface_) {
+            continue; // up on another radio
         }
-        execlp("nmcli", "nmcli", "connection", "delete", "id", profile_id.c_str(), nullptr);
-        _exit(127);
+        const std::string show = " connection show uuid " + uuid;
+        auto fields =
+            parse_terse_fields(exec_nmcli(std::string("-t -f ") + kProfileSettingFields + show));
+        const std::string key_mgmt = fields["802-11-wireless-security.key-mgmt"];
+        const std::string mode = fields["802-11-wireless.mode"];
+        const std::string bound = fields["connection.interface-name"];
+        // A client profile of this radio with a personal key stored in it.
+        if ((key_mgmt != "wpa-psk" && key_mgmt != "sae") ||
+            fields["802-11-wireless-security.psk-flags"] != "0" ||
+            (!mode.empty() && mode != "infrastructure") ||
+            (!bound.empty() && bound != wifi_interface_)) {
+            continue;
+        }
+        // A key that cannot be read cannot be put back, so it is not replaced.
+        NmcliResult key = exec_nmcli_full("-e no -s -g 802-11-wireless-security.psk" + show);
+        if (!key.stdout_output.empty() && key.stdout_output.back() == '\n') {
+            key.stdout_output.pop_back();
+        }
+        if (key.exit_code == 0 && !key.stdout_output.empty()) {
+            return SavedKey{uuid, key.stdout_output};
+        }
     }
+    return std::nullopt;
+}
 
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        return false;
+WifiBackendNetworkManager::ConnectAttempt
+WifiBackendNetworkManager::set_profile_key(const std::string& uuid, const std::string& psk,
+                                           bool temporary) {
+    std::vector<std::string> args = {
+        "connection", "modify", "uuid", uuid, "802-11-wireless-security.psk", psk};
+    if (temporary) {
+        args.insert(args.begin() + 2, "--temporary");
     }
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return code == 0;
+    // A write to disk finishes even when the join is canceled.
+    return run_nmcli(args, std::chrono::seconds(10), /*cancellable=*/temporary);
+}
+
+bool WifiBackendNetworkManager::past_association(const std::string& uuid) {
+    const NmcliResult device = exec_nmcli_full("-t -f GENERAL device show " + wifi_interface_);
+    const NmcliResult active = exec_nmcli_full("-t -f UUID,DEVICE connection show --active");
+    const int state =
+        std::atoi(parse_terse_fields(device.stdout_output)["GENERAL.STATE"].c_str()); // "70 (...)"
+    if (device.exit_code != 0 || active.exit_code != 0 || state == 0) {
+        return true;
+    }
+    // 70 to 100 is getting an address up to activated; above that is teardown.
+    return state >= 70 && state <= 100 &&
+           parse_terse_fields(active.stdout_output)[uuid] == wifi_interface_;
+}
+
+bool WifiBackendNetworkManager::delete_connection_profile(const char* selector,
+                                                          const std::string& value) {
+    // SECURITY: argv, so profile_id (SSID-derived) can't be shell-interpreted.
+    helix::CaptureOptions options;
+    options.capture_stdout = false;
+    const helix::ChildCapture nmcli = helix::run_child_capture(
+        {"nmcli", "connection", "delete", selector, value}, helix::kNoChildTimeout, options);
+    return nmcli.exit_code() == 0;
+}
+
+WifiBackendNetworkManager::JoinCheck
+WifiBackendNetworkManager::join_held(const std::string& ssid,
+                                     std::chrono::steady_clock::time_point deadline) {
+    deadline = std::min(deadline, std::chrono::steady_clock::now() + join_settle_time_);
+    auto on_network = [this, &ssid](const ConnectionStatus& status) {
+        if (!status.connected) {
+            return false;
+        }
+        if (status.ssid == ssid) {
+            return true;
+        }
+        // A hidden network can be listed without its SSID, leaving the
+        // profile's name in the status, so ask whose profile is up.
+        const auto active =
+            parse_terse_fields(exec_nmcli("-t -f UUID,DEVICE connection show --active"));
+        for (const auto& uuid : saved_profile_uuids(ssid)) {
+            const auto it = active.find(uuid);
+            if (it != active.end() && it->second == wifi_interface_) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    JoinWatch watch{deadline, join_confirm_span_};
+    while (connect_active_) {
+        std::optional<bool> reading;
+        if (const auto status = poll_status_now()) {
+            reading = on_network(*status);
+        }
+        if (const auto answer = watch.take(reading, std::chrono::steady_clock::now())) {
+            return *answer;
+        }
+        // In slices, so a cancel or shutdown does not wait out the span.
+        while (connect_active_ && std::chrono::steady_clock::now() < watch.next) {
+            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                watch.next - std::chrono::steady_clock::now(), std::chrono::milliseconds(100)));
+        }
+    }
+    return JoinCheck::UNCONFIRMED; // Canceled: the caller drops the answer.
+}
+
+std::optional<WifiBackendNetworkManager::JoinCheck>
+WifiBackendNetworkManager::JoinWatch::take(std::optional<bool> on_network,
+                                           std::chrono::steady_clock::time_point now) {
+    if (on_network) {
+        state_read = true;
+        if (!*on_network) {
+            good_since.reset();
+        } else if (!good_since) {
+            good_since = now;
+        } else if (now - *good_since >= confirm_span) {
+            return JoinCheck::HELD;
+        }
+    }
+    next = good_since ? *good_since + confirm_span : now;
+    // A reading that was not good is never followed by another at once.
+    if (!on_network.value_or(false)) {
+        next = std::max(next, now + std::chrono::milliseconds(250));
+    }
+    if (now >= deadline || (good_since && next > deadline)) {
+        return good_since || !state_read ? JoinCheck::UNCONFIRMED : JoinCheck::NOT_HELD;
+    }
+    return std::nullopt;
 }
 
 void WifiBackendNetworkManager::connect_thread_func(std::string ssid, std::string password,
@@ -876,41 +1005,136 @@ void WifiBackendNetworkManager::connect_thread_func(std::string ssid, std::strin
         }
     } in_flight{connect_in_flight_};
 
-    ConnectAttempt attempt = try_nmcli_connect(ssid, password, is_hidden);
+    const auto join_start = std::chrono::steady_clock::now();
+    // Read before the join: nmcli saves a profile for a network it has never
+    // joined even when that join fails.
+    const std::vector<std::string> old_profiles =
+        (saved_join || password.empty()) ? std::vector<std::string>{} : saved_profile_uuids(ssid);
+    // The last moment to check a join and still answer inside the manager's 45 s.
+    const auto confirm_deadline = join_start + std::chrono::seconds(43);
+
+    // A saved profile gets the typed key alone and is brought up, so the rest
+    // of it stays. nmcli 1.50 to 1.54 cannot do this in `device wifi connect`:
+    // it replaces the whole security setting and NetworkManager refuses it.
+    // The typed key goes to memory only until it is known to work, so a power
+    // cut or an exit mid-join leaves the old one on disk.
+    ConnectAttempt attempt;
+    bool updated = false;
+    const std::optional<SavedKey> saved = updatable_profile(old_profiles);
+    if (saved && connect_active_) {
+        updated = set_profile_key(saved->uuid, password, /*temporary=*/true).exit_code == 0;
+        bool keep = false;
+        if (updated && connect_active_) {
+            attempt =
+                run_nmcli({"connection", "up", "uuid", saved->uuid, "ifname", wifi_interface_},
+                          std::chrono::seconds(30));
+            keep = attempt.exit_code == 0 && !attempt.timed_out;
+            // A slow DHCP or a cancel can end nmcli after the key was accepted.
+            if (!keep && (attempt.timed_out || !connect_active_)) {
+                keep = past_association(saved->uuid);
+            }
+            if (keep && attempt.timed_out && join_held(ssid, confirm_deadline) == JoinCheck::HELD) {
+                attempt = ConnectAttempt{0, false, ""};
+            }
+        }
+        if (set_profile_key(saved->uuid, keep ? password : saved->psk, /*temporary=*/false)
+                .exit_code != 0) {
+            spdlog::warn("[WifiBackend] NM: Could not save the key for '{}'",
+                         helix::redact::ssid(ssid));
+        }
+    }
+    if (!updated && connect_active_) {
+        attempt = try_nmcli_connect(ssid, password, is_hidden);
+    }
 
     if (!connect_active_) {
         return;
     }
 
-    // nmcli quirk: `device wifi connect <ssid> password <psk>` reuses any
-    // existing saved profile with the same SSID. If that profile is malformed
-    // (e.g. created earlier without security), the password write lands but
-    // key-mgmt stays empty and NM refuses with:
+    // A profile saved without key-mgmt takes the password but not the join:
     //   Error: 802-11-wireless-security.key-mgmt: property is missing.
-    // Self-heal once: delete the stale profile and retry.
+    // Self-heal once: delete such a profile and retry. nmcli 1.50 to 1.54 says
+    // the same of a good profile, so one that names its key-mgmt, or has
+    // settings of its own, stays.
     auto looks_like_stale_profile = [](const std::string& err) {
         return err.find("key-mgmt") != std::string::npos &&
                err.find("property is missing") != std::string::npos;
     };
 
+    bool retried = false;
+    std::vector<std::string> stale;
     // A saved join has no password to retry with, so deleting its profile
     // would only lose the stored secret.
     if (!saved_join && attempt.exit_code != 0 && !attempt.timed_out &&
-        looks_like_stale_profile(attempt.stderr_out)) {
-        spdlog::warn("[WifiBackend] NM: '{}' has a stale/malformed saved profile "
-                     "(key-mgmt missing); deleting and retrying",
-                     helix::redact::ssid(ssid));
-        if (delete_connection_profile(ssid)) {
-            spdlog::info("[WifiBackend] NM: Deleted stale profile for '{}', retrying connect",
+        looks_like_stale_profile(attempt.stderr_out) &&
+        replaceable_profiles(old_profiles, stale, /*malformed_only=*/true)) {
+        for (const auto& uuid : stale) {
+            retried = delete_connection_profile("uuid", uuid) || retried;
+        }
+        if (retried) {
+            spdlog::warn("[WifiBackend] NM: Deleted stale profile for '{}' (key-mgmt missing), "
+                         "retrying connect",
                          helix::redact::ssid(ssid));
             attempt = try_nmcli_connect(ssid, password, is_hidden);
             if (!connect_active_) {
                 return;
             }
-        } else {
-            spdlog::warn("[WifiBackend] NM: Could not delete stale profile for '{}' "
-                         "(nmcli connection delete failed)",
+        }
+    }
+
+    // nmcli writes a typed password into the profile it already holds for the
+    // SSID and keeps that profile's other settings (security type, band). A
+    // network that changed since then fails however right the password is, so
+    // a failed typed join is tried once more on a new profile of its own name.
+    // The old profiles go only once that join works; a failed one leaves them.
+    // A profile carrying IPv4 settings of its own (a static address) is never
+    // replaced, so its network gets no retry. The manager gives up on a join
+    // after 45 s, so the retry gets what is left of a 40 s budget, or none.
+    constexpr auto kJoinBudget = std::chrono::seconds(40);
+    constexpr auto kMinRetryTime = std::chrono::seconds(10);
+    std::optional<JoinCheck> held;
+    if (!retried && !old_profiles.empty() && may_retry_on_fresh_profile(attempt)) {
+        std::vector<std::string> replaced;
+        const bool replaceable = replaceable_profiles(old_profiles, replaced);
+        if (!connect_active_) {
+            return;
+        }
+        const auto retry_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+            kJoinBudget - (std::chrono::steady_clock::now() - join_start));
+        if (!replaceable) {
+            spdlog::info("[WifiBackend] NM: '{}' has a profile with its own IPv4 settings; "
+                         "not retrying on a new one",
                          helix::redact::ssid(ssid));
+        } else if (!replaced.empty() && retry_time >= kMinRetryTime) {
+            const std::string fresh_name =
+                "HelixScreen " + ssid + " " + std::to_string(std::time(nullptr));
+            spdlog::warn("[WifiBackend] NM: Join to '{}' failed on its saved profile; "
+                         "retrying once on a new one",
+                         helix::redact::ssid(ssid));
+            ConnectAttempt fresh =
+                try_nmcli_connect(ssid, password, is_hidden, fresh_name, retry_time);
+            if (fresh.exit_code == 0) {
+                attempt = fresh;
+                held = join_held(ssid, confirm_deadline);
+            }
+            // Only a confirmed join costs the old profiles; an unconfirmed one
+            // keeps both.
+            if (held == JoinCheck::HELD && connect_active_) {
+                size_t deleted = 0;
+                for (const auto& uuid : replaced) {
+                    deleted += delete_connection_profile("uuid", uuid) ? 1 : 0;
+                }
+                spdlog::info("[WifiBackend] NM: '{}' joined on a new profile; replaced {} of "
+                             "{} old profile(s)",
+                             helix::redact::ssid(ssid), deleted, replaced.size());
+            } else if (fresh.exit_code != 0 || (held == JoinCheck::NOT_HELD && connect_active_)) {
+                // nmcli keeps a profile it made for a join that failed or did
+                // not hold.
+                delete_connection_profile("id", fresh_name);
+            }
+            if (!connect_active_) {
+                return; // canceled: the old profiles stay
+            }
         }
     }
 
@@ -927,8 +1151,22 @@ void WifiBackendNetworkManager::connect_thread_func(std::string ssid, std::strin
     }
 
     if (attempt.exit_code == 0) {
-        spdlog::info("[WifiBackend] NM: Connected to '{}'", helix::redact::ssid(ssid));
-        fire_event("CONNECTED", helix::wifi::wifi_connected_event_data(ssid));
+        if (!held) {
+            held = join_held(ssid, confirm_deadline);
+        }
+        if (!connect_active_) {
+            return;
+        }
+        if (*held != JoinCheck::NOT_HELD) {
+            spdlog::info("[WifiBackend] NM: Connected to '{}'", helix::redact::ssid(ssid));
+            fire_event("CONNECTED", helix::wifi::wifi_connected_event_data(ssid));
+        } else {
+            // No reason was given, so none is claimed: least of all a wrong password.
+            spdlog::warn("[WifiBackend] NM: nmcli joined '{}' but {} is not on it",
+                         helix::redact::ssid(ssid), wifi_interface_);
+            fire_event("CONNECT_FAILED", helix::wifi::wifi_connect_failed_event_data(
+                                             WiFiResult::CONNECTION_FAILED, ""));
+        }
         request_status_refresh();
         return;
     }
@@ -981,6 +1219,95 @@ void WifiBackendNetworkManager::connect_thread_func(std::string ssid, std::strin
     request_status_refresh();
 }
 
+std::map<std::string, std::string>
+WifiBackendNetworkManager::parse_terse_fields(const std::string& output) {
+    std::map<std::string, std::string> fields;
+    std::istringstream stream(output);
+    std::string line;
+    while (std::getline(stream, line)) {
+        const auto parts = split_nmcli_fields(line);
+        if (parts.size() < 2) {
+            continue;
+        }
+        std::string value = parts[1];
+        for (size_t i = 2; i < parts.size(); ++i) {
+            value += ":" + parts[i];
+        }
+        fields[parts[0]] = value;
+    }
+    return fields;
+}
+
+bool WifiBackendNetworkManager::profile_holds_own_settings(
+    const std::map<std::string, std::string>& fields) {
+    auto value = [&fields](const char* key) {
+        const auto it = fields.find(key);
+        return it == fields.end() ? std::string() : it->second;
+    };
+    // Enterprise credentials are nothing a new profile could be given.
+    const std::string key_mgmt = value("802-11-wireless-security.key-mgmt");
+    if (key_mgmt.rfind("wpa-eap", 0) == 0 || key_mgmt == "ieee8021x") {
+        return true;
+    }
+    for (const char* key :
+         {"ipv4.addresses", "ipv4.gateway", "ipv4.dns", "ipv4.routes", "ipv6.addresses"}) {
+        if (!value(key).empty()) {
+            return true;
+        }
+    }
+    const std::string v4 = value("ipv4.method");
+    const std::string v6 = value("ipv6.method");
+    const std::string mac = value("802-11-wireless.cloned-mac-address");
+    const std::string priority = value("connection.autoconnect-priority");
+    return (v4 != "auto" && !v4.empty()) || v6 == "manual" ||
+           (!mac.empty() && mac != "permanent" && mac != "preserve") ||
+           value("connection.autoconnect") == "no" || (!priority.empty() && priority != "0");
+}
+
+bool WifiBackendNetworkManager::replaceable_profiles(const std::vector<std::string>& uuids,
+                                                     std::vector<std::string>& replaced,
+                                                     bool malformed_only) {
+    replaced.clear();
+    const NmcliResult active = exec_nmcli_full("-t -f UUID,DEVICE connection show --active");
+    if (active.exit_code != 0) {
+        return false;
+    }
+    const auto active_on = parse_terse_fields(active.stdout_output);
+    for (const auto& uuid : uuids) {
+        const NmcliResult read = exec_nmcli_full(std::string("-t -f ") + kProfileSettingFields +
+                                                 " connection show uuid " + uuid);
+        const auto fields = parse_terse_fields(read.stdout_output);
+        if (read.exit_code != 0 || fields.count("ipv4.method") == 0) {
+            return false; // unread is not "no settings of its own"
+        }
+        const auto bound = fields.find("connection.interface-name");
+        const auto device = active_on.find(uuid);
+        if ((bound != fields.end() && !bound->second.empty() && bound->second != wifi_interface_) ||
+            (device != active_on.end() && device->second != wifi_interface_)) {
+            continue; // another radio's profile: neither ours to replace nor in the way
+        }
+        if (profile_holds_own_settings(fields) ||
+            (malformed_only && fields.count("802-11-wireless-security.key-mgmt") != 0)) {
+            return false;
+        }
+        replaced.push_back(uuid);
+    }
+    return true;
+}
+
+bool WifiBackendNetworkManager::may_retry_on_fresh_profile(const ConnectAttempt& attempt) {
+    // nmcli exit codes: 2 bad input, 8 NetworkManager not running, 10 no such
+    // network; 127 is nmcli that could not exec and -1 one that never started (missing,
+    // or a fork or pipe failure) or could not be waited for.
+    // In none of them did nmcli try the network.
+    if (attempt.timed_out || attempt.exit_code <= 0 || attempt.exit_code == 2 ||
+        attempt.exit_code == 8 || attempt.exit_code == 10 || attempt.exit_code == 127) {
+        return false;
+    }
+    return !is_polkit_permission_error(attempt.stderr_out) &&
+           attempt.stderr_out.find("No network with SSID") == std::string::npos;
+}
+
 WiFiResult WifiBackendNetworkManager::saved_join_failure(const std::string& nmcli_stderr) {
     // "Secrets were required, but not provided": the stored secret was refused
     // or is missing, which a new password answers.
@@ -1001,6 +1328,13 @@ WiFiError WifiBackendNetworkManager::disconnect_network() {
     }
 
     spdlog::info("[WifiBackend] NM: Disconnecting from WiFi");
+
+    // Ends a join still running, so it neither lands nor reports afterwards.
+    // Its nmcli is gone before the disconnect, or it could activate after it.
+    connect_active_ = false;
+    if (connect_thread_.joinable()) {
+        connect_thread_.join();
+    }
 
     std::string result = exec_nmcli("device disconnect " + wifi_interface_);
 
@@ -1173,8 +1507,22 @@ std::optional<WifiBackend::ConnectionStatus> WifiBackendNetworkManager::poll_sta
     // or other non-SSID values. The wifi list gives the real broadcast SSID.
     if (status.connected) {
         // Get actual SSID and signal from the IN-USE network in wifi list
-        std::string wifi_info =
-            exec_nmcli("-t -f IN-USE,SSID,SIGNAL device wifi list ifname " + wifi_interface_);
+        // From NetworkManager's cache: a status read must not wait out a scan.
+        const std::string list =
+            "-t -f IN-USE,SSID,SIGNAL device wifi list ifname " + wifi_interface_;
+        std::string wifi_info;
+        if (list_rescan_option_) {
+            int exit_code = -1;
+            wifi_info = helix::run_capture("nmcli " + list + " --rescan no 2>/dev/null", exit_code);
+            // 2 is nmcli's usage error. Any other failure says nothing about
+            // the option.
+            if (exit_code == 2) {
+                list_rescan_option_ = false;
+            }
+        }
+        if (!list_rescan_option_) {
+            wifi_info = exec_nmcli(list);
+        }
         if (!wifi_info.empty()) {
             std::istringstream wifi_stream(wifi_info);
             std::string wifi_line;
@@ -1225,6 +1573,10 @@ std::optional<WifiBackend::ConnectionStatus> WifiBackendNetworkManager::poll_sta
                   status.awaiting_ipv4, status.signal_strength);
 
     return status;
+}
+
+bool WifiBackendNetworkManager::radio_known_24ghz_only() const {
+    return known_24ghz_only_;
 }
 
 bool WifiBackendNetworkManager::supports_5ghz() const {

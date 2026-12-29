@@ -1,8 +1,6 @@
 # Printers the Easy Installer Doesn't Handle Yet
 
-> The easy installer is coming with HelixScreen 1.2 and is not released yet. This page lists what it will not handle at first.
-
-The [HelixScreen easy installer](https://helixscreen.org/installer/) recognizes the printers below but has no install recipe for them, so it stops with "This printer can't be set up automatically" and sends you here. It does this on purpose: when it isn't sure it has the right files for a printer, it changes nothing. Nothing on your printer was touched.
+The [HelixScreen easy installer](https://helixscreen.org/installer/) sends you to this page when it recognizes your printer but cannot do what you asked, for example with "This printer can't be set up automatically". It does this on purpose: when it isn't sure it has the right files for a printer, it changes nothing. Nothing on your printer was touched.
 
 Each section says what works today.
 
@@ -24,11 +22,23 @@ Not installable on-device by the easy installer. HelixScreen works with the Nept
 
 ## Elegoo Centauri Carbon
 
-The installer recognizes a Centauri Carbon running the OpenCentauri COSMOS firmware but has no recipe for it yet. Install by hand: the [Centauri Carbon install guide](install-cc1.md) covers flashing COSMOS first and then installing HelixScreen. Stock Elegoo firmware can't run HelixScreen.
+The easy installer handles a Centauri Carbon running the OpenCentauri COSMOS firmware: see [With the Easy Installer](install-cc1.md#with-the-easy-installer). Stock Elegoo firmware can't run HelixScreen, so flash COSMOS first. If the app stopped on a printer that already runs COSMOS, follow the [Centauri Carbon install guide](install-cc1.md) to install by hand.
 
 ## FlashForge Creator 5
 
-Z-Mod and Reforge, the two replacement firmwares for the Creator 5 and Creator 5 Pro, both bring HelixScreen with them. Z-Mod installs and updates it itself (see the [Z-Mod wiki](https://wiki.zmod.link/C5PRO/)); on [Reforge](https://github.com/Klipper4FlashForge/firmware) it ships with the firmware.
+Z-Mod and Reforge, the two replacement firmwares for the Creator 5 and Creator 5 Pro, both bring HelixScreen with them.
+
+On **Z-Mod 1.7.5 or newer**, the easy installer (0.2.1 or newer) turns HelixScreen on, updates it, backs up the printer, restores a backup, and switches back to Z-Mod's own screen while keeping HelixScreen installed. If it turns your printer away, update Z-Mod and search again.
+
+If HelixScreen does not appear after the app has restarted the printer:
+
+- Wait five minutes: the printer restarts and then starts HelixScreen.
+- Search again in the app. The printer can come back with a new network address.
+- To get Z-Mod's own screen back, open Fluidd or Mainsail and run `DISPLAY_ON` in the console.
+
+The app does not update HelixScreen on the Beta channel when Z-Mod's update manager has no `helixscreen` entry. Open **Settings > Updates** on the printer's screen instead. See the [Z-Mod wiki](https://wiki.zmod.link/C5PRO/) for Z-Mod itself.
+
+The easy installer does not handle **Reforge**, which ships HelixScreen with [the firmware](https://github.com/Klipper4FlashForge/firmware).
 
 ## Anycubic Kobra
 

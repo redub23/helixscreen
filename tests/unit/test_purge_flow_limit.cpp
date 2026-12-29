@@ -15,10 +15,13 @@
 #include "ams_types.h"
 #include "core/update_queue.h"
 #include "filament_op_router.h"
+#include "first_layer_coach.h"
 #include "max_flow.h"
 #include "mount_feed_sequence.h"
+#include "pa_tuning.h"
 #include "tuning_test_print.h"
 
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -35,7 +38,8 @@ constexpr float kDiameter = 1.75f;
 const tuning::PrintArea kBed{0.0f, 200.0f, 0.0f, 200.0f};
 
 std::string prime_extrusion(float max_flow_mm3_s) {
-    for (const auto& l : tuning::prime_line_lines(kBed, 0.2f, 0.45, kDiameter, max_flow_mm3_s)) {
+    for (const auto& l :
+         tuning::prime_line_lines(kBed, 0.2f, 0.45, kDiameter, max_flow_mm3_s, 1.0)) {
         if (l.find(" E") != std::string::npos && l.find("E-") == std::string::npos &&
             l.find(" X") != std::string::npos) {
             return l;
@@ -44,18 +48,33 @@ std::string prime_extrusion(float max_flow_mm3_s) {
     return {};
 }
 
+/// Filament of every line drawn; retractions left out.
+double line_filament(const std::string& gcode) {
+    double sum = 0.0;
+    std::istringstream in(gcode);
+    for (std::string l; std::getline(in, l);) {
+        const auto e = l.find(" E");
+        if (l.rfind("G1 X", 0) == 0 && e != std::string::npos) {
+            sum += std::stod(l.substr(e + 2));
+        }
+    }
+    return sum;
+}
+
 } // namespace
 
-TEST_CASE("A feed rate is held to the limit through the strand's cross-section",
-          "[purge_flow][max_flow]") {
-    // 6 mm³/s through 2.405 mm² is 2.49 mm/s: 149 mm/min.
-    CHECK(max_flow::feed_speed_for_flow(6.0f, kDiameter) == Catch::Approx(2.495f).margin(0.001));
-    CHECK(max_flow::hold_feed_rate_mm_min(600, 6.0f, kDiameter) == 149);
-    // A limit above the request leaves it, and so does no limit.
-    CHECK(max_flow::hold_feed_rate_mm_min(600, 30.0f, kDiameter) == 600);
-    CHECK(max_flow::hold_feed_rate_mm_min(600, 0.0f, kDiameter) == 600);
-    // No strand area: nothing to divide by.
-    CHECK(max_flow::hold_feed_rate_mm_min(600, 6.0f, 0.0f) == 600);
+TEST_CASE("The generated test prints and their prime line extrude at the flow", "[purge_flow]") {
+    pa::TestPrintParams tower;
+    coach::PrintParams strips;
+    const auto layout = coach::fit_strips(strips);
+    REQUIRE(layout);
+    const double tower_full = line_filament(pa::generate_test_gcode(tower));
+    const double strips_full = line_filament(coach::generate_gcode(strips, *layout));
+    tower.flow_ratio = strips.flow_ratio = 0.5;
+    CHECK(line_filament(pa::generate_test_gcode(tower)) ==
+          Catch::Approx(tower_full / 2).epsilon(0.001));
+    CHECK(line_filament(coach::generate_gcode(strips, *layout)) ==
+          Catch::Approx(strips_full / 2).epsilon(0.001));
 }
 
 TEST_CASE("The Filament purge slows to a low limit and keeps its speed otherwise", "[purge_flow]") {
@@ -191,4 +210,16 @@ TEST_CASE_METHOD(LVGLTestFixture, "The Filament purge takes its limit from the l
     // A lane naming no material: today's speed.
     loaded->lane = SlotInfo{};
     CHECK(ui::filament_purge_fallback_gcode() == "M83\nG1 E50 F600");
+}
+
+TEST_CASE("A feed rate is held to the limit through the strand's cross-section",
+          "[purge_flow][max_flow]") {
+    // 6 mm³/s through 2.405 mm² is 2.49 mm/s: 149 mm/min.
+    CHECK(max_flow::feed_speed_for_flow(6.0f, kDiameter) == Catch::Approx(2.495f).margin(0.001));
+    CHECK(max_flow::hold_feed_rate_mm_min(600, 6.0f, kDiameter) == 149);
+    // A limit above the request leaves it, and so does no limit.
+    CHECK(max_flow::hold_feed_rate_mm_min(600, 30.0f, kDiameter) == 600);
+    CHECK(max_flow::hold_feed_rate_mm_min(600, 0.0f, kDiameter) == 600);
+    // No strand area: nothing to divide by.
+    CHECK(max_flow::hold_feed_rate_mm_min(600, 6.0f, 0.0f) == 600);
 }

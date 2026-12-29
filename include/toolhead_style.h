@@ -34,12 +34,20 @@ enum class ToolheadStyle : int8_t {
     SOVOL_ZERO = 21,
     ANYCUBIC_KOBRA_S1 = 22,
     EVA = 23,
-    QIDI_X3 = 24
+    QIDI_X3 = 24,
+    CREALITY_CR10 = 25,
+    EVA3 = 26,
+    RATRIG_VCORE4 = 27,
+    PRUSA_MK4 = 28,
+    ELEGOO_NEPTUNE4 = 29,
+    SOVOL_SV06 = 30,
+    SOVOL_SV07 = 31,
+    SOVOL_M1D = 32
 };
 
 /// The highest ToolheadStyle value, the upper bound of the stored setting. The settings
 /// dropdown lists every style in enum order, so a style's value is its dropdown index.
-inline constexpr int kLastToolheadStyle = static_cast<int>(ToolheadStyle::QIDI_X3);
+inline constexpr int kLastToolheadStyle = static_cast<int>(ToolheadStyle::SOVOL_M1D);
 
 /// Maps a printer-database toolhead_style string to its style; AUTO means "no opinion".
 inline ToolheadStyle toolhead_style_from_name(std::string_view name) {
@@ -70,6 +78,14 @@ inline ToolheadStyle toolhead_style_from_name(std::string_view name) {
         {"anycubic_kobra_s1", ToolheadStyle::ANYCUBIC_KOBRA_S1},
         {"eva", ToolheadStyle::EVA},
         {"qidi_x3", ToolheadStyle::QIDI_X3},
+        {"creality_cr10", ToolheadStyle::CREALITY_CR10},
+        {"eva3", ToolheadStyle::EVA3},
+        {"ratrig_vcore4", ToolheadStyle::RATRIG_VCORE4},
+        {"prusa_mk4", ToolheadStyle::PRUSA_MK4},
+        {"elegoo_neptune4", ToolheadStyle::ELEGOO_NEPTUNE4},
+        {"sovol_sv06", ToolheadStyle::SOVOL_SV06},
+        {"sovol_sv07", ToolheadStyle::SOVOL_SV07},
+        {"sovol_m1d", ToolheadStyle::SOVOL_M1D},
         {"ender3", ToolheadStyle::ENDER3},
         {"default", ToolheadStyle::DEFAULT},
     };

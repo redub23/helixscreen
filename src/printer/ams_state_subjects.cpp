@@ -91,7 +91,6 @@ void AmsState::init_subjects(bool register_xml) {
     // Backend registry subjects
     INIT_SUBJECT_INT(backend_count, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_data_revision, 0, subjects_, register_xml);
-    INIT_SUBJECT_INT(ams_operation_ignored, 0, subjects_, register_xml);
 
     // System-level subjects
     INIT_SUBJECT_INT(ams_type, static_cast<int>(AmsType::NONE), subjects_, register_xml);
@@ -245,10 +244,6 @@ void AmsState::init_subjects(bool register_xml) {
     INIT_SUBJECT_STRING(dryer_current_temp_text, "---", subjects_, register_xml);
     INIT_SUBJECT_STRING(dryer_target_temp_text, "---", subjects_, register_xml);
     INIT_SUBJECT_STRING(dryer_time_text, "", subjects_, register_xml);
-
-    // Dryer modal editing subjects (raw int + formatted text)
-    INIT_SUBJECT_INT(modal_target_temp, DEFAULT_DRYER_TEMP_C, subjects_, register_xml);
-    INIT_SUBJECT_INT(modal_duration_min, DEFAULT_DRYER_DURATION_MIN, subjects_, register_xml);
 
     // Currently Loaded display subjects (for reactive UI binding)
     // These subjects need ams_ prefix for XML but member vars don't have it
@@ -722,6 +717,9 @@ void AmsState::install_klippy_state_observer() {
                 // lane readings are no lane truth.
                 self->clear_heat_hold();
                 self->rearm_lanes_emptying();
+                if (AmsBackend* backend = self->get_backend(); backend && prev == kReady) {
+                    backend->on_klippy_not_ready();
+                }
                 return;
             }
             const bool restarted = self->klippy_ready_seen_ && prev != -1 && prev != kReady;
@@ -736,6 +734,7 @@ void AmsState::install_klippy_state_observer() {
             if (!backend) {
                 return;
             }
+            self->start_unclaimed_toolhead_grace();
             if (restarted) {
                 backend->on_klipper_restarted();
             }
@@ -821,7 +820,6 @@ void AmsState::register_xml_subject_names() {
     // Backend registry subjects
     helix::xml::register_subject_in_current_scope("backend_count", &backend_count_);
     helix::xml::register_subject_in_current_scope("ams_data_revision", &ams_data_revision_);
-    helix::xml::register_subject_in_current_scope("ams_operation_ignored", &ams_operation_ignored_);
 
     // System-level subjects
     helix::xml::register_subject_in_current_scope("ams_type", &ams_type_);
@@ -918,10 +916,6 @@ void AmsState::register_xml_subject_names() {
     helix::xml::register_subject_in_current_scope("dryer_target_temp_text",
                                                   &dryer_target_temp_text_);
     helix::xml::register_subject_in_current_scope("dryer_time_text", &dryer_time_text_);
-
-    // Dryer modal editing subjects
-    helix::xml::register_subject_in_current_scope("modal_target_temp", &modal_target_temp_);
-    helix::xml::register_subject_in_current_scope("modal_duration_min", &modal_duration_min_);
 
     // Currently Loaded display subjects
     helix::xml::register_subject_in_current_scope("ams_current_material_text",

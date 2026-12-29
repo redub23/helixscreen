@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The macro parameter form as a slide-in panel (helix::MacroParamOverlay). Run mode, for
+     what macro_param_modal has no room for: Run sends the macro with the typed values.
+     Save mode: the same fields, prefilled with the saved defaults, with an "Ask for
+     parameters" toggle below; Save stores them and runs nothing. Back leaves either
+     unanswered. -->
+<component>
+  <view name="macro_param_overlay" extends="overlay_panel" title_subject="macro_param_title" z_offset_save_subject="">
+    <!-- The fields (in as many columns as fit) and the save-mode toggle scroll together;
+         keys start at the first field (key_nav_start). -->
+    <overlay_panel-overlay_content style_pad_left="#space_md"
+                                   style_pad_right="#space_md" style_pad_top="#space_xs" style_pad_bottom="0"
+                                   flex_flow="column" style_pad_gap="#space_sm" scrollable="true" key_nav_start="true">
+      <text_muted name="macro_name_label" width="100%" bind_text="macro_param_subtitle" long_mode="dots">
+        <bind_flag_if_eq subject="macro_param_save_mode" flag="hidden" ref_value="0"/>
+      </text_muted>
+      <macro_param_fields name="param_list"/>
+      <!-- Save mode only: the "Ask for parameters" toggle under the fields -->
+      <lv_obj name="save_extras"
+              width="100%" height="content" flex_flow="column" style_pad_all="0" style_pad_gap="0" scrollable="false">
+        <bind_flag_if_eq subject="macro_param_save_mode" flag="hidden" ref_value="0"/>
+        <setting_toggle_row name="ask_row"
+                            label="Ask for parameters" description="Off: runs with these values without asking"
+                            subject="macro_param_ask" callback="macro_param_ask_cb"/>
+      </lv_obj>
+    </overlay_panel-overlay_content>
+    <overlay_panel-footer_actions>
+      <page_action name="btn_run" text="Run" callback="macro_param_run_cb">
+        <bind_flag_if_eq subject="macro_param_save_mode" flag="hidden" ref_value="1"/>
+      </page_action>
+      <page_action name="btn_save" text="Save" callback="macro_param_save_cb">
+        <bind_flag_if_eq subject="macro_param_save_mode" flag="hidden" ref_value="0"/>
+      </page_action>
+    </overlay_panel-footer_actions>
+  </view>
+</component>

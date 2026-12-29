@@ -6,11 +6,13 @@ The fork adds a few strings to every catalog it knows. When upstream adds a
 new locale, that catalog lacks them, and the key-set and coverage gates fail.
 `translation_sync.py sync` adds the missing keys with empty values; this
 script then fills each value it added with the English text, so the merge
-stays green until someone translates them. Only lines the sync added since
-HEAD are touched: an empty value already committed (a regional variant
-inheriting its base language) is deliberate.
+stays green until someone translates them. Only the fork's own keys (in our
+en.yml, not in upstream's) on lines the sync added since HEAD are touched:
+upstream's untranslated strings, and an empty value already committed (a
+regional variant inheriting its base language), are left as they are.
 
-Run from the repo root after `scripts/translation_sync.py sync`.
+Run from the repo root after `scripts/translation_sync.py sync`, with
+upstream fetched (default ref upstream/main; pass another as the argument).
 """
 
 import json
@@ -32,9 +34,18 @@ def added_lines(path: Path) -> set[str]:
     return {line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")}
 
 
+def fork_keys(upstream_ref: str, english: dict) -> set[str]:
+    theirs = subprocess.run(
+        ["git", "show", f"{upstream_ref}:translations/en.yml"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return set(english) - set(yaml.safe_load(theirs)["translations"])
+
+
 def main() -> int:
     root = Path("translations")
     english = yaml.safe_load((root / "en.yml").read_text(encoding="utf-8"))["translations"]
+    ours = fork_keys(sys.argv[1] if len(sys.argv) > 1 else "upstream/main", english)
     filled = 0
     for path in sorted(root.glob("*.yml")):
         if path.name == "en.yml":
@@ -51,6 +62,8 @@ def main() -> int:
             if not match:
                 continue
             key = match.group("key")
+            if key not in ours:
+                continue
             text = english.get(key)
             if not text:
                 continue

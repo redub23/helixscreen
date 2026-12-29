@@ -26,6 +26,7 @@
 #include "async_lifetime_guard.h"
 #include "core/observer_guard.h"
 #include "core/timer_guard.h"
+#include "parked_notice.h"
 #include "runout_other_head.h"
 
 #include <cstdint>
@@ -108,7 +109,8 @@ class FilamentRunoutHandler {
     /**
      * @brief Hide the runout guidance modal if visible
      *
-     * Called when panel is deactivated or navigated away from.
+     * Called when panel is deactivated or navigated away from. A notice the user
+     * already left the guidance behind stays: the pause goes on.
      */
     void hide_modal();
 
@@ -139,6 +141,11 @@ class FilamentRunoutHandler {
         return runout_modal_.is_visible();
     }
 
+    /// Whether the user left the guidance unanswered and its notice waits to reopen it.
+    bool is_parked() const {
+        return notice_.parked();
+    }
+
   private:
     /// For a backend that raises its own runout fault: whether that fault has
     /// failed to appear within the grace (helix::runout_ownership). While the
@@ -158,6 +165,17 @@ class FilamentRunoutHandler {
 
     /// Runout guidance modal (RAII - auto-hides when destroyed)
     RunoutGuidanceModal runout_modal_;
+    /// The guidance is on screen, or waiting under the chooser to come back.
+    bool guidance_up() const {
+        return runout_modal_.is_visible() || runout_modal_.is_stepped_aside();
+    }
+
+    /// The notice that reopens the guidance the user closed unanswered. Up only during
+    /// that pause: it ends with the pause, when the runout clears, or when another
+    /// cause explains the pause.
+    ParkedNotice notice_{[this] { reopen_guidance(); }};
+    /// Watches the runout while the notice is up.
+    ObserverGuard parked_cleared_observer_;
 
     /// Flag to track if runout modal was shown for current pause
     /// Reset when print resumes or ends, prevents repeated modal popups
@@ -199,6 +217,9 @@ class FilamentRunoutHandler {
     /// captured at show time. Gates whether the port-present observer drives the
     /// Resume block — non-auto-feed backends never gate Resume.
     bool autofeed_context_{false};
+    /// The runout head's port has read empty since the guidance opened, so filament
+    /// there now is a new spool.
+    bool port_was_empty_{false};
 
     /// True from a pause that showed no guidance until the guidance shows or the
     /// pause ends; the two observers below re-check while it holds.
@@ -272,6 +293,9 @@ class FilamentRunoutHandler {
     /// Gate Resume on the runout head's port reading, while guidance_current().
     void sync_resume_gate();
 
+    /// Say which feeder to refill, or that it holds filament to load.
+    void publish_refill_guidance(bool port_empty);
+
     /// Close the guidance and offer Resume on the head the printer moved the
     /// print to, once it has sat there idle and paused past the settle time.
     /// True when it did.
@@ -281,6 +305,16 @@ class FilamentRunoutHandler {
     /// in progress, the observers, and the explained runout. Never hides the
     /// dialog itself; its on_hidden hook calls this.
     void end_guidance();
+
+    /// The user closed the guidance unanswered while its pause lasts: leave the notice,
+    /// unless the runout has cleared already.
+    void park_guidance();
+
+    /// The notice's button: show the guidance again.
+    void reopen_guidance();
+
+    /// The runout or its pause is over: take the notice down.
+    void end_parked();
 
     /**
      * @brief Show the runout guidance modal
@@ -302,7 +336,7 @@ class FilamentRunoutHandler {
      * configured LOAD_FILAMENT macro, then raw gcode — so this dialog agrees
      * with the Filament panel and the AMS sidebar. Two constraints are specific
      * to this surface: parameters are never prompted for (ParamPolicy::Suppress,
-     * because a param modal would stack on top of this live dialog), and a
+     * because a param panel would stack on top of this live dialog), and a
      * refusal never navigates away (the dialog the user is standing in would be
      * torn down beneath them).
      *
@@ -314,10 +348,10 @@ class FilamentRunoutHandler {
     /**
      * @brief Dispatch the dialog's "Unload filament" action.
      *
-     * The plan_unload() counterpart of dispatch_load(). This button used to call
-     * StandardMacros::execute() directly: no backend tier at all, no raw-gcode
-     * fallback, and a "Unload macro not configured" warning on a printer whose
-     * AMS backend would have handled it perfectly well.
+     * The plan_unload() counterpart of dispatch_load(). It goes through the plan,
+     * not StandardMacros::execute(), which has no backend tier and no raw-gcode
+     * fallback: a printer whose AMS backend handles unload would get "Unload macro
+     * not configured".
      *
      * The unload target is the current lane, and unload_target_is_loaded()'s
      * is_current_slot arm is what keeps it reachable here — a runout clears the

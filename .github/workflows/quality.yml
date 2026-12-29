@@ -32,7 +32,7 @@ jobs:
   quality-checks:
     name: Code Quality Checks
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
     # The branch gates (qc_growth_ratchets, qc_design_ratchets) measure from the
@@ -63,6 +63,17 @@ jobs:
           git update-ref "refs/remotes/origin/${{ github.base_ref }}" HEAD^1
         fi
         git log --oneline -1 "origin/${{ github.base_ref }}"
+
+    # qc_plugin_version compares with the last release tag HEAD descends from, so
+    # it needs history back to that tag. Only the tags are stored as refs: the
+    # branch gates measure from the remote refs the checkout set.
+    - name: Fetch history back to the release tags
+      run: |
+        unshallow=""
+        [ "$(git rev-parse --is-shallow-repository)" = false ] || unshallow=--unshallow
+        git fetch --quiet --refmap= --no-tags $unshallow --filter=blob:none \
+          origin "$GITHUB_SHA" '+refs/tags/v*:refs/tags/v*'
+        git describe --tags --match 'v[0-9]*' --abbrev=0
 
     # lib/helix-xml is a submodule, and quality-checks.sh regenerates the XML
     # linter schema from lib/helix-xml/src/xml on its failing-lint path. An
@@ -119,14 +130,16 @@ jobs:
     - name: Install rsvg-convert and the system headers the clang gate compiles against
       run: |
         helix-apt update -qq
-        helix-apt install -y --no-install-recommends librsvg2-bin libsystemd-dev libbluetooth-dev
+        helix-apt install -y --no-install-recommends librsvg2-bin libsystemd-dev libbluetooth-dev libusb-1.0-0-dev
 
     - name: Run Python script tests
       run: .venv/bin/pytest tests/python/ -n auto -v --tb=short
 
     - name: Run quality checks
       id: quality
-      timeout-minutes: 10
+      # The clang gate compiles every changed test and source file, so a change that
+      # touches hundreds of them needs far longer than the usual few minutes.
+      timeout-minutes: 30
       continue-on-error: ${{ startsWith(github.ref, 'refs/heads/devel/') || startsWith(github.base_ref, 'devel/') }}
       run: |
         # Use shared script - single source of truth for pre-commit and CI

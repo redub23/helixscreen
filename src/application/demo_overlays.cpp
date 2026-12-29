@@ -22,7 +22,7 @@
 #include "ui_preflight_check_modal.h"
 #include "ui_print_tune_overlay.h"
 #include "ui_runout_guidance_modal.h"
-#include "ui_runout_other_head_modal.h"
+#include "ui_runout_other_head_overlay.h"
 #include "ui_spaghetti_detection_modal.h"
 #include "ui_volume_hud.h"
 #include "ui_wifi_setup_hint.h"
@@ -50,7 +50,7 @@
 #include "led/ui_led_control_overlay.h"
 #include "preflight_validator.h"
 #include "print_start_inputs.h"
-#include "recovery_fault_modal.h"
+#include "recovery_fault_overlay.h"
 #include "runtime_config.h"
 
 #ifdef HELIX_ENABLE_MOCKS
@@ -60,8 +60,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
+#include <thread>
 
 #if HELIX_HAS_CAMERA
 // Defined in src/ui/panel_widgets/camera_widget.cpp; that directory is not on
@@ -141,6 +143,16 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
     restore_speed_after_live_print();
 #endif
 
+    if (name == "ui-hang") {
+        // The UI thread stuck past every hang threshold while the other threads run on.
+        // From a timer, so the command is answered first.
+        lv_timer_t* hang = lv_timer_create(
+            [](lv_timer_t*) { std::this_thread::sleep_for(std::chrono::seconds(100)); }, 200,
+            nullptr);
+        lv_timer_set_repeat_count(hang, 1);
+        return true;
+    }
+
     if (name == "preflight-material") {
         // A seated slot with no material set while a calibration that needs
         // it is on: the block, and the one-tap fix from the file's material.
@@ -153,10 +165,7 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         unset.slot_present = true;
         unset.severity = helix::ToolCheck::Severity::UnknownMaterial;
         pf.checks = {unset};
-        auto modal = std::make_unique<helix::ui::PreflightCheckModal>();
-        modal->set_checks(pf);
-        Modal::show_owned(std::move(modal), screen);
-        return true;
+        return helix::ui::show_preflight_check(pf, {});
     }
 
     if (name == "preflight-check") {
@@ -186,10 +195,7 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         empty.slot_present = false;
         empty.severity = helix::ToolCheck::Severity::EmptySlot;
         pf.checks = {ok, color, empty};
-        auto modal = std::make_unique<helix::ui::PreflightCheckModal>();
-        modal->set_checks(pf);
-        Modal::show_owned(std::move(modal), screen);
-        return true;
+        return helix::ui::show_preflight_check(pf, {});
     }
 
     if (name == "color-mismatch") {
@@ -231,7 +237,7 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         // (the U1 mock: HELIX_MOCK_PRINTER=snapmaker_u1) offers it.
         AmsBackend* backend = AmsState::instance().get_backend();
         const int head = backend != nullptr ? std::max(0, backend->get_current_tool()) : 0;
-        return helix::ui::RunoutOtherHeadModal::show_owned(head);
+        return helix::ui::RunoutOtherHeadOverlay::open_for(head);
     }
 
     if (name == "runout-modal") {
@@ -246,9 +252,15 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         // continue on another head (the U1 mock), for the head on the carriage.
         AmsBackend* backend = AmsState::instance().get_backend();
         const int head = backend != nullptr ? std::max(0, backend->get_current_tool()) : 0;
-        modal->set_other_head_offered(helix::ui::RunoutOtherHeadModal::available(head));
-        modal->set_on_use_other_head(
-            [head]() { helix::ui::RunoutOtherHeadModal::show_owned(head); });
+        modal->set_other_head_offered(helix::ui::RunoutOtherHeadOverlay::available(head));
+        RunoutGuidanceModal* raw = modal.get();
+        modal->set_on_use_other_head([head, raw]() {
+            if (helix::ui::RunoutOtherHeadOverlay::open_for(head)) {
+                raw->hide();
+            }
+        });
+        // Reads as the handler's own showing, whose notice reopens the dialog.
+        modal->set_on_left([] {});
         Modal::show_owned(std::move(modal), screen);
         return true;
     }
@@ -314,7 +326,7 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         // own fault. The AFC one carries a lane fault, so the position diagram
         // shows; the Happy Hare one fills all four button slots.
         const bool afc = name == "recovery-fault-afc";
-        const std::string title = afc ? "Filament System Error" : "Filament runout";
+        const std::string title = afc ? "Filament System Error" : "Filament Runout";
         const std::string detail =
             afc ? "lane1 filament failed to trigger pre extruder gear toolhead sensor, "
                   "CHECK FILAMENT PATH"
@@ -330,12 +342,8 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
                        {"Unload", "MMU_UNLOAD", "hh::unload", "", true},
                        {"Unlock", "MMU_UNLOCK", "hh::unlock", "danger"}};
         }
-        auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
-        // The stack frees the demo instance when the dialog closes.
-        if (modal->show_fault(screen, title, detail, actions)) {
-            lv_obj_t* backdrop = modal->backdrop();
-            ModalStack::instance().assume_ownership(backdrop, std::move(modal));
-        }
+        helix::ui::get_recovery_fault_overlay().claim(nullptr, nullptr, nullptr);
+        helix::ui::get_recovery_fault_overlay().show_fault(screen, title, detail, actions);
         return true;
     }
 
@@ -356,12 +364,9 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
             spdlog::warn("[Demo] recovery-fault-u1-load needs the U1 mock's filament backend");
             return true;
         }
-        auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
-        // The stack frees the demo instance when the dialog closes.
-        if (modal->show_fault(screen, e->title, e->detail, e->recovery_actions)) {
-            lv_obj_t* backdrop = modal->backdrop();
-            ModalStack::instance().assume_ownership(backdrop, std::move(modal));
-        }
+        helix::ui::get_recovery_fault_overlay().claim(nullptr, nullptr, nullptr);
+        helix::ui::get_recovery_fault_overlay().show_fault(screen, e->title, e->detail,
+                                                           e->recovery_actions);
         return true;
     }
 
@@ -384,26 +389,25 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
             spdlog::warn("[Demo] recovery-fault-hh-flowguard needs the Happy Hare mock");
             return true;
         }
-        auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
-        // Clog Settings opens its flow after the dialog closes, as the presenter
+        // Clog Settings opens its flow after the panel closes, as the presenter
         // does; the gcode buttons send nothing.
-        modal->set_action_callback([](const helix::RecoveryAction& action) {
-            if (action.guided_flow.empty()) {
-                return;
-            }
-            helix::ui::queue_update("demo_guided_flow",
-                                    [id = action.guided_flow, label = action.label]() {
-                                        const auto* flow = helix::ui::find_guided_device_flow(id);
-                                        if (flow && flow->start) {
-                                            flow->start(label);
-                                        }
-                                    });
-        });
-        // The stack frees the demo instance when the dialog closes.
-        if (modal->show_fault(screen, e->title, e->detail, e->recovery_actions)) {
-            lv_obj_t* backdrop = modal->backdrop();
-            ModalStack::instance().assume_ownership(backdrop, std::move(modal));
-        }
+        helix::ui::get_recovery_fault_overlay().claim(
+            nullptr,
+            [](const helix::RecoveryAction& action) {
+                if (action.guided_flow.empty()) {
+                    return;
+                }
+                helix::ui::queue_update(
+                    "demo_guided_flow", [id = action.guided_flow, label = action.label]() {
+                        const auto* flow = helix::ui::find_guided_device_flow(id);
+                        if (flow && flow->start) {
+                            flow->start(label);
+                        }
+                    });
+            },
+            nullptr);
+        helix::ui::get_recovery_fault_overlay().show_fault(screen, e->title, e->detail,
+                                                           e->recovery_actions);
         return true;
     }
 
@@ -439,13 +443,10 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
                         if (!e) {
                             return;
                         }
-                        auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
-                        // The stack frees the demo instance when the dialog closes.
-                        if (modal->show_fault(lv_screen_active(), e->title, e->detail,
-                                              e->recovery_actions, e->hub_blocked)) {
-                            lv_obj_t* backdrop = modal->backdrop();
-                            ModalStack::instance().assume_ownership(backdrop, std::move(modal));
-                        }
+                        helix::ui::get_recovery_fault_overlay().claim(nullptr, nullptr, nullptr);
+                        helix::ui::get_recovery_fault_overlay().show_fault(
+                            lv_screen_active(), e->title, e->detail, e->recovery_actions,
+                            e->hub_blocked);
                     });
                 });
             });
@@ -642,7 +643,7 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
     }
 
     if (name == "type-mismatch-toast" || name == "type-mismatch-toast-model" ||
-        name == "type-mismatch-review") {
+        name == "type-mismatch-review" || name == "type-mismatch-review-custom") {
         // The mock never raises this warning: a mock persona's identity says
         // nothing about real hardware, so detection is skipped. The variant case
         // uses the longest base name a variant entry has; -model shows the
@@ -653,6 +654,11 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
                 *error = "no printer session to raise the warning";
             }
             return false;
+        }
+        if (name == "type-mismatch-review-custom") {
+            // A printer saved as Custom/Other, offered its detected model.
+            demo("Snapmaker U1", 92, "Custom/Other", true);
+            return true;
         }
         const bool model = name == "type-mismatch-toast-model";
         demo(model ? "Creality K1 Max" : "FlashForge Adventurer 5M Pro (ForgeX)", 92,

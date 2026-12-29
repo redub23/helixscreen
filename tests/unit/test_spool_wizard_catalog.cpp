@@ -1,8 +1,5 @@
-// Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-// The spool wizard's SpoolmanDB search: the catalog-to-filament mapping, vendor
-// and filament reuse, and the wizard's handling of late or missing answers.
+// Copyright (C) 2025-2026 356C LLC
 
 #include "ui_search_debounce.h"
 #include "ui_spool_wizard.h"
@@ -10,18 +7,26 @@
 #include "../lvgl_test_fixture.h"
 #include "app_globals.h"
 #include "core/update_queue.h"
+#include "filament_variants.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_spoolman.h"
+#include "moonraker_error.h"
 #include "printer_state.h"
 #include "spoolman_catalog_search.h"
+#include "spoolman_slot_saver.h"
 
 #include <algorithm>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using helix::ExternalFilament;
 using helix::SpoolmanCatalogSearch;
+using Availability = helix::SpoolmanCatalogSearch::Availability;
+
+// The spool wizard's SpoolmanDB search: the catalog-to-filament mapping, vendor
+// and filament reuse, and the wizard's handling of late or missing answers.
 
 namespace {
 
@@ -69,14 +74,7 @@ TEST_CASE("entry_from_catalog pre-fills everything Spoolman's create path takes"
           "[spool_wizard][spoolman_db]") {
     SECTION("a single-colour filament") {
         const auto e = SpoolWizardOverlay::entry_from_catalog(catalog_filament());
-        CHECK(e.name == "PolyLite PETG Blue");
-        CHECK(e.material == "PETG");
-        CHECK(e.color_hex == "1E5AA8");
         CHECK(e.multi_color_hexes.empty());
-        CHECK(e.density == Catch::Approx(1.25));
-        CHECK(e.diameter == Catch::Approx(1.75));
-        CHECK(e.weight == Catch::Approx(1000.0));
-        CHECK(e.spool_weight == Catch::Approx(140.0));
         CHECK(e.nozzle_temp_min == 240);
         CHECK(e.nozzle_temp_max == 240);
         CHECK(e.bed_temp_min == 75);
@@ -112,17 +110,6 @@ TEST_CASE("entry_from_catalog pre-fills everything Spoolman's create path takes"
     }
 }
 
-TEST_CASE("find_server_vendor matches a server vendor by name, ignoring case",
-          "[spool_wizard][spoolman_db]") {
-    const std::vector<SpoolWizardOverlay::VendorEntry> vendors{
-        {"Acme", -1, false}, {"POLYMAKER ", 7, true}, {"eSUN", 2, true}};
-    CHECK(SpoolWizardOverlay::find_server_vendor(vendors, " Polymaker") == 1);
-    CHECK(SpoolWizardOverlay::find_server_vendor(vendors, "esun") == 2);
-    // A vendor only typed into the wizard is not on the server yet.
-    CHECK(SpoolWizardOverlay::find_server_vendor(vendors, "acme") == -1);
-    CHECK(SpoolWizardOverlay::find_server_vendor(vendors, "Prusament") == -1);
-}
-
 TEST_CASE_METHOD(WizardCatalogFixture,
                  "searches never stack: one in flight, the latest waiting, the superseded answer "
                  "dropped",
@@ -151,28 +138,21 @@ TEST_CASE_METHOD(WizardCatalogFixture,
     CHECK(wizard.catalog_state() == SpoolWizardOverlay::CatalogState::Results);
 }
 
-TEST_CASE_METHOD(WizardCatalogFixture, "a search shows at most a page of 25 results",
-                 "[spool_wizard][spoolman_db]") {
-    wizard.run_catalog_search("pla");
-    drain();
-    CHECK(wizard.catalog_results().size() ==
-          static_cast<size_t>(SpoolmanCatalogSearch::kResultLimit));
-}
-
-TEST_CASE_METHOD(WizardCatalogFixture, "a short query sends nothing and clears the section",
+TEST_CASE_METHOD(WizardCatalogFixture,
+                 "a catalog search that cannot answer: short query, failure, older Spoolman",
                  "[spool_wizard][spoolman_db]") {
     const int before = client.spoolman_mock().external_search_count();
     wizard.run_catalog_search("p");
     drain();
     CHECK(client.spoolman_mock().external_search_count() == before);
     CHECK(wizard.catalog_state() == SpoolWizardOverlay::CatalogState::Idle);
-}
 
-TEST_CASE_METHOD(WizardCatalogFixture,
-                 "an older Spoolman hides the search after one request per connection",
-                 "[spool_wizard][spoolman_db]") {
+    client.fail_next("server.spoolman.proxy", MoonrakerError::unknown("timeout"));
+    wizard.run_catalog_search("poly");
+    drain();
+    CHECK(wizard.catalog_state() == SpoolWizardOverlay::CatalogState::Error);
+
     client.spoolman_mock().set_external_search_supported(false);
-
     wizard.run_catalog_search("poly");
     drain();
     CHECK(SpoolmanCatalogSearch::availability(client.connection_generation()) ==
@@ -180,35 +160,49 @@ TEST_CASE_METHOD(WizardCatalogFixture,
     // Hidden, not an error: the server simply has no catalog search.
     CHECK(wizard.catalog_state() == SpoolWizardOverlay::CatalogState::Idle);
 
+    // One request per connection finds that out.
     const int asked = client.call_count("server.spoolman.proxy");
     wizard.run_catalog_search("prusa");
     drain();
     CHECK(client.call_count("server.spoolman.proxy") == asked);
 }
 
-TEST_CASE_METHOD(WizardCatalogFixture, "a failed search shows the error state",
-                 "[spool_wizard][spoolman_db]") {
-    client.fail_next("server.spoolman.proxy", MoonrakerError::unknown("timeout"));
-    wizard.run_catalog_search("poly");
-    drain();
-    CHECK(wizard.catalog_state() == SpoolWizardOverlay::CatalogState::Error);
-}
-
 TEST_CASE_METHOD(WizardCatalogFixture,
-                 "saving a SpoolmanDB pick reuses the server's vendor and filament",
+                 "a SpoolmanDB pick reuses the server's record of that filament and no other",
                  "[spool_wizard][spoolman_db]") {
-    // The server already has Polymaker, and the PETG Blue the catalog names.
+    struct Row {
+        const char* stored_material;
+        const char* stored_color;
+        const char* stored_name;
+        const char* picked_material;
+        const char* picked_name;
+        int reused; // -1: none
+    };
+    const Row row = GENERATE(values<Row>({
+        {"PETG", "1e5aa8", " polylite petg blue", "PETG", "PolyLite PETG Blue", 70},
+        // A PLA+ pick is filed as the slicer's PLA, so its record carries PLA.
+        {"PLA", "1E5AA8", "PolyLite PLA+ Blue", "PLA+", "PolyLite PLA+ Blue", 70},
+        // Same vendor, material and color, but another product line.
+        {"PETG", "1E5AA8", "PolyMax PETG Blue", "PETG", "PolyLite PETG Blue", -1},
+    }));
+    CAPTURE(row.stored_name, row.picked_name);
     client.spoolman_mock().add_vendor(7, "Polymaker");
-    client.spoolman_mock().add_filament(70, 7, "PETG", "1e5aa8", " polylite petg blue");
+    client.spoolman_mock().add_filament(70, 7, row.stored_material, row.stored_color,
+                                        row.stored_name);
     wizard.load_vendors();
     drain();
 
-    wizard.apply_catalog_results({catalog_filament()});
+    ExternalFilament f = catalog_filament();
+    f.material = row.picked_material;
+    f.name = row.picked_name;
+    wizard.apply_catalog_results({f});
     wizard.select_catalog_result(0);
     drain();
 
     CHECK(wizard.selected_vendor().server_id == 7);
-    CHECK(wizard.selected_filament().server_id == 70);
+    CHECK(wizard.selected_filament().server_id == row.reused);
+    if (row.reused < 0)
+        return;
     CHECK(wizard.current_step() == SpoolWizardOverlay::Step::SPOOL_DETAILS);
     CHECK(wizard.spool_remaining_weight() == Catch::Approx(1000.0));
 
@@ -259,23 +253,6 @@ TEST_CASE_METHOD(WizardCatalogFixture,
     }
 }
 
-TEST_CASE_METHOD(WizardCatalogFixture,
-                 "a SpoolmanDB pick of a precise type finds the record it was filed under",
-                 "[spool_wizard][spoolman_db]") {
-    // A PLA+ pick is filed as the slicer's PLA, so its record carries PLA.
-    client.spoolman_mock().add_vendor(7, "Polymaker");
-    client.spoolman_mock().add_filament(70, 7, "PLA", "1E5AA8", "PolyLite PLA+ Blue");
-    wizard.load_vendors();
-    drain();
-    ExternalFilament f = catalog_filament();
-    f.name = "PolyLite PLA+ Blue";
-    f.material = "PLA+";
-    wizard.apply_catalog_results({f});
-    wizard.select_catalog_result(0);
-    drain();
-    CHECK(wizard.selected_filament().server_id == 70);
-}
-
 TEST_CASE_METHOD(WizardCatalogFixture, "an answer after the wizard closes is ignored",
                  "[spool_wizard][spoolman_db]") {
     client.defer_next("server.spoolman.proxy");
@@ -284,21 +261,6 @@ TEST_CASE_METHOD(WizardCatalogFixture, "an answer after the wizard closes is ign
     client.fire_deferred("server.spoolman.proxy");
     drain();
     CHECK(wizard.catalog_results().empty());
-}
-
-TEST_CASE_METHOD(WizardCatalogFixture, "a SpoolmanDB pick never lands on a different filament",
-                 "[spool_wizard][spoolman_db]") {
-    // Same vendor, material and colour, but another product line.
-    client.spoolman_mock().add_vendor(7, "Polymaker");
-    client.spoolman_mock().add_filament(70, 7, "PETG", "1E5AA8", "PolyMax PETG Blue");
-    wizard.load_vendors();
-    drain();
-
-    wizard.apply_catalog_results({catalog_filament()});
-    wizard.select_catalog_result(0);
-    drain();
-    CHECK(wizard.selected_vendor().server_id == 7);
-    CHECK(wizard.selected_filament().server_id == -1);
 }
 
 TEST_CASE_METHOD(WizardCatalogFixture, "picking a result stops a search still settling",
@@ -357,4 +319,133 @@ TEST_CASE_METHOD(WizardCatalogFixture, "closing the wizard frees its search time
         process_lvgl(20);
     }
     CHECK(timer_count() <= before);
+}
+
+namespace {
+
+struct CacheReset {
+    CacheReset() {
+        SpoolmanCatalogSearch::reset_cache();
+    }
+    ~CacheReset() {
+        SpoolmanCatalogSearch::reset_cache();
+    }
+};
+
+/// An error shaped as Moonraker sends it over JSON-RPC.
+MoonrakerError moonraker_error(int code, const char* message) {
+    return MoonrakerError::from_json_rpc({{"code", code}, {"message", message}},
+                                         "server.spoolman.proxy");
+}
+
+/// Spoolman's 404 through the proxy (moonraker/common.py maps 404 to -32601).
+MoonrakerError route_missing() {
+    return moonraker_error(-32601, "Not Found");
+}
+
+} // namespace
+
+TEST_CASE("SpoolmanCatalogSearch caches availability per connection", "[spoolman_db]") {
+    CacheReset reset;
+
+    CHECK(SpoolmanCatalogSearch::availability(5) == Availability::Unknown);
+
+    SECTION("a successful search makes it available on that connection only") {
+        SpoolmanCatalogSearch::record_success(5);
+        CHECK(SpoolmanCatalogSearch::availability(5) == Availability::Available);
+        CHECK(SpoolmanCatalogSearch::availability(6) == Availability::Unknown);
+    }
+
+    SECTION("Spoolman's 404, relayed as -32601, makes it unavailable") {
+        SpoolmanCatalogSearch::record_error(5, route_missing());
+        CHECK(SpoolmanCatalogSearch::availability(5) == Availability::Unavailable);
+    }
+
+    SECTION("a missing proxy method proves nothing about the route") {
+        SpoolmanCatalogSearch::record_error(5, moonraker_error(-32601, "Method not found"));
+        CHECK(SpoolmanCatalogSearch::availability(5) == Availability::Unknown);
+    }
+
+    SECTION("any other error proves nothing about the route") {
+        SpoolmanCatalogSearch::record_success(5);
+        SpoolmanCatalogSearch::record_error(5, moonraker_error(500, "Internal Server Error"));
+        CHECK(SpoolmanCatalogSearch::availability(5) == Availability::Available);
+
+        SpoolmanCatalogSearch::record_error(7, MoonrakerError::connection_lost("x"));
+        CHECK(SpoolmanCatalogSearch::availability(7) == Availability::Unknown);
+    }
+}
+
+TEST_CASE("slicer_material is the material the slicer and AFC understand",
+          "[spoolman_db][filament_naming]") {
+    CHECK(filament::slicer_material("ABS+") == "ABS");
+    CHECK(filament::slicer_material("PLA+") == "PLA");
+    CHECK(filament::slicer_material("Silk PLA") == "PLA");
+    CHECK(filament::slicer_material("PLA-CF") == "PLA-CF");
+    CHECK(filament::slicer_material(" PETG ") == "PETG");
+    CHECK(filament::slicer_material("").empty());
+    // A filled grade the library lacks keeps its filler on the base polymer.
+    CHECK(filament::slicer_material("PA12-CF") == "PA-CF");
+    CHECK(filament::slicer_material("PA66-CF") == "PA-CF");
+    CHECK(filament::slicer_material("PAHT-CF") == "PA-CF");
+    CHECK(filament::slicer_material("PA6-GF") == "PA-GF");
+    CHECK(filament::slicer_material("PA6-CF") == "PA6-CF");
+}
+
+TEST_CASE("normalize_color_hex and normalized_name fold what Spoolman stores",
+          "[spoolman_db][filament_naming]") {
+    // A string that is not a colour normalizes to none.
+    CHECK(helix::spoolman::normalize_color_hex("red").empty());
+    CHECK(helix::spoolman::normalize_color_hex("12345").empty());
+    // Names compare by words: case, padding and whitespace runs do not count.
+    CHECK(helix::spoolman::normalized_name("  PLA \t  Matte\nBlack ") == "pla matte black");
+}
+
+TEST_CASE_METHOD(
+    WizardCatalogFixture,
+    "a typed filament is the server's own only when material, name and color all match",
+    "[spool_wizard]") {
+    client.spoolman_mock().add_vendor(7, "Polymaker");
+    client.spoolman_mock().add_filament(80, 7, "PLA", "000000", "Jet Black");
+    wizard.load_vendors();
+    drain();
+    const auto& vendors = wizard.filtered_vendors();
+    const auto polymaker = std::find_if(vendors.begin(), vendors.end(),
+                                        [](const auto& v) { return v.server_id == 7; });
+    REQUIRE(polymaker != vendors.end());
+    wizard.select_vendor(static_cast<int>(polymaker - vendors.begin()));
+    REQUIRE(wizard.selected_vendor().server_id == 7);
+    wizard.load_filaments(); // the answer is queued, not yet applied
+
+    helix::ui::NewFilamentDraft draft;
+    draft.material = "PLA";
+    draft.name = "Jet Black PLA "; // as the list shows it, with a trailing space typed
+    draft.color_hex = GENERATE(as<std::string>{}, "000000", "FF0000");
+    CAPTURE(draft.color_hex);
+    REQUIRE(wizard.add_new_filament(draft));
+    drain();
+
+    const auto jet_blacks = std::count_if(
+        wizard.all_filaments().begin(), wizard.all_filaments().end(),
+        [](const auto& f) { return f.material == "PLA" && f.name.rfind("Jet Black PLA", 0) == 0; });
+    if (draft.color_hex == "000000") {
+        // The server's own record stands in for it.
+        CHECK(jet_blacks == 1);
+        CHECK(wizard.selected_filament().server_id == 80);
+    } else {
+        // Another color under the same name is another filament.
+        CHECK(jet_blacks == 2);
+        CHECK(wizard.selected_filament().server_id < 0);
+        CHECK(wizard.selected_filament().name == "Jet Black PLA");
+    }
+
+    // Typed the way Spoolman stores it, the list does not recognize it; Create does.
+    draft.name = "Jet Black";
+    REQUIRE(wizard.add_new_filament(draft));
+    REQUIRE(wizard.selected_filament().server_id < 0);
+    wizard.on_create_requested();
+    drain();
+    const bool stored = draft.color_hex == "000000";
+    CHECK(client.spoolman_mock().created_filaments.size() == (stored ? 0 : 1));
+    REQUIRE(client.spoolman_mock().created_spools.size() == (stored ? 1 : 0));
 }

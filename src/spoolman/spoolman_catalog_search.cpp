@@ -190,44 +190,6 @@ std::string new_filament_name(const std::string& product, const std::string& col
     return head + " " + tail;
 }
 
-std::string filament_display_name(const FilamentInfo& filament, const std::string& color_name) {
-    std::string name(text_io::trim(filament.filament_name));
-    return name.empty() ? new_filament_name(filament.material, color_name) : name;
-}
-
-const FilamentInfo* find_similar_filament(const std::vector<FilamentInfo>& filaments,
-                                          const std::string& material, const std::string& color_hex,
-                                          int exclude_id) {
-    const std::string needle = normalize_color_hex(color_hex);
-    if (needle.empty() || material.empty()) {
-        return nullptr;
-    }
-    // The first six digits are the colour; an alpha byte does not move it.
-    const auto wanted = parse_hex_color(needle.substr(0, 6));
-    if (!wanted) {
-        return nullptr;
-    }
-    const FilamentInfo* best = nullptr;
-    int best_distance = FilamentMapper::kColorMatchTolerance + 1;
-    for (const auto& f : filaments) {
-        const std::string hex = normalize_color_hex(f.color_hex);
-        if ((exclude_id > 0 && f.id == exclude_id) || hex.empty() ||
-            filament::slicer_material(f.material) != material) {
-            continue;
-        }
-        const auto rgb = parse_hex_color(hex.substr(0, 6));
-        if (!rgb) {
-            continue;
-        }
-        const int distance = FilamentMapper::color_distance(*wanted, *rgb);
-        if (distance < best_distance) {
-            best = &f;
-            best_distance = distance;
-        }
-    }
-    return best;
-}
-
 namespace {
 
 std::string folded(const std::string& s) {
@@ -276,6 +238,73 @@ const FilamentInfo* find_catalog_filament(const std::vector<FilamentInfo>& filam
         }
     }
     return nullptr;
+}
+
+std::vector<ColorChoice> color_choices(const std::vector<FilamentInfo>& filaments,
+                                       const std::string& vendor_name, const std::string& product,
+                                       const std::string& material) {
+    const std::string wanted_vendor = folded(vendor_name);
+    const std::string wanted_material = folded(material);
+    const std::string head = normalized_name(product);
+    std::vector<ColorChoice> named; // records filed as "<product> <color>"
+    if (wanted_vendor.empty() || wanted_material.empty() || head.empty()) {
+        return named;
+    }
+    for (const FilamentInfo& f : filaments) {
+        if (folded(f.vendor_name) != wanted_vendor || folded(f.material) != wanted_material) {
+            continue;
+        }
+        ColorChoice choice;
+        choice.filament_id = f.id;
+        const std::string list = normalize_color_list(f.multi_color_hexes);
+        const std::string& colors = list.empty() ? f.color_hex : list;
+        size_t pos = 0;
+        while (pos <= colors.size()) {
+            const size_t comma = colors.find(',', pos);
+            const std::string hex = normalize_color_hex(std::string(text_io::trim(
+                colors.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos))));
+            if (const auto rgb = hex.empty() ? std::nullopt : parse_hex_color(hex.substr(0, 6))) {
+                choice.colors.push_back(*rgb);
+                choice.translucent = choice.translucent || hex_color_is_translucent(hex);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+        if (choice.colors.empty()) {
+            continue;
+        }
+        if (choice.colors.size() >= 2) {
+            choice.mode = helix::color_mode::normalize(f.multi_color_direction);
+            if (choice.mode.empty()) {
+                choice.mode = std::string(helix::color_mode::kGradient);
+            }
+        }
+        // The record's name with whitespace runs folded to one space, in its own case: the
+        // same length as normalized_name, so the product's length indexes both.
+        std::string spaced;
+        bool gap = false;
+        for (char c : text_io::trim(f.filament_name)) {
+            if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+                gap = true;
+                continue;
+            }
+            if (gap && !spaced.empty()) {
+                spaced += ' ';
+            }
+            gap = false;
+            spaced += c;
+        }
+        const std::string name = normalized_name(f.filament_name);
+        if (name.compare(0, head.size(), head) == 0 &&
+            (name.size() == head.size() || name[head.size()] == ' ')) {
+            const std::string rest(text_io::trim(spaced.substr(head.size())));
+            choice.name = rest.empty() ? spaced : rest;
+            named.push_back(std::move(choice));
+        }
+    }
+    return named;
 }
 
 } // namespace spoolman

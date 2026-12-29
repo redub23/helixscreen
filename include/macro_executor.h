@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -154,7 +155,8 @@ enum class MacroRunAction {
     ConfirmHeldJob,   ///< A print holds the machine: confirm the macro may move over the part.
     Run,              ///< Execute now with the returned params.
     ConfirmRun,       ///< Ask "Run X?" first, then execute with the returned params.
-    Prompt,           ///< Show the parameter modal, prefilled with the returned params.
+    Prompt,           ///< Show the parameter panel, prefilled with the returned params.
+    NeedsTool,        ///< Send nothing: the macro picks a tool, none is known, and nobody is asked.
     PromptUnknown,    ///< Show the free-form modal, prefilled with the returned params.
 };
 
@@ -163,8 +165,8 @@ enum class MacroRunAction {
 struct MacroRunRequest {
     bool dangerous = false;           ///< is_dangerous_macro() on this printer.
     bool dangerous_confirmed = false; ///< the dangerous-macro dialog was already accepted.
-    bool prompt_for_params = true;    ///< false: never raise the param modal, run with no params.
-    bool confirm_plain_run = false;   ///< ask "Run X?" before a run that raises no param modal.
+    bool prompt_for_params = true;    ///< false: never raise the param panel, run with no params.
+    bool confirm_plain_run = false;   ///< ask "Run X?" before a run that raises no param panel.
     /// A print, running or paused, holds the machine (job_holds_machine()).
     bool job_holds_machine = false;
     bool held_job_confirmed = false; ///< the held-job dialog was already accepted.
@@ -173,6 +175,13 @@ struct MacroRunRequest {
     bool print_control = false;
     /// Candidate values for the macro's declared parameters, keyed by name.
     std::map<std::string, std::string> known_values;
+    /// The number of the tool this run is for (ToolState::gcode_tool_number()). Sent as
+    /// a known value under every parameter that selects_tool(), since the macro acts on
+    /// the first tool without it. Unset where the tool is not known.
+    std::optional<int> tool_number;
+    /// This run is for one of several toolheads. A macro that selects_tool() then runs
+    /// only with a tool named, by tool_number, a saved value or the user.
+    bool needs_tool = false;
     /// The macro's saved defaults (MacroParamDefaults record values), keyed by
     /// name. They prefill the prompt and ride along on unattended runs — where
     /// known_values name the same parameter, the known value wins — but they
@@ -189,14 +198,14 @@ struct MacroRunDecision {
 };
 
 /// Decide how to run a macro: confirm it as dangerous, ask "Run X?", raise the
-/// parameter modal, or run it now. The one rule shared by the macro panel, the
+/// parameter panel, or run it now. The one rule shared by the macro panel, the
 /// favorite-macro widget, the filament router and the quick buttons; each
 /// caller maps the returned action onto its own dialogs and lifetime handling.
 ///
 /// An unconfirmed dangerous macro outranks everything; next, a held job asks
 /// once whether to run anything at all, since any macro may move the toolhead
 /// over the part, except a macro that controls the job itself. A dialog already accepted (either
-/// one) is never followed by "Run X?". A click that will raise no param modal (prompt_for_params
+/// one) is never followed by "Run X?". A click that will raise no param panel (prompt_for_params
 /// false, or the macro takes none) is a plain run, confirmed only when asked and never twice for a
 /// dangerous macro; a plain run carries the saved values overlaid by known_values (the caller's
 /// computed value wins on a shared name), both filtered to the macro's declared
@@ -208,6 +217,10 @@ struct MacroRunDecision {
 /// saved values; its plain run sends them unfiltered, since it declares no
 /// names, and never sends known_values. KNOWN_PARAMS always carries at least
 /// one parameter (MacroParamCache never stores an empty list as known).
+///
+/// The request's tool_number counts as a known value wherever the macro takes a tool.
+/// With needs_tool and no tool named, a run that raises no param panel is NeedsTool
+/// instead of Run or ConfirmRun; a Prompt leaves the caller to require_tool_number().
 [[nodiscard]] MacroRunDecision decide_macro_run(const CachedMacroInfo& cached,
                                                 const MacroRunRequest& req);
 
@@ -216,6 +229,10 @@ struct MacroRunDecision {
 /// A KNOWN_NO_PARAMS macro never prompts, so nothing would ever show or send
 /// what it saved.
 [[nodiscard]] bool macro_takes_saved_defaults(MacroParamKnowledge knowledge);
+
+/// Make the parameter dialog insist on a tool number, and stop it showing the macro's
+/// own default of 0 as the hint. For the Prompt of a needs_tool run with no tool_number.
+void require_tool_number(std::vector<MacroParam>& params);
 
 /// Split a KEY=VALUE map into a MacroParamResult following the macro's declared
 /// parameter shapes: declared-variable names go to result.variables (the

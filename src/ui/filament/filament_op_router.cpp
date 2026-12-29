@@ -3,6 +3,8 @@
 
 #include "filament_op_router.h"
 
+#include "ui_error_reporting.h"
+
 #include "active_material_provider.h"
 #include "ams_backend.h"
 #include "ams_print_routing.h"
@@ -30,34 +32,22 @@ ParamPrompter& prompter_slot() {
     return prompter;
 }
 
-void show_shared_param_modal(const std::string& macro_name, const helix::CachedMacroInfo& cached,
+void show_shared_param_panel(const std::string& macro_name, const helix::CachedMacroInfo& cached,
                              const std::map<std::string, std::string>& prefill,
                              helix::MacroExecuteCallback on_execute) {
     if (cached.knowledge == helix::MacroParamKnowledge::KNOWN_PARAMS) {
-        helix::get_macro_param_modal().show_for_macro(lv_screen_active(), macro_name, cached.params,
-                                                      std::move(on_execute), prefill);
+        helix::get_macro_param_overlay().show_for_macro(
+            lv_screen_active(), macro_name, cached.params, std::move(on_execute), prefill);
         return;
     }
-    helix::get_macro_param_modal().show_for_unknown_params(lv_screen_active(), macro_name,
-                                                           std::move(on_execute), prefill);
+    helix::get_macro_param_overlay().show_for_unknown_params(lv_screen_active(), macro_name,
+                                                             std::move(on_execute), prefill);
 }
 
-} // namespace
-
-void set_filament_param_prompter(ParamPrompter prompter) {
-    prompter_slot() = std::move(prompter);
-}
-
-bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy,
-                             helix::MacroExecuteCallback run,
-                             const std::map<std::string, std::string>& known_values) {
-    if (!run) {
-        spdlog::error("[FilamentRouter] No run callback for macro '{}'", macro_name);
-        return false;
-    }
-
-    const helix::CachedMacroInfo cached = helix::MacroParamCache::instance().get(macro_name);
-
+/// The request a filament dispatch of @p macro_name decides on.
+helix::MacroRunRequest macro_request(const std::string& macro_name, ParamPolicy policy,
+                                     int tool_index,
+                                     const std::map<std::string, std::string>& known_values) {
     // Saved defaults: ask off runs with the saved values, ask on prefills the
     // modal with them. Either way the surface's own policy still applies.
     const helix::MacroParamDefaultRecord defaults =
@@ -71,8 +61,44 @@ bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy,
     req.known_values =
         policy == ParamPolicy::Suppress ? std::map<std::string, std::string>{} : known_values;
     req.saved_values = defaults.values;
+    req.tool_number = ToolState::instance().gcode_tool_number(tool_index);
+    req.needs_tool = ToolState::instance().tool_numbers_pick_heads();
+    return req;
+}
+
+void notify_needs_tool(const std::string& macro_name) {
+    spdlog::warn("[FilamentRouter] '{}' picks a tool and none is known: not sent", macro_name);
+    NOTIFY_WARNING(lv_tr("Can't tell which tool {} is for, so it was not run"), macro_name);
+}
+
+} // namespace
+
+void set_filament_param_prompter(ParamPrompter prompter) {
+    prompter_slot() = std::move(prompter);
+}
+
+bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy, int tool_index,
+                             helix::MacroExecuteCallback run,
+                             const std::map<std::string, std::string>& known_values,
+                             const std::function<void()>& on_refused) {
+    if (!run) {
+        spdlog::error("[FilamentRouter] No run callback for macro '{}'", macro_name);
+        return false;
+    }
+
+    helix::CachedMacroInfo cached = helix::MacroParamCache::instance().get(macro_name);
+
+    const helix::MacroRunRequest req = macro_request(macro_name, policy, tool_index, known_values);
 
     const helix::MacroRunDecision decision = helix::decide_macro_run(cached, req);
+
+    if (decision.action == helix::MacroRunAction::NeedsTool) {
+        notify_needs_tool(macro_name);
+        if (on_refused) {
+            on_refused();
+        }
+        return false;
+    }
 
     if (decision.action == helix::MacroRunAction::Run) {
         if (decision.params.empty()) {
@@ -99,12 +125,26 @@ bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy,
 
     spdlog::info("[FilamentRouter] Macro '{}' takes parameters — prompting ({} prefilled)",
                  macro_name, decision.params.size());
+    if (req.needs_tool && !req.tool_number) {
+        helix::require_tool_number(cached.params);
+    }
     const ParamPrompter& prompter = prompter_slot();
     if (prompter) {
         prompter(macro_name, cached, decision.params, std::move(run));
     } else {
-        show_shared_param_modal(macro_name, cached, decision.params, std::move(run));
+        show_shared_param_panel(macro_name, cached, decision.params, std::move(run));
     }
+    return true;
+}
+
+bool refuse_macro_without_tool(const std::string& macro_name, ParamPolicy policy, int tool_index) {
+    const auto decision =
+        helix::decide_macro_run(helix::MacroParamCache::instance().get(macro_name),
+                                macro_request(macro_name, policy, tool_index, {}));
+    if (decision.action != helix::MacroRunAction::NeedsTool) {
+        return false;
+    }
+    notify_needs_tool(macro_name);
     return true;
 }
 

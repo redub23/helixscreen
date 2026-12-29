@@ -119,12 +119,11 @@ std::vector<std::string> first_listed(const json& objects) {
 
 namespace {
 
-/// The one-line options of a config file's [extruder] section, by lowercased
-/// name, as a restart reads them; nullopt when the file has no [extruder].
-/// Enough for the keys a mock restart reads back, not a config parser.
-std::optional<std::map<std::string, std::string>> extruder_options(const std::string& content) {
-    std::optional<std::map<std::string, std::string>> options;
-    bool in_extruder = false;
+/// Each section's options. Enough for the keys a mock restart reads back, not a config parser.
+std::map<std::string, std::map<std::string, std::string>>
+section_options(const std::string& content) {
+    std::map<std::string, std::map<std::string, std::string>> sections;
+    std::map<std::string, std::string>* current = nullptr;
     std::istringstream lines(content);
     std::string raw;
     while (std::getline(lines, raw)) {
@@ -134,20 +133,17 @@ std::optional<std::map<std::string, std::string>> extruder_options(const std::st
             continue;
         }
         if (line.front() == '[') {
-            in_extruder = line == "[extruder]";
-            if (in_extruder && !options) {
-                options.emplace();
-            }
+            current = &sections[line.substr(1, line.find(']') - 1)];
             continue;
         }
         const auto delim = line.find_first_of(":=");
-        if (!in_extruder || delim == std::string::npos) {
+        if (!current || delim == std::string::npos) {
             continue;
         }
-        (*options)[helix::text_io::to_lower(helix::text_io::trim(line.substr(0, delim)))] =
+        (*current)[helix::text_io::to_lower(helix::text_io::trim(line.substr(0, delim)))] =
             std::string(helix::text_io::trim(line.substr(delim + 1)));
     }
-    return options;
+    return sections;
 }
 
 } // namespace
@@ -172,22 +168,38 @@ void MoonrakerClientMock::Impl::apply_written_config() {
             spdlog::info("[MoonrakerClientMock] Restart keeps the old values of {}", path);
             continue;
         }
-        const auto extruder = extruder_options(content);
-        if (!extruder) {
+        const auto sections = section_options(content);
+        if (path == "printer.cfg") {
+            // configfile.settings lists a skew profile's axes as numbers.
+            skew_sections_ = nlohmann::json::object();
+            for (const auto& [name, options] : sections) {
+                if (name.rfind("skew_correction", 0) != 0) {
+                    continue;
+                }
+                auto& out = skew_sections_[helix::text_io::to_lower(name)];
+                out = nlohmann::json::object();
+                for (const auto& [key, value] : options) {
+                    out[key] = helix::text_io::parse_leading<double>(value).value_or(0.0);
+                }
+            }
+        }
+        const auto extruder = sections.find("extruder");
+        if (extruder == sections.end()) {
             continue;
         }
-        if (const auto nozzle = extruder->find("nozzle_diameter"); nozzle != extruder->end()) {
+        if (const auto nozzle = extruder->second.find("nozzle_diameter");
+            nozzle != extruder->second.end()) {
             if (const auto mm = helix::text_io::parse_leading<double>(nozzle->second);
                 mm && *mm > 0.0) {
                 extruder_nozzle_diameter_ = *mm;
             }
         }
-        const auto control = extruder->find("control");
-        const auto fan = extruder->find("cooling_fan");
-        if (control != extruder->end()) {
+        const auto control = extruder->second.find("control");
+        const auto fan = extruder->second.find("cooling_fan");
+        if (control != extruder->second.end()) {
             extruder_control_ = control->second;
         }
-        extruder_cooling_fan_ = fan != extruder->end() ? fan->second : std::string();
+        extruder_cooling_fan_ = fan != extruder->second.end() ? fan->second : std::string();
         spdlog::info("[MoonrakerClientMock] Restart reads {}: [extruder] control={} "
                      "cooling_fan='{}'",
                      path, kalico_extruder_control(), extruder_cooling_fan_);
@@ -352,6 +364,8 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         }
     }
 
+    append_m1d_objects(mock_objects);
+
     // Add hardware objects from populated lists
     for (const auto& heater : discovery_.heaters()) {
         // Skip if already added (heater_bed, extruder)
@@ -450,6 +464,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         // toolchanger_addon keys off exactly these names.
         mock_objects.push_back("zmod");
         mock_objects.push_back("zmod_color");
+        mock_objects.push_back("gcode_macro PURGE_FILAMENT");
         mock_objects.push_back("save_variables");
         // Stock firmware's second X/Y driver latch, which its pressure-advance
         // sweep sets ([pa_adjust] in printer.base.cfg).
@@ -564,12 +579,14 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
             // The Kalico port's K2 Plus (tests/fixtures/printers/
             // creality_k2_plus_jacobean.json): `[belt_mdl x]` / `[belt_mdl y]`
             // tensioners, the BELT_TENSION macro, and motor_control's Python
-            // CALIBRATE_CUT_POS, which is no gcode_macro. `box` rides on
-            // is_mock_cfs() (HELIX_MOCK_AMS=cfs); the cutter calibration needs it.
+            // CALIBRATE_CUT_POS, which is no gcode_macro, and the nozzle load
+            // cell's `prtouch`, which homes Z before every print in the mixed
+            // probe mode. `box` rides on is_mock_cfs() (HELIX_MOCK_AMS=cfs); the
+            // cutter calibration needs it.
             for (const char* obj :
                  {"motor_control", "fan_feedback", "temperature_sensor mcu_temp",
                   "chamber_heater_circulation_fan chamber_heater_fan", "belt_mdl x", "belt_mdl y",
-                  "gcode_macro BELT_TENSION", "led_idle_manager"}) {
+                  "gcode_macro BELT_TENSION", "led_idle_manager", "prtouch"}) {
                 mock_objects.push_back(obj);
             }
             break;
@@ -936,7 +953,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     if (is_mock_zmod_ifs()) {
         for (const char* obj :
              {"zmod", "zmod_ifs", "zmod_color", "save_variables", "gcode_macro SAVE_ZMOD_DATA",
-              "filament_motion_sensor ifs_motion_sensor",
+              "gcode_macro _TEST_POINT", "filament_motion_sensor ifs_motion_sensor",
               "filament_switch_sensor head_switch_sensor"}) {
             if (std::find(mock_objects.begin(), mock_objects.end(), obj) == mock_objects.end()) {
                 mock_objects.push_back(obj);
@@ -952,6 +969,11 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     // with HELIX_MOCK_PRINTER=k1 to latch the K1 stock dialect.
     if (is_mock_cfs()) {
         mock_objects.push_back("box");
+        // A K2 Plus running the community box.py also carries the plugin's force gauge.
+        if (const char* fork = std::getenv("HELIX_MOCK_CFS_FORK");
+            fork != nullptr && std::string_view(fork) == "k2plus") {
+            mock_objects.push_back("helix_pa_gauge");
+        }
         spdlog::info("[MoonrakerClientMock] CFS mock: box status object");
     }
 
@@ -981,6 +1003,8 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     // neutral object, which real discovery hands the generic backend.
     if (is_mock_lane_status()) {
         mock_objects.push_back("lane_status");
+    }
+    if (is_mock_lane_tags()) {
         mock_objects.push_back(kMockLaneTagsObject);
     }
 
@@ -1026,7 +1050,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         mock_config["pa_adjust"] = json::object();
     }
     // Add gcode_macro entries for param detection (shared with configfile.config response)
-    mock_config.merge_patch(mock_internal::get_mock_gcode_macro_config());
+    mock_config.merge_patch(mock_internal::get_mock_gcode_macro_config(printer_type_));
     mock_config.merge_patch(skip_wrapper_sections());
     // Probe section — shared with the configfile.config query/subscribe responses
     // so all three payloads describe the same probe.
@@ -1050,6 +1074,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     const bool awd =
         std::find(all_objects.begin(), all_objects.end(), "motors_sync") != all_objects.end();
     awd_steppers_.store(awd);
+    mock_config["extruder"] = helix::mock::kMockExtruderDrive;
     mock_config.merge_patch(awd_stepper_sections());
     mock_config["stepper_z"] = {{"position_min", axis_min.z},
                                 {"position_max", axis_max.z},
@@ -1061,6 +1086,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         mock_config.merge_patch(indx_config_sections());
     }
     mock_config.merge_patch(medusa_config_sections());
+    mock_config.merge_patch(m1d_config_sections(/*as_settings=*/false));
     mock_config.merge_patch(helix::mock::mock_temperature_sensor_config(discovery_.sensors()));
 
     std::unordered_set<std::string> macros_snapshot;
@@ -1070,6 +1096,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         hw.parse_probe_xy_offset(mock_config);
         hw.parse_z_position_endstop(mock_config);
         hw.parse_calibration_in_config(mock_config);
+        hw.parse_extruder_drives(mock_config);
         if (awd) {
             hw.parse_stepper_geometry(mock_config);
         }
@@ -1278,6 +1305,7 @@ void MoonrakerClientMock::Impl::populate_hardware() {
         spdlog::debug("[MoonrakerClientMock] {} mock: registered {} extruders",
                       is_mock_medusahc() ? "MedusaHC" : "Toolchanger", tools);
     }
+    append_m1d_heaters(discovery_.heaters(), discovery_.sensors());
     // klipper-toolchanger refuses a [fan] beside tool fans: each tool carries a
     // fan_generic part fan and a heater_fan on its own extruder instead.
     if (has_toolchanger_tool_fans()) {

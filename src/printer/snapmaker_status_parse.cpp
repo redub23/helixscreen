@@ -130,7 +130,7 @@ SnapmakerRfidInfo parse_rfid_info(const nlohmann::json& json) {
         info.weight_g = *v;
     }
     // COLOR_NUMS counts the RGB_n fields the tag carries; one is the plain
-    // colour ARGB_COLOR already states.
+    // color ARGB_COLOR already states.
     const int color_nums = json_util::safe_int(json, "COLOR_NUMS", 1);
     if (color_nums >= 2) {
         std::string joined;
@@ -198,8 +198,8 @@ FilamentDetectDelta parse_filament_detect(const nlohmann::json& detect) {
 }
 
 std::optional<ams::ColorReading> color_from_rgba_hex(const std::string& hex) {
-    // Only an Observed reading is a colour; an empty or malformed value leaves
-    // the slot's colour as it was.
+    // Only an Observed reading is a color; an empty or malformed value leaves
+    // the slot's color as it was.
     const auto reading = ams::read_lane_color(hex);
     if (reading.kind != ams::ColorReadingKind::Observed) {
         return std::nullopt;
@@ -294,6 +294,7 @@ PrintTaskConfigDelta parse_print_task_config(const nlohmann::json& status) {
     d.filament_vendor = ams::read_indexed<std::string, kToolCount>(ptc, "filament_vendor");
     d.filament_sub_type = ams::read_indexed<std::string, kToolCount>(ptc, "filament_sub_type");
     d.filament_official = ams::read_indexed<bool, kToolCount>(ptc, "filament_official");
+    d.filament_spool_id = ams::read_indexed<int, kToolCount>(ptc, "filament_spool_id");
     d.filament_color_rgba = ams::read_indexed<std::string, kToolCount>(ptc, "filament_color_rgba");
     d.filament_color_multi = ams::read_indexed<ColorRecord, kToolCount>(
         ptc, "filament_color_multi", [](const nlohmann::json& entry) -> std::optional<ColorRecord> {

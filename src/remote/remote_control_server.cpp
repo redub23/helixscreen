@@ -11,6 +11,7 @@
 #include "ui_spinner.h"
 #include "ui_toast_manager.h"
 
+#include "action_prompt_modal.h"
 #include "app_globals.h"
 #include "core/http_executor.h"
 #include "core/subject.h"
@@ -25,13 +26,18 @@
 #include "klipper_config_includes.h"
 #include "logging_init.h"
 #include "mock_scenarios.h"
+#include "motion_probe.h"
 #include "printer_network_state.h"
 #ifdef HELIX_ENABLE_MOCKS
 #include "moonraker_client_mock.h"
 #endif
+#include "ui_ams_context_menu.h"
+#include "ui_external_spool_menu.h"
 #include "ui_perf_report.h"
 #include "ui_utils.h"
 
+#include "ams_backend.h"
+#include "ams_state.h"
 #include "panel_factory.h"
 #include "panel_widget_config.h"
 #include "panel_widget_manager.h"
@@ -69,6 +75,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace helix {
@@ -367,6 +374,7 @@ void RemoteControlServer::wake_and_await_screen() {
 // (below) needs to resolve its --target before that point.
 static lv_obj_t* resolve_widget(const nlohmann::json& params,
                                 std::vector<lv_obj_t*>* name_matches = nullptr);
+static std::string active_screen_label();
 
 // Built-in handlers
 
@@ -386,9 +394,11 @@ void RemoteControlServer::register_builtin_handlers() {
     handlers_["screenshot"] = [this](const nlohmann::json& p) { return handle_screenshot(p); };
     handlers_["status"] = [this](const nlohmann::json& p) { return handle_status(p); };
     handlers_["perf"] = [this](const nlohmann::json& p) { return handle_perf(p); };
+    handlers_["motion"] = [this](const nlohmann::json& p) { return handle_motion(p); };
     handlers_["demo"] = [this](const nlohmann::json& p) { return handle_demo(p); };
+    handlers_["open"] = [this](const nlohmann::json& p) { return handle_open(p); };
 
-    // Phase 2: Subject get/set/list/wait_for
+    // Subject get/set/list/wait_for
     handlers_["get"] = [this](const nlohmann::json& p) { return handle_get_subject(p); };
     handlers_["set"] = [this](const nlohmann::json& p) { return handle_set_subject(p); };
     handlers_["list_subjects"] = [this](const nlohmann::json& p) {
@@ -400,7 +410,7 @@ void RemoteControlServer::register_builtin_handlers() {
     handlers_["resize"] = [this](const nlohmann::json& p) { return handle_resize(p); };
     handlers_["unfreeze"] = [this](const nlohmann::json& p) { return handle_unfreeze(p); };
 
-    // Phase 3: Widget interaction + scenarios
+    // Widget interaction + scenarios
     handlers_["click"] = [this](const nlohmann::json& p) { return handle_click(p); };
     handlers_["set_widget_value"] = [this](const nlohmann::json& p) {
         return handle_set_widget_value(p);
@@ -541,24 +551,10 @@ nlohmann::json RemoteControlServer::handle_reset(const nlohmann::json& /*params*
         // itself dispatched through UpdateQueue). empty() only counts
         // non-exiting entries, so it flips to true as soon as every modal has
         // been marked -- no need to wait out the exit animation here.
-        int modals_cleared = 0;
-        constexpr int kMaxModalDepth = 16; // matching MAX_DEPTH's reasoning below
-        while (!ModalStack::instance().empty() && modals_cleared < kMaxModalDepth) {
-            lv_obj_t* top = Modal::get_top();
-            if (!top) {
-                break;
-            }
-            // External, not Programmatic: the reset is not the dialog's caller,
-            // so a caller holding state the buttons resolve (the print-gate
-            // guard) still learns about the close through on_dismiss.
-            Modal::hide(top, ModalCloseReason::External);
-            modals_cleared++;
-        }
-        if (modals_cleared == kMaxModalDepth && !ModalStack::instance().empty()) {
-            spdlog::warn("[RemoteControlServer] reset: modal stack still non-empty after "
-                         "{} dismissals -- hit the safety cap, something isn't draining",
-                         kMaxModalDepth);
-        }
+        const int modals_cleared = Modal::hide_all();
+
+        // A prompt in its panel form closes as its dialog does here: sending nothing.
+        helix::ui::get_action_prompt_overlay().end_externally();
 
         // Toasts: ToastManager::hide() dismisses every visible toast (also via
         // safe_delete_deferred_raw internally). There is no public exact count --
@@ -642,10 +638,34 @@ nlohmann::json RemoteControlServer::handle_log(const nlohmann::json& params) {
             {"capacity", helix::logging::ring_buffer_capacity()}};
 }
 
+namespace {
+
+/// Closes the topmost open modal through its own ESC path, so a backdrop tap and this
+/// dismiss run the same on_escape()/on_dismiss callbacks. Returns the component the
+/// modal was built from, or nullopt when none is open. UI thread only.
+std::optional<std::string> dismiss_top_modal() {
+    ModalStack& modals = ModalStack::instance();
+    lv_obj_t* dialog = modals.top_dialog();
+    lv_obj_t* backdrop = dialog ? modals.backdrop_for(dialog) : nullptr;
+    if (backdrop == nullptr) {
+        return std::nullopt;
+    }
+    std::string component = modals.component_name_for(dialog);
+    uint32_t esc = LV_KEY_ESC;
+    lv_obj_send_event(backdrop, LV_EVENT_KEY, &esc);
+    return component;
+}
+
+} // namespace
+
 nlohmann::json RemoteControlServer::handle_go_back(const nlohmann::json& /*params*/) {
     return execute_on_ui_thread([]() -> nlohmann::json {
+        // An open modal sits above every overlay: Back closes it first.
+        if (std::optional<std::string> modal = dismiss_top_modal()) {
+            return {{"success", true}, {"closed", "modal"}, {"modal", *modal}};
+        }
         bool result = helix::nav::go_back();
-        return {{"success", result}};
+        return {{"success", result}, {"closed", result ? "overlay" : "nothing"}};
     });
 }
 
@@ -687,6 +707,41 @@ nlohmann::json RemoteControlServer::handle_perf(const nlohmann::json& /*params*/
     return execute_on_ui_thread([]() -> nlohmann::json {
         return helix::ui_perf_to_json(helix::capture_ui_perf(lv_display_get_default()));
     });
+}
+
+nlohmann::json RemoteControlServer::handle_motion(const nlohmann::json& params) {
+    auto& probe = helix::remote::MotionProbe::instance();
+    const std::string action = params.value("action", std::string());
+    if (action == "start") {
+        return execute_on_ui_thread([&probe]() -> nlohmann::json {
+            wake_display();
+            probe.start();
+            return {{"recording", true}};
+        });
+    }
+    if (action == "stop") {
+        return execute_on_ui_thread([&probe]() { return probe.stop(); });
+    }
+    if (action != "flick") {
+        throw std::invalid_argument("motion takes start, stop or flick");
+    }
+    helix::remote::FlickScript script;
+    std::tie(script.x, script.y) = required_point(params);
+    script.dx = params.value("dx", 0);
+    script.dy = params.value("dy", 0);
+    script.ms = std::clamp(params.value("ms", script.ms), 10, 5000);
+    script.hz = std::clamp(params.value("hz", script.hz), 10, 1000);
+    script.hold_ms = std::clamp(params.value("hold_ms", script.hold_ms), 0, 5000);
+    script.press_ms = std::clamp(params.value("press_ms", script.press_ms), 0, 5000);
+    execute_on_ui_thread([&probe]() -> nlohmann::json {
+        wake_display();
+        if (!probe.ensure_pointer()) {
+            throw std::runtime_error("No display for the scripted finger");
+        }
+        return nullptr;
+    });
+    probe.flick(script, [this] { return running_.load(); });
+    return {{"played", true}};
 }
 
 nlohmann::json RemoteControlServer::handle_list_callbacks(const nlohmann::json& /*params*/) {
@@ -844,6 +899,52 @@ nlohmann::json RemoteControlServer::handle_demo(const nlohmann::json& params) {
     });
 }
 
+// Opens an overlay through the call the screen that normally raises it makes, so the
+// result is the overlay a tap would open, not a lookalike.
+//   spool-editor external   the external spool's editor
+//   spool-editor <lane>     the lane editor for AMS lane <lane>
+nlohmann::json RemoteControlServer::handle_open(const nlohmann::json& params) {
+    const std::string name = required_string(params, "name");
+    const std::string arg = params.value("arg", std::string());
+    static constexpr const char* kOverlays = "spool-editor [external|<lane>]";
+
+    if (name != "spool-editor") {
+        throw std::invalid_argument("Unknown overlay: " + name + " (valid: " + kOverlays + ")");
+    }
+    if (arg.empty()) {
+        throw std::invalid_argument("spool-editor needs 'external' or a lane number");
+    }
+    const bool external = arg == "external";
+    long lane = -1;
+    if (!external) {
+        if (arg.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("spool-editor takes 'external' or a lane number, not '" +
+                                        arg + "'");
+        }
+        lane = std::strtol(arg.c_str(), nullptr, 10);
+    }
+
+    return execute_on_ui_thread([external, lane, name, arg]() -> nlohmann::json {
+        wake_display();
+        if (external) {
+            helix::ui::open_external_spool_editor(lv_screen_active());
+        } else {
+            AmsBackend* backend = AmsState::instance().get_backend();
+            if (!backend) {
+                throw std::invalid_argument("No AMS backend: only 'spool-editor external' opens");
+            }
+            const int lanes = backend->get_system_info().total_slots;
+            if (lane >= lanes) {
+                throw std::invalid_argument("Lane " + arg + " does not exist: this system has " +
+                                            std::to_string(lanes) + " lane(s)");
+            }
+            helix::ui::open_slot_editor(lv_screen_active(), get_moonraker_api(),
+                                        static_cast<int>(lane));
+        }
+        return {{"opened", name}, {"arg", arg}, {"active_screen", active_screen_label()}};
+    });
+}
+
 nlohmann::json RemoteControlServer::handle_status(const nlohmann::json& /*params*/) {
     return execute_on_ui_thread([]() -> nlohmann::json {
         auto& nav = NavigationManager::instance();
@@ -861,7 +962,7 @@ nlohmann::json RemoteControlServer::handle_status(const nlohmann::json& /*params
     });
 }
 
-// Phase 2: Subject handlers
+// Subject handlers
 
 static const char* subject_type_name(lv_subject_type_t type) {
     switch (type) {
@@ -1168,7 +1269,7 @@ nlohmann::json RemoteControlServer::handle_wait_for(const nlohmann::json& params
     }
 }
 
-// Phase 3: Widget interaction + scenario handlers
+// Widget interaction + scenario handlers
 
 // Name globbing
 
@@ -1298,13 +1399,26 @@ static lv_obj_t* resolve_widget(const nlohmann::json& params,
         std::vector<lv_obj_t*> ambiguous;
         lv_obj_t* found = resolve_path(*path, scope, &ambiguous);
         if (!found && !ambiguous.empty()) {
-            std::string msg = "Ambiguous path segment — " + std::to_string(ambiguous.size()) +
-                              " siblings share that name: ";
+            std::string msg = "Ambiguous path '" + *path + "' — " +
+                              std::to_string(ambiguous.size()) + " widgets fit: ";
             for (size_t i = 0; i < ambiguous.size() && i < 8; i++) {
                 msg += (i ? ", " : "") + path_of(ambiguous[i]);
             }
-            msg += " — add an index, e.g. name[0]";
+            msg += " — add more leading segments, use name[k], or give the full path";
             throw std::invalid_argument(msg);
+        }
+        if (!found && !helix::is_bare_path(*path)) {
+            // Nothing carries the whole tail; widgets that share its last segment are
+            // the likeliest intent, so name them rather than a bare "not found".
+            const std::vector<lv_obj_t*> near = find_by_last_segment(*path, scope);
+            if (!near.empty()) {
+                std::string msg = "No widget path ends in '" + *path + "'; " +
+                                  std::to_string(near.size()) + " share its last segment: ";
+                for (size_t i = 0; i < near.size() && i < 8; i++) {
+                    msg += (i ? ", " : "") + path_of(near[i]);
+                }
+                throw std::invalid_argument(msg);
+            }
         }
         return found;
     }
@@ -2218,9 +2332,44 @@ lv_obj_t* find_text_descendant(lv_obj_t* root) {
 
 } // namespace
 
+namespace {
+
+/// Every label readable on the current screen, in reading order, one entry and one
+/// printable line each.
+nlohmann::json dump_visible_labels() {
+    nlohmann::json labels = nlohmann::json::array();
+    nlohmann::json lines = nlohmann::json::array();
+    // An open dialog's backdrop covers everything behind it: only the dialog reads.
+    ModalStack& modals = ModalStack::instance();
+    lv_obj_t* dialog = modals.top_dialog();
+    if (dialog) {
+        lines.push_back("(dialog " + modals.component_name_for(dialog) +
+                        "; the screen behind it is covered)");
+    }
+    for (lv_obj_t* label : helix::visible_labels_in_reading_order(dialog)) {
+        lv_area_t box;
+        lv_obj_get_coords(label, &box);
+        char name[128];
+        lv_obj_get_name_resolved(label, name, sizeof(name));
+        const std::string text = lv_label_get_text(label);
+        const std::string path = path_of(label);
+        labels.push_back(
+            {{"text", text}, {"name", name}, {"path", path}, {"x", box.x1}, {"y", box.y1}});
+        lines.push_back("y=" + std::to_string(box.y1) + " x=" + std::to_string(box.x1) + "  \"" +
+                        text + "\"  " + name + "  " + path);
+    }
+    nlohmann::json result = {{"labels", labels}, {"count", labels.size()}, {"lines", lines}};
+    if (dialog) {
+        result["dialog"] = modals.component_name_for(dialog);
+    }
+    return result;
+}
+
+} // namespace
+
 nlohmann::json RemoteControlServer::handle_text(const nlohmann::json& params) {
     if (!params.contains("name") && !params.contains("path")) {
-        throw std::invalid_argument("Missing required parameter: name or path");
+        return execute_on_ui_thread([]() -> nlohmann::json { return dump_visible_labels(); });
     }
 
     return execute_on_ui_thread([params]() -> nlohmann::json {
@@ -2495,20 +2644,34 @@ nlohmann::json RemoteControlServer::handle_key(const nlohmann::json& params) {
         codes.push_back(*code);
     }
     return execute_on_ui_thread([codes, names = *keys]() -> nlohmann::json {
-        // Key navigation acts on the default group; without one no key reaches anything.
-        if (lv_group_get_default() == nullptr) {
-            throw std::runtime_error("No keypad group: key navigation is not set up");
-        }
+        nlohmann::json closed = nlohmann::json::array();
         for (uint32_t code : codes) {
+            // Back goes to an open modal before any focused control, as it does for a
+            // user: a dialog is on top whichever widget behind it holds the focus.
+            if (code == LV_KEY_ESC) {
+                if (std::optional<std::string> modal = dismiss_top_modal()) {
+                    closed.push_back("modal:" + *modal);
+                    continue;
+                }
+            }
+            // Key navigation acts on the default group; without one no key reaches anything.
+            if (lv_group_get_default() == nullptr) {
+                throw std::runtime_error("No keypad group: key navigation is not set up");
+            }
             if (!RemoteKeypad::instance().press(code)) {
                 throw std::runtime_error("No display available for the synthetic keypad");
             }
         }
         lv_group_t* group = lv_group_get_default();
         lv_obj_t* focused = group ? lv_group_get_focused(group) : nullptr;
-        return {{"keys", names},
-                {"focused", focused ? nlohmann::json(path_of(focused)) : nlohmann::json()},
-                {"editing", group != nullptr && lv_group_get_editing(group)}};
+        nlohmann::json result = {
+            {"keys", names},
+            {"focused", focused ? nlohmann::json(path_of(focused)) : nlohmann::json()},
+            {"editing", group != nullptr && lv_group_get_editing(group)}};
+        if (!closed.empty()) {
+            result["closed"] = closed;
+        }
+        return result;
     });
 }
 
@@ -2606,8 +2769,7 @@ static void geom_walk(lv_obj_t* obj, const std::string& path, int depth, nlohman
 
     nlohmann::json e;
     e["path"] = path;
-    const char* name = lv_obj_get_name(obj);
-    e["name"] = name ? name : "";
+    e["name"] = resolved_name(obj);
     // Coordinates are relative to the parent; absolute screen coords come from the
     // object's own area, which is what a screenshot measurement compares against.
     lv_area_t area;
@@ -2635,7 +2797,8 @@ static void geom_walk(lv_obj_t* obj, const std::string& path, int depth, nlohman
     }
     uint32_t count = lv_obj_get_child_count(obj);
     for (uint32_t i = 0; i < count; i++) {
-        geom_walk(lv_obj_get_child(obj, i), path + "/" + std::to_string(i), depth - 1, out);
+        lv_obj_t* child = lv_obj_get_child(obj, i);
+        geom_walk(child, path + "/" + path_segment_for(child), depth - 1, out);
     }
 }
 
@@ -2652,7 +2815,7 @@ nlohmann::json RemoteControlServer::handle_geom(const nlohmann::json& params) {
             throw std::invalid_argument("Widget not found: " + target_label(params));
         }
         nlohmann::json widgets = nlohmann::json::array();
-        geom_walk(obj, target_label(params), depth, widgets);
+        geom_walk(obj, path_of(obj), depth, widgets);
         // Each entry's "hidden" is that widget's own flag; "hidden_by" names the
         // ancestor that keeps the measured widget off screen when there is one.
         nlohmann::json result = {{"widgets", widgets}, {"resolved_path", path_of(obj)}};

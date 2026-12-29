@@ -9,6 +9,8 @@
 
 #include "printer_capabilities_state.h"
 
+#include "calibration_routines.h"
+#include "camera_view_settings.h"
 #include "chamber_air_modes.h"
 #include "core/subject.h"
 #include "core/update_queue.h"
@@ -25,6 +27,8 @@
 #include "webcam_selection.h"
 
 #include <spdlog/spdlog.h>
+
+#include <algorithm>
 
 namespace helix {
 
@@ -74,10 +78,12 @@ constexpr CapabilityDef kCapabilityDefs[] = {
     {Capability::HasToolOffsetCal, "printer_has_tool_offset_cal", 0},
     {Capability::HideManualZCalibration, "hide_manual_z_calibration", 0},
     {Capability::HasPaCal, "printer_has_pa_cal", 0},
+    {Capability::CanAddPaCal, "printer_can_add_pa_cal", 0},
     {Capability::HasStepperResonanceCal, "printer_has_stepper_resonance_cal", 0},
     {Capability::SupportsRippleCheck, "printer_supports_ripple_check", 0},
     {Capability::HasWebcam, "printer_has_webcam", 0},
     {Capability::WebcamCount, "webcam_count", 0},
+    {Capability::WebcamListGeneration, "webcam_list_generation", 0},
     {Capability::HasExtraFans, "printer_has_extra_fans", 0},
     {Capability::PowerDeviceCount, "power_device_count", 0},
     {Capability::SensorCount, "sensor_count", 0},
@@ -90,6 +96,7 @@ constexpr CapabilityDef kCapabilityDefs[] = {
     {Capability::MotorCompensationOn, "printer_motor_compensation_on", 0},
     {Capability::MotorCompensationCalibrated, "printer_motor_compensation_calibrated", 0},
     {Capability::HardwareGeneration, "printer_hardware_generation", 0},
+    {Capability::HardwareDiscovered, "printer_hardware_discovered", 0},
 };
 static_assert(std::size(kCapabilityDefs) == kCapabilityCount);
 
@@ -320,13 +327,18 @@ void PrinterCapabilitiesState::set_hardware(const PrinterDiscovery& hardware,
     // Automatic pressure advance calibration. Which firmwares can measure it,
     // and how, belongs to helix::pacal - this only asks whether one matched.
     set_capability(Capability::HasPaCal, helix::pacal::is_supported(hardware) ? 1 : 0);
+    set_capability(Capability::CanAddPaCal, helix::pacal::can_add_measuring(hardware) ? 1 : 0);
     set_capability(Capability::HasStepperResonanceCal,
                    helix::stepper_resonance_cal::resolve(hardware).present() ? 1 : 0);
+    // The check pairs X moves with stepper_x and one accelerometer, which is another
+    // motor and another head where the firmware switches carriages with the tool.
     set_capability(
         Capability::SupportsRippleCheck,
-        helix::calibration::ripple::ripple_check_supported(
-            hardware.kinematics(), hardware.has_accelerometer(),
-            hardware.motor_geometry(helix::calibration::ripple::MotorId::StepperX).has_value())
+        !helix::calibration::firmware_measures_shapers(hardware) &&
+                helix::calibration::ripple::ripple_check_supported(
+                    hardware.kinematics(), hardware.has_accelerometer(),
+                    hardware.motor_geometry(helix::calibration::ripple::MotorId::StepperX)
+                        .has_value())
             ? 1
             : 0);
 
@@ -354,6 +366,10 @@ void PrinterCapabilitiesState::on_language_changed() {
     render_tool_offset_cal_description();
 }
 
+void PrinterCapabilitiesState::set_hardware_discovered(bool discovered) {
+    set_capability(Capability::HardwareDiscovered, discovered ? 1 : 0);
+}
+
 void PrinterCapabilitiesState::bump_hardware_generation() {
     set_capability(Capability::HardwareGeneration,
                    capability_value(Capability::HardwareGeneration) + 1);
@@ -378,6 +394,8 @@ void PrinterCapabilitiesState::set_webcams(std::vector<WebcamInfo> cams) {
     async_lifetime_.defer(
         "PrinterCapabilitiesState::set_webcams", [this, cams = std::move(cams)]() mutable {
             webcams_ = std::move(cams);
+            // Before the subjects below start any view of these cameras.
+            camera_views::adopt_tile_settings(webcams_);
             auto feed = webcam::auto_pick(webcams_);
             webcam_stream_url_ = feed ? feed->stream_url : "";
             webcam_snapshot_url_ = feed ? feed->snapshot_url : "";
@@ -391,6 +409,9 @@ void PrinterCapabilitiesState::set_webcams(std::vector<WebcamInfo> cams) {
             }
             set_capability(Capability::HasWebcam, feed ? 1 : 0);
             set_capability(Capability::WebcamCount, named);
+            // Last: its observers read the whole list, whose count can stay the same.
+            set_capability(Capability::WebcamListGeneration,
+                           capability_value(Capability::WebcamListGeneration) + 1);
             spdlog::debug("[PrinterCapabilitiesState] Webcams: {} listed ({} named), "
                           "auto-pick={} stream_url={} flip_h={} flip_v={} target_fps={}",
                           webcams_.size(), named, feed ? feed->name : "<none>", webcam_stream_url_,

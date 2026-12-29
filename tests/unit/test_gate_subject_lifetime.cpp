@@ -26,9 +26,9 @@
 #include "printer_state.h"
 #include "src/ui/panel_widgets/dryer_model.h"
 #include "temperature_sensor_manager.h"
+#include "tool_state.h"
 #include "width_sensor_manager.h"
 
-#include <cstring>
 #include <functional>
 #include <set>
 #include <string>
@@ -77,6 +77,8 @@ const std::vector<std::pair<std::string, Owner>>& owners() {
         t.emplace_back("perf_available",
                        Owner{[] { perf::PerformanceState::instance().init_subjects(); },
                              [] { perf::PerformanceState::instance().deinit_subjects(); }});
+        t.emplace_back("tool_heads_many", Owner{[] { ToolState::instance().init_subjects(); },
+                                                [] { ToolState::instance().deinit_subjects(); }});
         const Owner printer{[] { get_printer_state().init_subjects(true); },
                             [] { get_printer_state().deinit_subjects(); }};
         for (const char* n :
@@ -112,29 +114,21 @@ TEST_CASE_METHOD(LVGLTestFixture,
     }
 }
 
-TEST_CASE("gate_subject_lifetime: every widget gate subject has an owner row",
+TEST_CASE("gate_subject_lifetime: every gate subject has an owner row",
           "[panel_widget][manager][observer]") {
+    // Subjects a widget gates on, and subjects the shipped default table `requires`: both
+    // re-resolve the layout, so both need an owner.
     std::set<std::string> covered;
     for (const auto& row : owners())
         covered.insert(row.first);
+    const auto in_table =
+        helix::layout::subjects_named_by(*PanelWidgetConfig::load_default_table());
+    REQUIRE_FALSE(in_table.empty());
+    std::set<std::string> names(in_table.begin(), in_table.end());
     for (const auto& def : get_all_widget_defs()) {
-        if (!def.hardware_gate_subject)
-            continue;
-        INFO("gate subject " << def.hardware_gate_subject);
-        CHECK(covered.count(def.hardware_gate_subject) == 1);
-        CHECK(gate_subject_lifetime(def.hardware_gate_subject) != nullptr);
+        if (def.hardware_gate_subject)
+            names.insert(def.hardware_gate_subject);
     }
-}
-
-TEST_CASE("gate_subject_lifetime: every subject the shipped default table names has an owner row",
-          "[panel_widget][manager][observer]") {
-    // A `requires` subject re-resolves the live default exactly like a widget
-    // gate, so it needs the same owner mapping.
-    std::set<std::string> covered;
-    for (const auto& row : owners())
-        covered.insert(row.first);
-    const auto names = helix::layout::subjects_named_by(*PanelWidgetConfig::load_default_table());
-    REQUIRE_FALSE(names.empty());
     for (const auto& name : names) {
         INFO("subject " << name);
         CHECK(covered.count(name) == 1);

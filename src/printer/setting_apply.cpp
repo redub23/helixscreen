@@ -222,15 +222,18 @@ void SettingApplier::run_restart(IMoonrakerAPI& api, std::shared_ptr<const Setti
                                    Route::Restart, error));
         });
     };
-    editor_.safe_multi_edit(
-        api, shared->section, shared->edits,
-        [this, token, done]() {
-            token.defer("SettingApplier::restarted", [this, done]() {
-                finish(done, result_of(Outcome::Applied, Route::Restart));
-            });
-        },
-        on_error, restart_timeout_ms_, expected_after_restart(*shared),
-        system::RestartKind::Klipper);
+    auto restarted = [this, token, done]() {
+        token.defer("SettingApplier::restarted",
+                    [this, done]() { finish(done, result_of(Outcome::Applied, Route::Restart)); });
+    };
+    if (!shared->files.empty()) {
+        editor_.safe_write_files(api, shared->files, restarted, on_error, restart_timeout_ms_,
+                                 expected_after_restart(*shared));
+        return;
+    }
+    editor_.safe_multi_edit(api, shared->section, shared->edits, restarted, on_error,
+                            restart_timeout_ms_, expected_after_restart(*shared),
+                            system::RestartKind::Klipper);
 }
 
 void SettingApplier::save_then_apply(IMoonrakerAPI& api,
@@ -265,6 +268,13 @@ void SettingApplier::send_live_command(IMoonrakerAPI& api,
     if (blocked) {
         spdlog::warn("[SettingApply] Saved, not sending '{}': {}", change->live_gcode, blocked);
         finish(done, result_of(Outcome::SavedForNextRestart, Route::Live, lv_tr(blocked)));
+        return;
+    }
+    if (change->live_unproven) {
+        spdlog::info(
+            "[SettingApply] Saved, not sending '{}': the printer has not shown it knows it",
+            change->live_gcode);
+        finish(done, result_of(Outcome::SavedForNextRestart, Route::Live));
         return;
     }
     spdlog::info("[SettingApply] {}", change->live_gcode);

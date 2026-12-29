@@ -51,11 +51,9 @@ static const char* kProgramName = "helix-screen ctl";
 
 // Help text
 //
-// ONE table drives both `ctl help` and the REPL's `help`. They used to be two
-// hand-maintained printf blocks and had already drifted: `geom` and `get_const`
-// were absent from the CLI listing, and the REPL listing was missing those plus
-// cd/pwd/back/demo/focus/scroll/text/wake/press/move/release. A command you
-// cannot discover is a command nobody uses.
+// ONE table drives both `ctl help` and the REPL's `help`, so neither listing can
+// omit a command the other shows. A command you cannot discover is a command
+// nobody uses.
 //
 // `detail` is the extra context the CLI prints under the summary; the REPL
 // prints the summary alone to keep the in-session listing scannable.
@@ -77,7 +75,7 @@ static const HelpEntry HELP[] = {
      "at its root; `cd` alone returns to whatever is frontmost.\n"
      "To make something HAPPEN, use click — cd never fires an event.\n"
      "One-shot: scope a single command with -C <path>."},
-    {nullptr, "go_back, back", "Pop the current overlay/level", nullptr},
+    {nullptr, "go_back, back", "Close the open modal, else pop the current overlay/level", nullptr},
     {nullptr, "current, pwd", "Show the panel, overlay stack, and working directory", nullptr},
     {nullptr, "resolve <target>", "Print the absolute locator a target resolves to", nullptr},
     {nullptr, "list_panels", "List available panels", nullptr},
@@ -91,6 +89,12 @@ static const HelpEntry HELP[] = {
     {nullptr, "status", "Show panel, connection state, printer status", nullptr},
     {nullptr, "perf", "UI cost since start: frames, render time, peak RSS, overlay open times",
      nullptr},
+    {nullptr, "motion start|stop|flick <x> <y> <dx> <dy> [ms] [hz] [hold_ms] [press_ms]",
+     "Measure frame pacing, touch delay and CPU while things move",
+     "start records until stop, which prints the report. flick plays a\n"
+     "scripted finger: a drag of dx,dy over ms (200) at hz reports a\n"
+     "second (100), resting hold_ms (0) before it lifts and press_ms\n"
+     "(0) before it moves"},
     {nullptr, "wake", "Reset idle timer / dismiss the screensaver", nullptr},
     {nullptr, "screensaver <name|off>", "Preview a screensaver by name, as Test Screensaver does",
      "toasters, starfield, pipes, bounce, fireworks, logo, maze,\n"
@@ -100,6 +104,10 @@ static const HelpEntry HELP[] = {
     {nullptr, "demo <name>", "Show a sample-data overlay unreachable in mock mode",
      "preflight-check, runout-modal, lock-screen, print-status,\n"
      "print-live, print-tune, ams, camera"},
+
+    {nullptr, "open <overlay> [arg]", "Open an overlay the way its screen does",
+     "spool-editor external   the external spool's editor\n"
+     "spool-editor <lane>     an AMS lane's editor"},
 
     {"Subjects", "get <subject>", "Read current value of named subject", nullptr},
     {nullptr, "set <subject> <value>", "Set subject value", nullptr},
@@ -119,8 +127,10 @@ static const HelpEntry HELP[] = {
     {nullptr, "get_const [scope] [name]", "Read XML design-token constants",
      "#space_lg, #nav_width, ... No name lists the whole scope;\n"
      "scope defaults to 'globals'."},
-    {nullptr, "text <target>", "Read a widget's text (label/textarea/dropdown)",
-     "Descends into a composite (e.g. a button) to find it."},
+    {nullptr, "text [target]", "Read a widget's text (label/textarea/dropdown)",
+     "Descends into a composite (e.g. a button) to find it. With no\n"
+     "target, lists every visible label on screen (modals included) in\n"
+     "reading order: y, x, text, name, path. Hidden and clipped ones are left out."},
     {nullptr, "state <target>", "Read a widget's LVGL states and flags",
      "checked/disabled/focused/pressed as booleans + an active-states\n"
      "array, plus hidden/clickable/scrollable flags. Descends a composite\n"
@@ -136,7 +146,7 @@ static const HelpEntry HELP[] = {
      "--force sets it anyway."},
     {nullptr, "scroll <target> [dx dy]", "Scroll into view, or by a delta", nullptr},
     {nullptr, "focus <target>", "Focus a widget through its input group",
-     "Raises the on-screen keyboard for a textarea (click does not)."},
+     "Raises the on-screen keyboard for a textarea that did not have focus."},
     {nullptr, "overflow [target]", "List widgets whose content spills past their box",
      "Per widget: px past each edge, and whether it scrolls (else it\n"
      "clips). Catches a stray scrollbar or a clipped row in one call."},
@@ -421,6 +431,20 @@ static int handle_response(const std::string& raw_response, nlohmann::json* out_
 
         if (const nlohmann::json* result_field =
                 helix::json_util::find_member(response, "result")) {
+            // A plain name that several visible widgets share resolves to the
+            // topmost one, which is often not the one meant: say so on stderr
+            // whatever the output mode, so it is never a silent wrong pick.
+            if (const nlohmann::json* matches =
+                    helix::json_util::find_array(*result_field, "name_matches")) {
+                fprintf(stderr, "Warning: %zu visible widgets share that name; used the first:\n",
+                        matches->size());
+                for (const auto& m : *matches) {
+                    if (m.is_string()) {
+                        fprintf(stderr, "  %s\n", m.get<std::string>().c_str());
+                    }
+                }
+                fprintf(stderr, "Give a longer path to pick another.\n");
+            }
             if (out_result) {
                 *out_result = *result_field;
             } else if (g_json_output) {
@@ -558,6 +582,15 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         return build_request("list_callbacks");
     } else if (cmd == "perf") {
         return build_request("perf");
+    } else if (cmd == "motion") {
+        nlohmann::json params;
+        params["action"] = tokens.size() > 1 ? tokens[1] : "";
+        static const char* const kFields[] = {"x",  "y",  "dx",      "dy",
+                                              "ms", "hz", "hold_ms", "press_ms"};
+        for (size_t i = 2; i < tokens.size() && i - 2 < std::size(kFields); ++i) {
+            params[kFields[i - 2]] = std::atoi(tokens[i].c_str());
+        }
+        return build_request("motion", params);
     } else if (cmd == "current" || cmd == "pwd") {
         return build_request("get_current");
     } else if (cmd == "screenshot") {
@@ -608,6 +641,17 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
             return {};
         }
         return build_request("demo", {{"name", tokens[1]}});
+    } else if (cmd == "open") {
+        if (tokens.size() < 2) {
+            fprintf(stderr, "Error: open requires an overlay name (spool-editor "
+                            "[external|<lane>])\n");
+            return {};
+        }
+        nlohmann::json open_params = {{"name", tokens[1]}};
+        if (tokens.size() > 2) {
+            open_params["arg"] = tokens[2];
+        }
+        return build_request("open", open_params);
     } else if (cmd == "get") {
         if (tokens.size() < 2) {
             fprintf(stderr, "Error: get requires a subject name\n");
@@ -798,8 +842,7 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         return build_request("scroll", params);
     } else if (cmd == "text") {
         if (tokens.size() < 2) {
-            fprintf(stderr, "Error: text requires a widget name/@path\n");
-            return {};
+            return build_request("text", nlohmann::json::object());
         }
         return build_request("text", target_param(tokens[1]));
     } else if (cmd == "state") {
@@ -873,9 +916,11 @@ static const char* kReplCommands[] = {"ping",
                                       "screenshot",
                                       "status",
                                       "perf",
+                                      "motion",
                                       "wake",
                                       "screensaver",
                                       "demo",
+                                      "open",
                                       "get",
                                       "set",
                                       "list_subjects",
@@ -1024,7 +1069,7 @@ static char* repl_hints(const char* buf, int* color, int* bold) {
     if (input == "click")
         return strdup(" <widget>");
     if (input == "text")
-        return strdup(" <widget>");
+        return strdup(" [widget]");
     if (input == "state")
         return strdup(" <widget>");
     if (input == "set_text")
@@ -1218,8 +1263,8 @@ static std::string build_prompt(const std::string& socket_path) {
 
 // `cd` is a pure move: it changes where later commands resolve from and never
 // touches the UI. Reaching an overlay is `click` — a different act, so a
-// different verb. (It used to be spelled `cd <widget>`, which meant a mistyped
-// destination could dispatch a real event on a live printer.)
+// different verb. `cd` must never click: a mistyped destination would dispatch a
+// real event on a live printer.
 static void repl_cd(const std::string& socket_path, const std::vector<std::string>& tokens) {
     const std::string target = tokens.size() >= 2 ? tokens[1] : "/";
 

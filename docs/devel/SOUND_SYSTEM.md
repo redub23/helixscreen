@@ -234,7 +234,7 @@ coloring the timbre bright.
 
 `SoundManager::can_play_music()` is true only for a backend that renders audio (`supports_render_source()`: SDL, ALSA) or has several voices (`voice_count() > 1`: the AD5X's JzPwm). Everywhere else `play_file()` refuses music and the Test Tracker row hides (`settings_music_available`, set by `AudioSettingsManager::refresh_backend_subjects()`), so a buzzer plays theme tones and alerts only.
 
-A single voice carries one note at a time, and a MOD gives it nothing to choose by. No field says which channel holds the melody, and drums are samples triggered at pitches: Crockett's Theme fires its ride cymbal and snare at periods 160-320, above the tune, so "highest note" picks cymbals. A per-instrument pitch count does not separate drums from synths either (Space Debris plays a snare at 7 pitches and a synth at 2). A single voice renders these songs unrecognizably, whether it plays the highest voice or a Game Boy-style arpeggio (ear-tested on an AD5M).
+A single voice carries one note at a time, and a MOD gives it nothing to choose by. No field says which channel holds the melody, and drums are samples triggered at pitches, so a ride cymbal or snare can sit above the tune and "highest note" picks the percussion. A per-instrument pitch count does not separate drums from synths either: a snare can play at several pitches and a synth at one or two. A single voice renders a multi-channel song unrecognizably, whether it plays the highest voice or a Game Boy-style arpeggio (ear-tested on an AD5M).
 
 This is a hardware verdict, not a preference: verified on an AD5M Pro 2026-08-30, the buzzer is a resonant piezo with no reconstruction filter, so a duty-modulated carrier demodulates as static -- an audible beat, not music. Note-frequency square waves are what the transducer is built for.
 
@@ -584,10 +584,18 @@ group_sound                      (hidden when printer_has_speaker is 0)
   +-- container_audio_device     (hidden when master off or no ALSA device list)
   |     +-- row_audio_device     (output device dropdown)
   +-- container_preview_sounds   (hidden when master off)
-  |     +-- row_preview_sounds   (opens SoundPreviewOverlay with buttons for each sound)
+  |     +-- row_preview_sounds   (opens SoundPreviewOverlay)
   +-- container_test_tracker     (hidden when master off)
         +-- row_test_tracker
 ```
+
+`SoundPreviewOverlay` lists the themes (a tap goes through `apply_sound_theme()`, then plays
+`startup`, or `print_complete` without one) beside tiles for the current theme's sounds, grouped
+Printing, Alerts, Touch and Other (names it does not know). Everything it plays goes through
+`SoundManager::audition()`, which honors the master switch and not the UI Sounds toggle. The tile
+being heard is lit, read from
+`SoundManager::is_sounding()` by a timer that runs only while previewing. Its buttons carry
+`click_sound="false"`.
 
 Every container below `container_sounds` uses `bind_flag_if_eq` (or one `bind_flag_if` expression) to hide when `settings_sounds_enabled` is 0.
 
@@ -683,14 +691,15 @@ if (SoundManager::instance().is_available()) {
 | `assets/config/sounds/default.json` | Default theme (13 sounds, balanced) |
 | `assets/config/sounds/minimal.json` | Minimal theme (7 sounds, event/alarm only) |
 | `assets/config/sounds/retro.json` | Retro chiptune theme (13 sounds, 8-bit style) |
-| `assets/config/sounds/miami_vice.json` | Miami Vice theme (13 sounds, punchy 80s electronic) |
-| `assets/config/sounds/crocketts_theme.json` | Crockett's Theme (13 sounds, warm Jan Hammer synth) |
-| `tests/unit/test_sound_theme.cpp` | Theme parser tests |
+| `assets/config/sounds/midnight_toolpath.json` | Midnight Toolpath theme (13 sounds, dark synthwave) |
+| `assets/config/sounds/glass.json` | Glass theme (13 sounds, soft struck bells) |
+| `assets/config/sounds/deep_sea.json` | Deep Sea theme (13 sounds, sonar, bubbles, whale calls) |
+| `assets/config/sounds/precision.json` | Precision theme (13 sounds, shutters, latches, gears) |
+| `tests/unit/test_sound_engine.cpp` | Theme parser tests. The render source slot: the promise `clear()` makes and the call it does not hold a lock across |
 | `tests/unit/test_sound_sequencer.cpp` | Sequencer tests |
 | `tests/unit/test_sdl_sound_backend.cpp` | SDL backend tests |
 | `tests/unit/test_pwm_sound_backend.cpp` | PWM backend tests |
-| `tests/unit/test_render_source_slot.cpp` | The render source slot: the promise `clear()` makes and the call it does not hold a lock across |
-| `tests/unit/test_m300_sound_backend.cpp` | M300 backend tests |
+| `tests/unit/test_m300_sound.cpp` | M300 backend tests |
 
 ---
 
@@ -701,8 +710,12 @@ if (SoundManager::instance().is_available()) {
 | **default** | `assets/config/sounds/default.json` | 13 | Balanced, tasteful. Saw waves with filter sweeps for nav; a soft noise-and-thump tap on speakers, a clean square tap on buzzers. |
 | **minimal** | `assets/config/sounds/minimal.json` | 7 | Event/alarm sounds only. No UI interaction sounds. |
 | **retro** | `assets/config/sounds/retro.json` | 13 | 8-bit chiptune. Fast arpeggios, narrow duty cycles, game-style chirps. |
-| **miami_vice** | `assets/config/sounds/miami_vice.json` | 13 | Punchy 80s electronic synth. E minor key, staccato square hits, driving rhythm. |
-| **crocketts_theme** | `assets/config/sounds/crocketts_theme.json` | 13 | Warm Jan Hammer saw waves. Bb minor key, long sustains, filter bloom. Startup plays the Crockett's Theme melody. |
+| **midnight_toolpath** | `assets/config/sounds/midnight_toolpath.json` | 13 | Dark synthwave in C minor: hollow muted lead, saw chords, filter sweeps. |
+| **glass** | `assets/config/sounds/glass.json` | 13 | Soft struck-glass bells that ring and fade. |
+| **deep_sea** | `assets/config/sounds/deep_sea.json` | 13 | Sonar pings, bubbles and whale calls. |
+| **precision** | `assets/config/sounds/precision.json` | 13 | Camera shutters, latches and fine gears. |
+
+A saved `sound_theme` of `crocketts_theme` reads as `midnight_toolpath`, and `miami_vice` as `glass` (`src/sound/audio_settings_manager.cpp#get_sound_theme`), unless the writable `config/sounds/` holds a theme of that name.
 
 ---
 
