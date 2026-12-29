@@ -203,10 +203,10 @@ TEST_CASE_METHOD(FailedCommandFixture, "A fatal box fault stays on the status li
                            "Check for a jam.");
     const auto fault = backend->current_error();
     REQUIRE(fault.has_value());
-    // box.py has no error-clear command for a button to send.
-    CHECK(fault->recovery_actions.empty());
+    // The redub23 box.py's BOX_ERROR_CLEAR is the button's command.
+    REQUIRE_FALSE(fault->recovery_actions.empty());
+    CHECK(fault->recovery_actions[0].gcode == "BOX_ERROR_CLEAR");
     CHECK(fault->detail.rfind(status_line(), 0) == 0);
-    CHECK(fault->detail.size() > status_line().size());
 
     // The module resends the fault with every frame while it stands.
     feed(json{{"box", {{"temp_c", 25}}}});

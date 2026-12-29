@@ -726,8 +726,8 @@ TEST_CASE("CFS fork: the print map replaces a pending one and is no tool table w
     box["api_revision"] = 1;
     backend.fire_status(make_cfs_notification(box));
     CHECK(helix::printer::can_remap(backend));
-    REQUIRE(backend.set_tool_mapping(0, 1).result == AmsResult::SUCCESS);
-    CHECK(backend.captured == std::vector<std::string>{"BOX_SET_ROUTING MERGE=1 T0=1"});
+    REQUIRE(backend.set_tool_mapping(0, 9).result == AmsResult::SUCCESS);
+    CHECK(backend.captured == std::vector<std::string>{"BOX_SET_ROUTING MERGE=1 T0=9"});
     backend.captured.clear();
 
     // A box that turns stock drops the fork's strategy.
