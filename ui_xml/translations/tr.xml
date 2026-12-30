@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" tr="Yapılandırmanın yüklenmesini bekleyin"/>
   <translation tag="Wait for current operation to complete or use cancel" tr="Geçerli işlemin bitmesini bekleyin veya İptal&apos;i kullanın"/>
   <translation tag="Wait for it to finish, or cancel it first." tr="Bitmesini bekleyin veya önce iptal edin."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" tr="Ağı ölçmeden önce tablanın oturmasını bekle"/>
   <translation tag="Wait for the current filament operation to finish" tr="Geçerli filament işleminin bitmesini bekleyin"/>
   <translation tag="Wait for the current operation to complete" tr="Geçerli işlemin tamamlanmasını bekleyin"/>
   <translation tag="Wait for the current operation to complete or cancel it first" tr="Geçerli işlemin bitmesini bekleyin veya önce iptal edin"/>

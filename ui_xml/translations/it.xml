@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" it="Attendi il caricamento della configurazione"/>
   <translation tag="Wait for current operation to complete or use cancel" it="Attendi il completamento dell&apos;operazione in corso o usa Annulla"/>
   <translation tag="Wait for it to finish, or cancel it first." it="Attendi che finisca, oppure annullala prima."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" it="Attendere che il piano si stabilizzi prima di misurare la mesh"/>
   <translation tag="Wait for the current filament operation to finish" it="Attendi il completamento dell&apos;operazione di filamento in corso"/>
   <translation tag="Wait for the current operation to complete" it="Attendi il completamento dell&apos;operazione corrente"/>
   <translation tag="Wait for the current operation to complete or cancel it first" it="Attendi il completamento dell&apos;operazione corrente o annullala prima"/>

@@ -3568,6 +3568,7 @@ translations:
   Monitor for print abnormalities (K2 Plus camera-based): Monitor for print abnormalities (K2 Plus camera-based)
   First-layer check: "First-layer check"
   Print a test row and pick the first-layer height with the toolhead camera: "Print a test row and pick the first-layer height with the toolhead camera"
+  Wait for the bed to settle before measuring the mesh: Wait for the bed to settle before measuring the mesh
   Monitor for print abnormalities (camera-based): 'Monitor for print abnormalities (camera-based)'
   Monitoring: Monitoring
   Month: Month

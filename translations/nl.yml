@@ -4563,6 +4563,7 @@ translations:
   Print Was Terminated: Print is afgebroken
   Print a flat ring and measure it with a caliper. It shows your printer's skew and your filament's shrinkage.: Print een vlakke ring en meet hem met een schuifmaat. Zo zie je de scheefstand van je printer en de krimp van je filament.
   "Print a test row and pick the first-layer height with the toolhead camera": "Print a test row and pick the first-layer height with the toolhead camera"
+  Wait for the bed to settle before measuring the mesh: Wachten tot het bed stabiel is voordat de mesh wordt gemeten
   Print a test tower and tune K by eye: Print een testtoren en stel K op het oog af
   Print a test tower instead: Print in plaats daarvan een testtoren
   Print canceled: Print geannuleerd

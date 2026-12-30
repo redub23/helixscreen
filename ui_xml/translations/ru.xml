@@ -7007,6 +7007,7 @@
   <translation tag="Wait for config to load" ru="Дождитесь загрузки конфигурации"/>
   <translation tag="Wait for current operation to complete or use cancel" ru="Дождитесь завершения текущей операции или используйте отмену"/>
   <translation tag="Wait for it to finish, or cancel it first." ru="Дождитесь её завершения или сначала отмените."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" ru="Подождать, пока стол стабилизируется, перед измерением сетки"/>
   <translation tag="Wait for the current filament operation to finish" ru="Дождитесь завершения текущей операции с филаментом"/>
   <translation tag="Wait for the current operation to complete" ru="Дождитесь завершения текущей операции"/>
   <translation tag="Wait for the current operation to complete or cancel it first" ru="Дождитесь завершения текущей операции или сначала отмените её"/>

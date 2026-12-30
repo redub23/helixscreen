@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" es="Espere a que se cargue la configuración"/>
   <translation tag="Wait for current operation to complete or use cancel" es="Espere a que termine la operación actual o use cancelar"/>
   <translation tag="Wait for it to finish, or cancel it first." es="Espera a que termine, o cancélala primero."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" es="Esperar a que la cama se estabilice antes de medir la malla"/>
   <translation tag="Wait for the current filament operation to finish" es="Espere a que termine la operación de filamento actual"/>
   <translation tag="Wait for the current operation to complete" es="Espere a que se complete la operación actual"/>
   <translation tag="Wait for the current operation to complete or cancel it first" es="Espere a que se complete la operación actual o cancélela primero"/>

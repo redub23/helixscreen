@@ -7562,6 +7562,7 @@ translations:
   Monitor for print abnormalities (K2 Plus camera-based): Monitorear anomalías de impresión (basado en cámara del K2 Plus)
   First-layer check: "Comprobación de primera capa"
   Print a test row and pick the first-layer height with the toolhead camera: "Imprime una fila de prueba y elige la altura de la primera capa con la cámara del cabezal"
+  Wait for the bed to settle before measuring the mesh: Esperar a que la cama se estabilice antes de medir la malla
   Monitor for print abnormalities (camera-based): 'Monitorear anomalías de impresión (basado en cámara)'
   on unit {}: 'en la unidad {}'
   one look at each tower: "una mirada a cada torre"

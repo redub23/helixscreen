@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" zh="请等待配置加载"/>
   <translation tag="Wait for current operation to complete or use cancel" zh="请等待当前操作完成，或使用取消"/>
   <translation tag="Wait for it to finish, or cancel it first." zh="请等待其完成，或先将其取消。"/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" zh="测量网格前等待热床稳定"/>
   <translation tag="Wait for the current filament operation to finish" zh="请等待当前耗材操作完成"/>
   <translation tag="Wait for the current operation to complete" zh="请等待当前操作完成"/>
   <translation tag="Wait for the current operation to complete or cancel it first" zh="请等待当前操作完成，或先将其取消"/>

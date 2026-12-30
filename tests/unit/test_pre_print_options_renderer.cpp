@@ -203,6 +203,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 TEST_CASE("PrePrintOptionsRenderer: the first-layer check shows the layers icon",
           "[pre_print_options][icons]") {
     CHECK(PrePrintOptionsRenderer::default_icon_for("first_layer_check") == "layers");
+    CHECK(PrePrintOptionsRenderer::default_icon_for("k2_heat_soak") == "hourglass");
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "PrePrintOptionsRenderer: a tap on a tile toggles its option",

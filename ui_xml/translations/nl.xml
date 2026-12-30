@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" nl="Wacht tot de configuratie geladen is"/>
   <translation tag="Wait for current operation to complete or use cancel" nl="Wacht tot de huidige handeling klaar is of annuleer"/>
   <translation tag="Wait for it to finish, or cancel it first." nl="Wacht tot het klaar is, of annuleer het eerst."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" nl="Wachten tot het bed stabiel is voordat de mesh wordt gemeten"/>
   <translation tag="Wait for the current filament operation to finish" nl="Wacht tot de huidige filamenthandeling klaar is"/>
   <translation tag="Wait for the current operation to complete" nl="Wacht tot de huidige handeling klaar is"/>
   <translation tag="Wait for the current operation to complete or cancel it first" nl="Wacht tot de huidige handeling klaar is of annuleer deze eerst"/>

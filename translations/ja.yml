@@ -7562,6 +7562,7 @@ translations:
   Monitor for print abnormalities (K2 Plus camera-based): 印刷異常を監視 (K2 Plus カメラベース)
   First-layer check: "1層目チェック"
   Print a test row and pick the first-layer height with the toolhead camera: "テスト列を印刷し、ツールヘッドカメラで1層目の高さを選びます"
+  Wait for the bed to settle before measuring the mesh: メッシュを測定する前にベッドが安定するのを待ちます
   Monitor for print abnormalities (camera-based): '印刷異常を監視 (カメラベース)'
   on unit {}: 'ユニット {}'
   one look at each tower: "各タワーを 1 回確認"

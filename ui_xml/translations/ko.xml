@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" ko="구성이 로드될 때까지 기다리세요"/>
   <translation tag="Wait for current operation to complete or use cancel" ko="현재 작업이 완료될 때까지 기다리거나 취소를 누르세요"/>
   <translation tag="Wait for it to finish, or cancel it first." ko="완료될 때까지 기다리거나 먼저 취소하세요."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" ko="메시를 측정하기 전에 베드가 안정될 때까지 기다립니다"/>
   <translation tag="Wait for the current filament operation to finish" ko="현재 필라멘트 작업이 완료될 때까지 기다리세요"/>
   <translation tag="Wait for the current operation to complete" ko="현재 작업이 완료될 때까지 기다리세요"/>
   <translation tag="Wait for the current operation to complete or cancel it first" ko="현재 작업이 완료될 때까지 기다리거나 먼저 취소하세요"/>

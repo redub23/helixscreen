@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load"/>
   <translation tag="Wait for current operation to complete or use cancel"/>
   <translation tag="Wait for it to finish, or cancel it first."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" uk="Зачекати, поки стіл стабілізується, перед вимірюванням сітки"/>
   <translation tag="Wait for the current filament operation to finish"/>
   <translation tag="Wait for the current operation to complete"/>
   <translation tag="Wait for the current operation to complete or cancel it first"/>

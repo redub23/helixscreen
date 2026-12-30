@@ -3656,6 +3656,7 @@ translations:
   Monitor for print abnormalities (K2 Plus camera-based): Wykrywaj nieprawidłowości druku (kamera K2 Plus)
   First-layer check: "Kontrola pierwszej warstwy"
   Print a test row and pick the first-layer height with the toolhead camera: "Drukuje rząd testowy i dobiera wysokość pierwszej warstwy kamerą głowicy"
+  Wait for the bed to settle before measuring the mesh: Poczekaj, aż stół się ustabilizuje, zanim zmierzysz siatkę
   Monitor for print abnormalities (camera-based): Wykrywaj nieprawidłowości druku (kamera)
   Monitoring: Monitorowanie
   Month: Miesiąc

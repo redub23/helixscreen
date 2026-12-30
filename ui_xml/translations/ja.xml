@@ -6935,6 +6935,7 @@
   <translation tag="Wait for config to load" ja="設定の読み込みを待ってください"/>
   <translation tag="Wait for current operation to complete or use cancel" ja="現在の操作が完了するまで待つか、キャンセルしてください"/>
   <translation tag="Wait for it to finish, or cancel it first." ja="完了を待つか、先にキャンセルしてください。"/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" ja="メッシュを測定する前にベッドが安定するのを待ちます"/>
   <translation tag="Wait for the current filament operation to finish" ja="現在のフィラメント操作が完了するまでお待ちください"/>
   <translation tag="Wait for the current operation to complete" ja="現在の操作が完了するまでお待ちください"/>
   <translation tag="Wait for the current operation to complete or cancel it first" ja="現在の操作が完了するまで待つか、先にキャンセルしてください"/>
