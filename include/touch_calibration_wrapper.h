@@ -78,6 +78,11 @@ struct CalibrationContext {
     /// DisplaySize range on their own, counted toward
     /// kTransposedGuessCorroboration. Cleared on release. Same mutex.
     int transposed_guess_votes = 0;
+
+    /// Changed pressed samples in the current press that each fell well outside the
+    /// configured range, counted toward kRangeViolationCorroboration. Cleared on
+    /// release. Same mutex.
+    int range_violation_votes = 0;
 };
 
 /// Samples within one press that must each disprove a DisplaySize range before
@@ -85,6 +90,20 @@ struct CalibrationContext {
 /// persist a wrong range, and a real touch near the edge yields several changed
 /// samples within one press.
 inline constexpr int kTransposedGuessCorroboration = 3;
+
+/// Samples within one press that must each fall outside the configured range by more
+/// than kAbsRangeTolerance before it is reported as wrong. Controllers emit lone
+/// garbage coordinates (4095, large negatives) on panels whose range is right.
+inline constexpr int kRangeViolationCorroboration = 3;
+
+/// Called on the LVGL thread, from the read callback, when a press has been held
+/// still long enough (TouchHoldGesture). @p pressed is the widget under the
+/// finger, or null, and @p press_start the lv_tick at which LVGL saw this press
+/// begin. Returns true to take the hold: the press is then ended, so
+/// that widget gets no click when the finger lifts. Nothing fires while a
+/// calibration capture is on screen. nullptr turns the gesture off.
+void set_calibration_hold_handler(
+    std::function<bool(lv_obj_t* pressed, uint32_t press_start)> handler);
 
 /// Read callback wrapper that applies affine touch calibration.
 /// Chains to original_read_cb first, then transforms coordinates.
@@ -99,7 +118,7 @@ lv_point_t map_touch_point_to_screen(lv_indev_t* indev, lv_point_t driver_point)
 
 /// Load stored touch calibration coefficients from Config.
 /// Returns TouchCalibration with valid=false if none stored or invalid.
-TouchCalibration load_touch_calibration();
+TouchCalibration load_touch_calibration(const TouchRangeSettings& uncalibrated = {});
 
 /// Read back the raw digitizer coordinate behind the most recent calibrated read.
 /// Returns false when the active backend has no raw source (desktop/SDL) or no

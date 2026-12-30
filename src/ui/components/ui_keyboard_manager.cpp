@@ -415,6 +415,20 @@ void KeyboardManager::textarea_focus_event_cb(lv_event_t* e) {
         spdlog::debug("[KeyboardManager] Textarea defocused: {}", (void*)textarea);
         mgr.context_textarea_ = nullptr;
         mgr.hide();
+    } else if (code == LV_EVENT_CLICKED) {
+        // Closing the keyboard leaves the field focused, and LVGL sends no FOCUSED for a
+        // tap on the object that has focus, so the tap itself has to raise it. hide()
+        // unlinks the field at once; is_visible() stays true while the keyboard slides out.
+        // A keypad's click is OK released after its press closed the keyboard: KeyNavigator
+        // owns OK on a field. `ctl click` has no device.
+        lv_indev_t* indev = lv_event_get_indev(e);
+        if (indev != nullptr && lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD) {
+            return;
+        }
+        if (!mgr.is_visible() || lv_keyboard_get_textarea(mgr.keyboard_) != textarea) {
+            spdlog::debug("[KeyboardManager] Focused textarea tapped: {}", (void*)textarea);
+            mgr.show(textarea);
+        }
     }
 
     LVGL_SAFE_EVENT_CB_END();
@@ -430,6 +444,7 @@ void KeyboardManager::textarea_delete_event_cb(lv_event_t* e) {
         mgr.hide();
     }
     mgr.reveal_targets_.erase(textarea);
+    mgr.scroll_containers_.erase(textarea);
 }
 
 void KeyboardManager::longpress_event_handler(lv_event_t* e) {
@@ -1285,6 +1300,7 @@ void KeyboardManager::register_textarea(lv_obj_t* textarea) {
 
     lv_obj_add_event_cb(textarea, textarea_focus_event_cb, LV_EVENT_FOCUSED, nullptr);
     lv_obj_add_event_cb(textarea, textarea_focus_event_cb, LV_EVENT_DEFOCUSED, nullptr);
+    lv_obj_add_event_cb(textarea, textarea_focus_event_cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_add_event_cb(textarea, textarea_delete_event_cb, LV_EVENT_DELETE, nullptr);
     // Holding a field offers Cut / Copy / Paste.
     lv_obj_add_event_cb(textarea, helix::ui::text_edit_long_press_cb, LV_EVENT_LONG_PRESSED,
@@ -1308,6 +1324,28 @@ void KeyboardManager::set_reveal_target(lv_obj_t* textarea, lv_obj_t* target) {
     reveal_targets_[textarea] = target;
 }
 
+void KeyboardManager::set_scroll_container(lv_obj_t* textarea, lv_obj_t* container) {
+    if (textarea == nullptr) {
+        return;
+    }
+    if (container == nullptr) {
+        scroll_containers_.erase(textarea);
+        return;
+    }
+    scroll_containers_[textarea] = container;
+}
+
+void KeyboardManager::restore_container_padding() {
+    if (lv_obj_t* padded = padded_container_.get()) {
+        lv_obj_set_style_pad_bottom(padded, padded_container_pad_, LV_PART_MAIN);
+        // The room the keyboard's padding made is gone: a container scrolled into it
+        // would keep its top cut off.
+        lv_obj_update_layout(padded);
+        lv_obj_readjust_scroll(padded, LV_ANIM_OFF);
+    }
+    padded_container_ = nullptr;
+}
+
 void KeyboardManager::unregister_textarea(lv_obj_t* textarea) {
     if (textarea == nullptr) {
         return;
@@ -1315,7 +1353,7 @@ void KeyboardManager::unregister_textarea(lv_obj_t* textarea) {
 
     spdlog::debug("[KeyboardManager] Unregistering textarea: {}", (void*)textarea);
 
-    // The focus pair is what raises and lowers the keyboard. The delete hook is left
+    // The focus and tap hooks are what raise and lower the keyboard. The delete hook is left
     // in place: it is the manager's own bookkeeping, not part of the offer to type.
     lv_obj_remove_event_cb(textarea, textarea_focus_event_cb);
     lv_obj_remove_event_cb(textarea, helix::ui::text_edit_long_press_cb);
@@ -1396,6 +1434,9 @@ void KeyboardManager::show(lv_obj_t* textarea) {
     context_textarea_ = textarea;
 
     lv_anim_delete(keyboard_, nullptr);
+    // The layout below is measured where the keyboard comes to rest. Left part-way through a
+    // slide, as a second show() in one event finds it, it would read as covering nothing.
+    lv_obj_set_style_translate_y(keyboard_, 0, LV_PART_MAIN);
 
     KeyboardHint hint = ui_text_input_get_keyboard_hint(textarea);
 
@@ -1453,6 +1494,32 @@ void KeyboardManager::show(lv_obj_t* textarea) {
     // previous field's lift.
     const int32_t padding = 20;
     const int32_t desired_bottom = kb_coords.y1 - padding;
+
+    // A field in a registered scroll container is brought above the keyboard by scrolling
+    // that container, which leaves the page (and the header above the container) where it is.
+    restore_container_padding();
+    if (auto held = scroll_containers_.find(textarea);
+        held != scroll_containers_.end() && held->second.get() != nullptr) {
+        lv_obj_t* container = held->second.get();
+        lv_area_t box;
+        lv_obj_get_coords(container, &box);
+        const int32_t covered = box.y2 - kb_coords.y1;
+        if (covered > 0) {
+            padded_container_ = container;
+            padded_container_pad_ = lv_obj_get_style_pad_bottom(container, LV_PART_MAIN);
+            lv_obj_set_style_pad_bottom(container, padded_container_pad_ + covered, LV_PART_MAIN);
+            lv_obj_update_layout(container);
+            lv_obj_get_coords(textarea, &ta_coords);
+            // Up past the keyboard's top margin, but never past the container's top edge.
+            const int32_t up = std::min(ta_coords.y2 - desired_bottom, ta_coords.y1 - box.y1);
+            if (up > 0) {
+                lv_obj_scroll_by(container, 0, -up, LV_ANIM_OFF);
+                lv_obj_update_layout(container);
+                lv_obj_get_coords(textarea, &ta_coords);
+            }
+        }
+    }
+
     const int32_t ta_slide = pending_page_slide(screen, textarea);
     const int32_t ta_bottom = ta_coords.y2 + ta_slide;
     int32_t shift_up = ta_bottom - desired_bottom;
@@ -1492,6 +1559,7 @@ void KeyboardManager::hide() {
     }
 
     spdlog::debug("[KeyboardManager] Hiding keyboard");
+    restore_container_padding();
 
 #ifdef __ANDROID__
     if (DisplaySettingsManager::instance().get_use_system_keyboard()) {
@@ -1512,6 +1580,7 @@ void KeyboardManager::hide() {
     longpress_state_ = LP_IDLE;
 
     lv_keyboard_set_textarea(keyboard_, nullptr);
+    helix::ui::KeyNavigator::instance().keyboard_closing(keyboard_, context_textarea_);
     NavigationManager::instance().set_navbar_estop_keyboard_top(-1);
 
     if (keyboard_animations_enabled()) {

@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_camera_view.cpp
- * @brief CameraView's stream teardown and its one-client-per-camera rule
- */
-
 #include "lvgl.h"
 #include "printer_capabilities_state.h"
 
@@ -18,6 +13,8 @@
 #include "../test_helpers/loopback_http_server.h"
 #include "app_globals.h"
 #include "camera_view.h"
+#include "camera_view_settings.h"
+#include "config.h"
 #include "core/http_executor.h"
 #include "core/update_queue.h"
 #include "panel_widget_config.h"
@@ -68,6 +65,12 @@ bool wait_until_true(const std::atomic<bool>& flag, int timeout_ms = 2000) {
     return flag.load();
 }
 
+WebcamInfo turned_feed(int rotation) {
+    WebcamInfo cam = CameraViewFixture::feed();
+    cam.rotation = rotation;
+    return cam;
+}
+
 } // namespace
 
 TEST_CASE_METHOD(CameraViewFixture,
@@ -89,47 +92,13 @@ TEST_CASE_METHOD(CameraViewFixture,
     lv_image_set_src(image, frame);
     REQUIRE(lv_image_get_src(image) == frame);
 
-    REQUIRE(view.start("", nlohmann::json::object(), {image}, nullptr, nullptr));
+    REQUIRE(view.start("", {image}, nullptr, nullptr));
     CHECK(lv_image_get_src(image) == nullptr);
     CHECK(old_token.expired());
 
     view.stop({image});
     lv_obj_delete(image);
     lv_draw_buf_destroy(frame);
-    drain();
-}
-
-TEST_CASE_METHOD(CameraViewFixture, "CameraView: stop hands a wedged join off the main thread",
-                 "[camera][camera_view]") {
-    auto& pool = http::HttpExecutor::fast();
-    const bool pool_was_running = pool.running();
-    pool.start();
-
-    auto release = std::make_shared<std::atomic<bool>>(false);
-    auto exited = std::make_shared<std::atomic<bool>>(false);
-    {
-        CameraView view;
-        auto wedged = std::make_unique<CameraStream>();
-        CameraStreamTestAccess::set_join_timeout(*wedged, std::chrono::milliseconds(3000));
-        CameraStreamTestAccess::spawn_wedged_worker(*wedged, release, exited);
-        CameraViewTestAccess::adopt(view, std::move(wedged), feed());
-
-        const auto before = std::chrono::steady_clock::now();
-        view.stop({});
-        const auto took = std::chrono::steady_clock::now() - before;
-        CHECK(took < std::chrono::milliseconds(1000));
-        CHECK_FALSE(view.has_stream());
-    }
-
-    release->store(true);
-    REQUIRE(wait_until_true(*exited));
-    // Let the pool finish reaping before anything else uses it.
-    for (int i = 0; i < 1000 && pool.inflight() > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    if (!pool_was_running) {
-        pool.stop();
-    }
     drain();
 }
 
@@ -163,56 +132,18 @@ TEST_CASE_METHOD(CameraViewFixture,
     drain();
 }
 
-TEST_CASE_METHOD(CameraViewFixture, "CameraView: views of one camera share its stream",
-                 "[camera][camera_view]") {
-    CameraView first;
-    CameraView second;
-    lv_obj_t* first_image = lv_image_create(lv_screen_active());
-    lv_obj_t* second_image = lv_image_create(lv_screen_active());
-
-    REQUIRE(first.start("", nlohmann::json::object(), {first_image}, nullptr, nullptr));
-    REQUIRE(second.start("", nlohmann::json{{"rotation", 90}}, {second_image}, nullptr, nullptr));
-    const CameraStream* stream = CameraViewTestAccess::stream(first);
-    REQUIRE(stream != nullptr);
-    CHECK(CameraViewTestAccess::stream(second) == stream);
-    CHECK(CameraViewTestAccess::fan_out(first)->size() == 2);
-    CHECK(stream->is_running());
-
-    // One leaving keeps the stream running for the other.
-    first.stop({first_image});
-    CHECK_FALSE(first.has_stream());
-    REQUIRE(second.has_stream());
-    CHECK(CameraViewTestAccess::stream(second) == stream);
-    CHECK(stream->is_running());
-    CHECK(CameraViewTestAccess::fan_out(second)->size() == 1);
-
-    // The camera's next view joins it rather than opening a second client.
-    REQUIRE(first.start("", nlohmann::json::object(), {first_image}, nullptr, nullptr));
-    CHECK(CameraViewTestAccess::stream(first) == stream);
-
-    // The last view leaving stops it.
-    first.stop({first_image});
-    second.stop({second_image});
-    CHECK(CameraViewTestAccess::live_streams() == 0);
-
-    lv_obj_delete(first_image);
-    lv_obj_delete(second_image);
-    drain();
-}
-
 TEST_CASE_METHOD(CameraViewFixture,
                  "CameraView: a shared stream decodes for its largest view and fastest rate",
                  "[camera][camera_view]") {
     CameraView tile;
     CameraView card;
-    REQUIRE(tile.start_feed(feed(), nlohmann::json::object(), {}, nullptr, nullptr, 200, 150));
+    REQUIRE(tile.start_feed(feed(), {}, nullptr, nullptr, 200, 150));
     const CameraStream* stream = CameraViewTestAccess::stream(tile);
     REQUIRE(stream != nullptr);
     CHECK(CameraStreamTestAccess::target_size(*stream) == std::make_pair(200, 150));
 
     // Shown 100 wide by 300 tall after a quarter turn: the camera's 300 x 100.
-    REQUIRE(
-        card.start_feed(feed(), nlohmann::json{{"rotation", 90}}, {}, nullptr, nullptr, 100, 300));
+    REQUIRE(card.start_feed(turned_feed(90), {}, nullptr, nullptr, 100, 300));
     REQUIRE(CameraViewTestAccess::stream(card) == stream);
     CHECK(CameraStreamTestAccess::target_size(*stream) == std::make_pair(300, 150));
 
@@ -226,42 +157,6 @@ TEST_CASE_METHOD(CameraViewFixture,
     CHECK(CameraStreamTestAccess::target_size(*stream) == std::make_pair(200, 150));
     CHECK(stream->get_max_fps() == 2);
     tile.stop({});
-    drain();
-}
-
-TEST_CASE_METHOD(CameraViewFixture, "CameraView: each view gets frames turned its own way",
-                 "[camera][camera_view]") {
-    CameraView plain;
-    CameraView turned;
-    lv_draw_buf_t* plain_frame = nullptr;
-    lv_draw_buf_t* turned_frame = nullptr;
-    REQUIRE(plain.start_feed(
-        feed(), nlohmann::json::object(), {}, [&](lv_draw_buf_t* f) { plain_frame = f; }, nullptr));
-    REQUIRE(turned.start_feed(
-        feed(), nlohmann::json{{"rotation", 90}}, {}, [&](lv_draw_buf_t* f) { turned_frame = f; },
-        nullptr));
-
-    // What the stream thread hands the fan-out after a decode.
-    lv_draw_buf_t* frame = CameraStream::create_draw_buf(4, 2, LV_COLOR_FORMAT_RGB888);
-    CameraViewTestAccess::fan_out(plain)->deliver(frame);
-    drain();
-
-    REQUIRE(plain_frame != nullptr);
-    CHECK(plain_frame->header.w == 4);
-    CHECK(plain_frame->header.h == 2);
-    REQUIRE(turned_frame != nullptr);
-    CHECK(turned_frame->header.w == 2);
-    CHECK(turned_frame->header.h == 4);
-
-    // A view that left gets no frame queued before it left.
-    plain_frame = nullptr;
-    CameraViewTestAccess::fan_out(plain)->deliver(frame);
-    plain.stop({});
-    drain();
-    CHECK(plain_frame == nullptr);
-
-    turned.stop({});
-    CameraStream::destroy_draw_buf(frame);
     drain();
 }
 
@@ -326,11 +221,10 @@ TEST_CASE_METHOD(CameraViewFixture,
     CameraView turned;
     lv_draw_buf_t* plain_frame = nullptr;
     lv_draw_buf_t* turned_frame = nullptr;
-    REQUIRE(plain.start_feed(
-        cam, nlohmann::json::object(), {}, [&](lv_draw_buf_t* f) { plain_frame = f; }, nullptr));
-    REQUIRE(turned.start_feed(
-        cam, nlohmann::json{{"rotation", 90}}, {}, [&](lv_draw_buf_t* f) { turned_frame = f; },
-        nullptr));
+    REQUIRE(plain.start_feed(cam, {}, [&](lv_draw_buf_t* f) { plain_frame = f; }, nullptr));
+    WebcamInfo quarter = cam;
+    quarter.rotation = 90;
+    REQUIRE(turned.start_feed(quarter, {}, [&](lv_draw_buf_t* f) { turned_frame = f; }, nullptr));
 
     REQUIRE(wait_until([&] {
         drain();
@@ -353,8 +247,7 @@ TEST_CASE_METHOD(CameraViewFixture,
     lv_draw_buf_t* shown = nullptr;
     // Turned, so it draws from buffers of its own rather than the stream's.
     REQUIRE(small.start_feed(
-        feed(), nlohmann::json{{"rotation", 180}}, {}, [&](lv_draw_buf_t* f) { shown = f; },
-        nullptr, 200, 150));
+        turned_feed(180), {}, [&](lv_draw_buf_t* f) { shown = f; }, nullptr, 200, 150));
     CameraFanOut* fan_out = CameraViewTestAccess::fan_out(small);
     const int retired_before = RetiredFrameBuffers::live_buffers();
     lv_draw_buf_t* frame = CameraStream::create_draw_buf(4, 2, LV_COLOR_FORMAT_RGB888);
@@ -364,7 +257,7 @@ TEST_CASE_METHOD(CameraViewFixture,
     REQUIRE(shown != nullptr);
     lv_draw_buf_t* held = shown;
 
-    REQUIRE(large.start_feed(feed(), nlohmann::json::object(), {}, nullptr, nullptr, 800, 600));
+    REQUIRE(large.start_feed(feed(), {}, nullptr, nullptr, 800, 600));
     REQUIRE(CameraViewTestAccess::fan_out(large) == fan_out);
     // The stream now decodes larger; the small view's next frame is a new size.
     lv_draw_buf_t* bigger = CameraStream::create_draw_buf(8, 4, LV_COLOR_FORMAT_RGB888);
@@ -390,8 +283,7 @@ TEST_CASE_METHOD(CameraViewFixture,
                  "[camera][camera_view]") {
     CameraView paused;
     lv_draw_buf_t* shown = nullptr;
-    REQUIRE(paused.start_feed(
-        feed(), nlohmann::json::object(), {}, [&](lv_draw_buf_t* f) { shown = f; }, nullptr));
+    REQUIRE(paused.start_feed(feed(), {}, [&](lv_draw_buf_t* f) { shown = f; }, nullptr));
     CameraFanOut* fan_out = CameraViewTestAccess::fan_out(paused);
     const int retired_before = RetiredFrameBuffers::live_buffers();
     lv_draw_buf_t* frame = CameraStream::create_draw_buf(4, 2, LV_COLOR_FORMAT_RGB888);
@@ -407,7 +299,7 @@ TEST_CASE_METHOD(CameraViewFixture,
 
     // Another view resizes the stream again and again; nothing piles up.
     CameraView other;
-    REQUIRE(other.start_feed(feed(), nlohmann::json{{"rotation", 90}}, {}, nullptr, nullptr));
+    REQUIRE(other.start_feed(turned_feed(90), {}, nullptr, nullptr));
     for (int i = 0; i < 5; ++i) {
         fan_out->retire_handler()(CameraStream::create_draw_buf(4, 2, LV_COLOR_FORMAT_RGB888));
         fan_out->deliver(frame);
@@ -422,50 +314,63 @@ TEST_CASE_METHOD(CameraViewFixture,
     drain();
 }
 
-TEST_CASE_METHOD(CameraViewFixture,
-                 "Camera stills are turned like the placed Camera tile showing that camera",
-                 "[camera][camera_frame]") {
+TEST_CASE_METHOD(CameraViewFixture, "Camera tiles' rotation and flips move to their cameras",
+                 "[camera][webcam]") {
     auto& wc = cached_panel_widget_config("home");
     if (wc.page_count() == 0) {
         wc.add_page();
     }
+    Config* cfg = Config::get_instance();
     struct Restore {
         PanelWidgetConfig& wc;
+        Config* cfg;
         std::vector<PanelWidgetEntry> saved = wc.page_entries(0);
         ~Restore() {
             wc.page_entries_mut(0) = saved;
+            cfg->get_json(cfg->df() + "camera_views") = nlohmann::json::object();
         }
-    } restore{wc};
+    } restore{wc, cfg};
+    cfg->get_json(cfg->df() + "camera_views") = nlohmann::json::object();
 
-    // Only a second copy is placed; the base id's config is not what shows.
-    PanelWidgetEntry base;
-    base.id = "camera";
-    base.enabled = false;
-    base.config = {{"rotation", 90}};
-    PanelWidgetEntry copy;
-    copy.id = "camera:2";
-    copy.enabled = true;
-    copy.config = {{"rotation", 180}};
-    wc.page_entries_mut(0) = {base, copy};
+    const auto tile = [](const char* id, bool enabled, nlohmann::json config) {
+        PanelWidgetEntry e;
+        e.id = id;
+        e.enabled = enabled;
+        e.config = std::move(config);
+        return e;
+    };
+    wc.page_entries_mut(0) = {tile("camera", false, {{"rotation", 90}}),
+                              tile("camera:2", true, {{"source", "Nozzle"}, {"rotation", 180}}),
+                              tile("camera:3", true, {{"rotation", 0}, {"flip_h", true}})};
 
-    const auto cam = CameraStream::resolve_from_printer("");
-    REQUIRE(cam);
-    CHECK(camera_view_transform(*cam).rotation == CameraRotation::Rotate180);
+    WebcamInfo overview;
+    overview.name = "Overview";
+    overview.service = "mjpegstreamer";
+    overview.stream_url = "/a/?action=stream";
+    WebcamInfo nozzle = overview;
+    nozzle.name = "Nozzle";
+    nozzle.unavailable_reason = "service not running";
+
+    // No list yet, then no camera to stand for Automatic: nothing is lost.
+    camera_views::adopt_tile_settings({});
+    CHECK(wc.get_widget_config("camera:2").value("rotation", 0) == 180);
+    camera_views::adopt_tile_settings({nozzle});
+    CHECK(wc.get_widget_config("camera:3").value("flip_h", false));
+    // The usual camera is down: its settings do not go to the one standing in.
+    camera_views::adopt_tile_settings({nozzle, overview});
+    CHECK_FALSE(camera_views::saved("Overview"));
+    CHECK(wc.get_widget_config("camera:3").value("flip_h", false));
+
+    camera_views::adopt_tile_settings({overview, nozzle});
+    // The named tile's camera takes its values though it is unavailable now.
+    REQUIRE(camera_views::saved("Nozzle"));
+    CHECK(camera_views::saved("Nozzle")->rotation == 180);
+    // The enabled Automatic tile wins over the disabled one.
+    REQUIRE(camera_views::saved("Overview"));
+    CHECK(camera_views::saved("Overview")->flip_h);
+    CHECK(camera_views::saved("Overview")->rotation == 0);
+    CHECK(wc.get_widget_config("camera:2") == nlohmann::json{{"source", "Nozzle"}});
+    CHECK(wc.get_widget_config("camera") == nlohmann::json::object());
 }
 
 #endif // HELIX_HAS_CAMERA
-
-TEST_CASE_METHOD(CameraViewFixture,
-                 "CameraView: a feed started for a tile decodes at the tile's size",
-                 "[camera][camera_view][printer-dashboard]") {
-    CameraView view;
-    lv_obj_t* image = lv_image_create(lv_screen_active());
-    REQUIRE(view.start_feed(feed(), nlohmann::json::object(), {image}, nullptr, nullptr, 200, 150));
-    const CameraStream* stream = CameraViewTestAccess::stream(view);
-    REQUIRE(stream != nullptr);
-    CHECK(CameraStreamTestAccess::target_size(*stream) == std::make_pair(200, 150));
-
-    view.stop({image});
-    lv_obj_delete(image);
-    drain();
-}

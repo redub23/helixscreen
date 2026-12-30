@@ -5,6 +5,7 @@
 
 #include "ams_types.h"
 #include "bed_drying.h"
+#include "build_plate.h"
 #include "core/tool_number_style.h"
 #include "lvgl/lvgl.h"
 #include "maintenance_meters.h"
@@ -135,6 +136,18 @@ class SettingsManager {
     void set_enclosure_style(helix::bed_drying::EnclosureStyle style);
     lv_subject_t* subject_enclosure_style() {
         return settings_.subject(Key::EnclosureStyle);
+    }
+
+    // BUILD PLATE
+
+    /// The plate on the printer, as the user set it; NotSet by default.
+    build_plate::Plate get_build_plate() const {
+        return static_cast<build_plate::Plate>(std::clamp(
+            settings_.get(Key::BuildPlate), 0, static_cast<int>(build_plate::kPlateCount) - 1));
+    }
+    void set_build_plate(build_plate::Plate plate);
+    lv_subject_t* subject_build_plate() {
+        return settings_.subject(Key::BuildPlate);
     }
 
     /// The persisted bed-drying run; `latched` false when there is none.
@@ -856,6 +869,24 @@ class SettingsManager {
     }
 
     /**
+     * @brief Ask "Same spool?" on an insert the hardware read nothing about.
+     *
+     * Default true. Per-printer setting. Off keeps the lane's record.
+     */
+    bool get_ams_ask_same_spool() const {
+        return settings_.get_bool(Key::AmsAskSameSpool);
+    }
+
+    void set_ams_ask_same_spool(bool enabled) {
+        settings_.set(Key::AmsAskSameSpool, enabled);
+    }
+
+    /** @brief Ask-same-spool subject (integer: 0=off, 1=on) */
+    lv_subject_t* subject_ams_ask_same_spool() {
+        return settings_.subject(Key::AmsAskSameSpool);
+    }
+
+    /**
      * @brief Open the slot editor when a person newly inserts filament.
      *
      * Default false. Per-printer setting.
@@ -916,6 +947,19 @@ class SettingsManager {
     /** @brief Number-lanes-from-zero subject (integer: 0=off, 1=on) */
     lv_subject_t* subject_number_lanes_from_zero() {
         return settings_.subject(Key::NumberLanesFromZero);
+    }
+
+    /** @brief Note a file sliced for another printer model (default on, per printer) */
+    bool get_warn_other_printer_files() const {
+        return settings_.get_bool(Key::WarnOtherPrinterFiles);
+    }
+
+    void set_warn_other_printer_files(bool enabled) {
+        settings_.set(Key::WarnOtherPrinterFiles, enabled);
+    }
+
+    lv_subject_t* subject_warn_other_printer_files() {
+        return settings_.subject(Key::WarnOtherPrinterFiles);
     }
 
     // CONSOLE FILTERS (owned by SettingsManager — gcode console noise toggles)
@@ -1234,6 +1278,12 @@ class SettingsManager {
      */
     void set_scanner_keymap(const std::string& keymap);
 
+    /** @brief Webcam name the spool-label scan reads from (empty = Auto, the default camera) */
+    std::string get_scanner_camera() const;
+
+    /** @brief Set the webcam the spool-label scan reads from (empty = Auto) */
+    void set_scanner_camera(const std::string& webcam_name);
+
   private:
     SettingsManager();
     ~SettingsManager() = default;
@@ -1244,6 +1294,7 @@ class SettingsManager {
     enum class Key : uint8_t {
         ZMovementStyle,
         EnclosureStyle,
+        BuildPlate,
         ExtrudeSpeed,
         ExtrudeLength0,
         ExtrudeLength1,
@@ -1271,6 +1322,7 @@ class SettingsManager {
         AmsTagLinksSpoolman,
         AmsForceBypassControls,
         FilamentAutoCooldown,
+        AmsAskSameSpool,
         FilamentAutoOpenEditor,
         MaterialPresetsHeatBedAndChamber,
         NumberLanesFromZero,
@@ -1289,6 +1341,7 @@ class SettingsManager {
         HostTerminalEnabled,
         HostTerminalWarningSeen,
         SpoolTagPickHere,
+        WarnOtherPrinterFiles,
         COUNT
     };
     settings::PersistedSettings<Key, static_cast<size_t>(Key::COUNT)> settings_;
@@ -1328,6 +1381,7 @@ class SettingsManager {
     std::string scanner_device_name_;      // display name for UI
     std::string scanner_bt_address_;       // BT scanner MAC address or empty
     std::string scanner_keymap_{"qwerty"}; // "qwerty" | "qwertz" | "azerty"
+    std::string scanner_camera_;           // webcam name; empty = Auto
 
     // State
     /// set_lane_numbering_default()'s value; number_lanes_from_zero shows it

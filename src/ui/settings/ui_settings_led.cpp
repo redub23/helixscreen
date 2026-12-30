@@ -95,6 +95,17 @@ std::vector<std::string> led_action_types() {
     return types;
 }
 
+helix::led::LedStateAction led_shown_action(const std::string& state_key,
+                                            const std::vector<std::string>& types) {
+    const auto* mapping = helix::led::LedAutoState::instance().get_mapping(state_key);
+    helix::led::LedStateAction action = mapping ? *mapping : helix::led::LedStateAction{};
+    if (action.action_type == "color" &&
+        std::find(types.begin(), types.end(), "color") == types.end()) {
+        action.action_type = "brightness";
+    }
+    return action;
+}
+
 const char* led_action_label(const std::string& type) {
     if (type == "off")
         return "Off";
@@ -258,9 +269,9 @@ void LedSettingsOverlay::init_subjects() {
     UI_MANAGED_SUBJECT_STRING(macro_draft_toggle_text_, macro_draft_toggle_text_buf_, "",
                               "led_macro_draft_toggle_text", subjects_);
     UI_MANAGED_SUBJECT_INT(macro_draft_preset_count_, 0, "led_macro_draft_preset_count", subjects_);
-    UI_MANAGED_SUBJECT_STRING(macro_field_options_, macro_field_options_buf_, "",
-                              "led_macro_field_options", subjects_);
-    UI_MANAGED_SUBJECT_INT(macro_count_, 0, "led_macro_count", subjects_);
+    UI_MANAGED_SUBJECT_STRING_N(macro_field_options_, macro_field_options_buf_.initial(),
+                                helix::ui::SizedOptions::kInitialCapacity, "",
+                                "led_macro_field_options", subjects_);
     UI_MANAGED_SUBJECT_INT(macro_discovered_count_, 0, "led_macro_discovered_count", subjects_);
 
     UI_MANAGED_SUBJECT_STRING(auto_action_options_, auto_action_options_buf_, "",
@@ -268,8 +279,9 @@ void LedSettingsOverlay::init_subjects() {
     UI_MANAGED_SUBJECT_STRING(auto_effect_options_, auto_effect_options_buf_, "",
                               "led_auto_effect_options", subjects_);
     UI_MANAGED_SUBJECT_INT(auto_effect_count_, 0, "led_auto_effect_count", subjects_);
-    UI_MANAGED_SUBJECT_STRING(auto_macro_options_, auto_macro_options_buf_, "",
-                              "led_auto_macro_options", subjects_);
+    UI_MANAGED_SUBJECT_STRING_N(auto_macro_options_, auto_macro_options_buf_.initial(),
+                                helix::ui::SizedOptions::kInitialCapacity, "",
+                                "led_auto_macro_options", subjects_);
     UI_MANAGED_SUBJECT_INT(auto_macro_count_, 0, "led_auto_macro_count", subjects_);
     // The rows are static XML, so every slot they bind exists before the overlay is built.
     for (auto* pool :
@@ -578,7 +590,7 @@ void LedSettingsOverlay::populate_macro_devices_impl() {
         options += "\n";
     }
     options += lv_tr("Custom...");
-    lv_subject_set_string(&macro_field_options_, options.c_str());
+    macro_field_options_buf_.publish(macro_field_options_, options);
     // A list that shrank under an open form would leave a field's draft naming a
     // row that is gone while its dropdown shows row 0: point it at "Custom...".
     const int last_row = static_cast<int>(discovered.size());
@@ -593,7 +605,6 @@ void LedSettingsOverlay::populate_macro_devices_impl() {
         clamp(macro_draft_preset_sel_pool_.at(p));
     }
     lv_subject_set_int(&macro_discovered_count_, static_cast<int>(discovered.size()));
-    lv_subject_set_int(&macro_count_, static_cast<int>(macros.size()));
 
     for (int i = 0; i < static_cast<int>(macros.size()); i++) {
         const auto& macro = macros[i];
@@ -1008,7 +1019,6 @@ void LedSettingsOverlay::populate_auto_state_rows() {
     if (!overlay_root_)
         return;
 
-    auto& auto_state = helix::led::LedAutoState::instance();
     publish_auto_color_presets();
 
     // Capability-filtered action types, shared by every row's dropdown
@@ -1039,12 +1049,11 @@ void LedSettingsOverlay::populate_auto_state_rows() {
             macro_opts += "\n";
         macro_opts += macros[i].first;
     }
-    lv_subject_set_string(&auto_macro_options_, macro_opts.c_str());
+    auto_macro_options_buf_.publish(auto_macro_options_, macro_opts);
     lv_subject_set_int(&auto_macro_count_, static_cast<int>(macros.size()));
 
     for (size_t row = 0; row < kStateRowCount; ++row) {
-        const auto* mapping = auto_state.get_mapping(kStateRows[row].key);
-        publish_auto_state_row(row, mapping ? *mapping : helix::led::LedStateAction{});
+        publish_auto_state_row(row, led_shown_action(kStateRows[row].key, action_type_options_));
     }
 
     spdlog::debug("[{}] Auto-state rows populated ({} states)", get_name(), kStateRowCount);

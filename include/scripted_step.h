@@ -10,6 +10,8 @@
 #include "calibration_history_store.h"
 #include "calibration_routines.h"
 #include "calibration_step.h"
+#include "core/operation_timeout_guard.h"
+#include "save_config_restart.h"
 
 #include <chrono>
 #include <cstdint>
@@ -84,6 +86,8 @@ class ScriptedStep : public CalibrationStep {
     /// How long one "still busy?" question waits once a command passes its
     /// timeout: an M400 queues behind the command and is answered only after it.
     static constexpr uint32_t kBusyAskMs = 10 * 60 * 1000;
+    /// How long a save may take, Klipper's restart included.
+    static constexpr uint32_t kSaveTimeoutMs = 3 * 60 * 1000;
 
     /// Run @p routine's variant @p variant from action @p start_at (a resume
     /// point's action; 0 from the start).
@@ -122,6 +126,10 @@ class ScriptedStep : public CalibrationStep {
   private:
     void run_next();
     void advance();
+    /// Save what the actions so far staged, unless a print then holds the machine.
+    void save_config();
+    /// An action after the one running writes the config.
+    [[nodiscard]] bool saves_later() const;
     void send(const RoutineAction& a, bool keep_listening = false);
     void command_done(const RoutineAction& a);
     void command_lost(const RoutineAction& a, bool connection_lost);
@@ -131,7 +139,10 @@ class ScriptedStep : public CalibrationStep {
     void listen_for(const RoutineAction& a);
     void stop_listening();
     void ask_if_done(const RoutineAction& a);
-    void report(const std::string& phase);
+    void report(const std::string& phase, double fraction = 0.0, const std::string& detail = {});
+    /// Read @p a's progress range from the printer's config; until it answers
+    /// the source's fallback range stands.
+    void load_progress_range(const RoutineAction& a);
     void fail(std::string why, std::string cause = {});
     void finish(StepOutcome outcome);
 
@@ -148,12 +159,18 @@ class ScriptedStep : public CalibrationStep {
     /// A Gcode action is waiting for Klipper's answer.
     bool gcode_in_flight_ = false;
     bool overdue_ = false;
+    /// The command in flight lost its answer with the connection.
+    bool answer_lost_ = false;
     bool armed_ = false;
     /// What the firmware said about the command in flight: its waits_reply,
     /// its done_reply, an error ("!!") line.
     bool waits_reply_seen_ = false;
     bool done_reply_seen_ = false;
     std::string error_line_;
+    /// The action in flight's progress range, and how far through it the
+    /// console lines have said it is (never backward).
+    ProgressRange progress_range_;
+    double progress_fraction_ = 0.0;
     /// The PositionedGcode in flight is the send after the firmware's waits_reply.
     bool resent_ = false;
     /// The notify_gcode_response handler listening for it, or empty.
@@ -162,6 +179,9 @@ class ScriptedStep : public CalibrationStep {
     uint64_t session_at_send_ = 0;
     /// When the command in flight went out.
     std::chrono::steady_clock::time_point sent_at_{};
+    /// The SaveConfig action's save, followed across the restart it causes.
+    helix::ui::SaveConfigWatch save_;
+    OperationTimeoutGuard save_timeout_;
     helix::AsyncLifetimeGuard lifetime_;
 };
 

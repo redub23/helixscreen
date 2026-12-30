@@ -148,7 +148,7 @@ Response:
     "symlink_dir": ".helix_print",
     "cleanup_delay": 86400,
     "active_prints": 0,
-    "version": "1.5.4",
+    "version": "1.5.10",
     "convert_3mf": true,
     "start_3mf_on_upload": true,
     "api": 2,
@@ -426,8 +426,8 @@ Anyway, and a slicer's start has no one to ask. A flow-type or printer-model fin
 
 ### Power-loss recovery (`plr`)
 
-`helix_plr.py` (with `helix_plr_scan.py`, `helix_plr_render.py` and the optional
-`helix_plr_qidi.py`) saves a snapshot during every print while its saving switch is on, and resumes an interrupted print in two confirmed steps:
+`helix_plr.py` (with `helix_plr_homing.py`, `helix_plr_scan.py`, `helix_plr_render.py` and the
+optional `helix_plr_qidi.py`) saves a snapshot during every print while its saving switch is on, and resumes an interrupted print in two confirmed steps:
 `server.helix.plr.status`, `.plan`, `.prepare`, `.commit`, `.abort` and `.discard`
 (`/server/helix/plr/...`), with progress as `notify_plr_progress`. Reply shapes, errors,
 confirmations and the resume sequence:
@@ -635,6 +635,7 @@ never a guess:
 ```json
 {
   "schema": 1,
+  "revision": 2,
   "filename": "parts/benchy.gcode",
   "file_size": 2943775,
   "file_mtime": 1760558186.4,
@@ -661,10 +662,21 @@ never a guess:
     "list": [{"name": "3DBenchy_id_0_copy_0", "center": [0.0, 0.0], "polygon": [[-29.8, -15.3], ...]}]
   },
   "layers": {"count": 241, "index": ".helix_index/parts/benchy.gcode.layers.jsonl"},
+  "bed": {
+    "settings": {"curr_bed_type": "High Temp Plate", "support_multi_bed_types": "1",
+                 "hot_plate_temp": "50", "hot_plate_temp_initial_layer": "55", ...},
+    "lines": [{"line": 259, "text": "START_PRINT EXTRUDER_TEMP=220 BED_TEMP=55 ...", "layer": 0},
+              {"line": 2105, "text": "M140 S50 ; set bed temperature", "layer": 2}],
+    "commands": ["G28", "M140", "START_PRINT", ...],
+    "complete": true
+  },
   "pauses": 0,
   "thumbnail": null
 }
 ```
+
+- `revision`: raised when a field is added; a record of an older revision is
+  made again.
 
 - `file_size` / `file_mtime`: the version analyzed. A record whose values differ
   from the file's is stale; the endpoint never returns one.
@@ -681,6 +693,12 @@ never a guess:
 - `objects`: from `EXCLUDE_OBJECT_DEFINE` (`define`), else from `; printing
   object`, `M486` or Cura `;MESH:` labels with the convex hull of each object's
   extrusion as its polygon (`label`), else `none`.
+- `bed`: `settings` holds the file's build plate and its bed temperatures for
+  each plate, as the slicer wrote them. `lines` is every command that names the
+  bed, whole, with its 1-based line number and its layer (0 ahead of the first).
+  `commands` is every command word the file runs apart from moves. `complete` is
+  false when the file has more of either than a record holds, or a line that is
+  not UTF-8.
 - `layers.index`: the layer index sidecar below, gcodes-relative.
 - `thumbnail`: set when the analyzer published one because Moonraker's metadata
   had none: the largest PNG embedded in the file, else a shaded isometric view
@@ -1159,6 +1177,9 @@ After installation:
 ```
 
 Then remove the `[helix_print]` section from `moonraker.conf` and restart Moonraker.
+
+This also removes the Klipper modules the plugin copied into Klipper's `klippy/extras`, the
+`helix_companions` config directory and its `[include]` in printer.cfg.
 
 If a HelixScreen before 1.1 had instrumented PRINT_START (the "detailed print
 preparation tracking" prompt), uninstalling also removes those marker blocks

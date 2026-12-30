@@ -209,6 +209,7 @@ void SpoolmanPanel::register_callbacks() {}
 lv_obj_t* SpoolmanPanel::create(lv_obj_t*) {
     return nullptr;
 }
+void SpoolmanPanel::before_show() {}
 void SpoolmanPanel::on_activate() {}
 void SpoolmanPanel::on_deactivating(DeactivateReason) {}
 void SpoolmanPanel::on_ui_destroyed() {}
@@ -261,10 +262,6 @@ SpoolmanPanel& get_global_spoolman_panel() {
 // src/ui/filament/ui_spoolman_list_view.cpp
 namespace helix::ui {
 SpoolmanListView::~SpoolmanListView() = default;
-// ContainerDeleteNet override (declared out-of-line in the header): without a
-// definition here the class's vtable never emits on this target and the
-// firmware link fails with an undefined _ZTV reference.
-void SpoolmanListView::on_netted_container_destroyed() {}
 
 // src/ui/filament/ui_spoolman_context_menu.cpp
 SpoolmanContextMenu::SpoolmanContextMenu() = default;
@@ -272,11 +269,19 @@ SpoolmanContextMenu::~SpoolmanContextMenu() = default;
 void SpoolmanContextMenu::on_created(lv_obj_t*) {}
 void SpoolmanContextMenu::on_backdrop_clicked() {}
 
-// src/ui/filament/ui_spoolman_edit_modal.cpp
-SpoolEditModal::SpoolEditModal() = default;
-SpoolEditModal::~SpoolEditModal() = default;
-void SpoolEditModal::on_show() {}
-void SpoolEditModal::on_hide() {}
+// src/ui/filament/ui_spoolman_edit_overlay.cpp
+SpoolEditOverlay::SpoolEditOverlay() = default;
+SpoolEditOverlay::~SpoolEditOverlay() = default;
+lv_obj_t* SpoolEditOverlay::create(lv_obj_t*) {
+    return nullptr;
+}
+void SpoolEditOverlay::init_subjects() {}
+void SpoolEditOverlay::register_callbacks() {}
+void SpoolEditOverlay::before_show() {}
+void SpoolEditOverlay::on_dismissed() {}
+bool SpoolEditOverlay::form_dirty() const {
+    return false;
+}
 } // namespace helix::ui
 
 // src/printer/spoolman_types.cpp — no spools exist, so nothing survives a filter.
@@ -329,6 +334,15 @@ bool SpoolmanSlotSaver::is_filament_complete(const SlotInfo&) {
 // missing-field check instead of continuing into save().
 MissingFilamentFields SpoolmanSlotSaver::missing_filament_fields(const SlotInfo&) {
     return MissingFilamentFields{true, true, true};
+}
+// No Spoolman spool list exists here, so no existing spool is ever offered.
+NewFilament SpoolmanSlotSaver::new_filament_for(const SlotInfo&, const SlotInfo&) {
+    return NewFilament{};
+}
+const SpoolInfo* SpoolmanSlotSaver::find_unheld_spool(const std::vector<SpoolInfo>&,
+                                                      const std::set<int>&, const std::string&,
+                                                      const NewFilament&, int) {
+    return nullptr;
 }
 void SpoolmanSlotSaver::build_spool_patches(const SpoolInfo&, const SpoolInfo&, nlohmann::json&,
                                             nlohmann::json&) {}
@@ -450,7 +464,8 @@ bool CameraStream::configure_from_printer(std::string&, std::string&) {
 // Reports failure rather than returning silently: the debug-bundle modal shows
 // a progress state with no buttons while it waits for this callback, so never
 // invoking it strands the user there with no way out but a reboot.
-void DebugBundleCollector::upload_async(const BundleOptions&, ResultCallback callback) {
+void DebugBundleCollector::upload_async(const BundleOptions&, ResultCallback callback,
+                                        std::function<void()>) {
     if (callback) {
         BundleResult result;
         result.success = false;
@@ -735,7 +750,7 @@ void TelemetryManager::notify_print_cancel_requested() {}
 void TelemetryManager::notify_filament_op_cancel_requested() {}
 
 // The lock-free crash/telemetry context globals normally defined in
-// telemetry_manager.cpp — subject pipeline and panels write them
+// telemetry_manager_context.cpp — subject pipeline and panels write them
 // unconditionally.
 namespace helix {
 namespace telemetry_context {
@@ -779,9 +794,11 @@ void UpdateChecker::on_channel_changed() {}
 // No Moonraker update_manager stanza names this firmware, so there is nothing to sync.
 void UpdateChecker::sync_moonraker_channel() {}
 // The notification history panel's "show update" action. Nothing posts an
-// update notification in this slice, so the action is never dispatched.
+// update notification in this slice, so the action is never dispatched. The
+// resume prompt closes the notification, which is never up here.
 namespace helix::ui {
 void show_update_notification() {}
+void hide_update_notification() {}
 } // namespace helix::ui
 void UpdateChecker::report_download_status(DownloadStatus, int, const std::string&,
                                            const std::string&) {}

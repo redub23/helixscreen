@@ -2,12 +2,16 @@
 
 #include "calibration_routines.h"
 
+#include "core/text_io.h"
 #include "gcode_response_lines.h"
 #include "hardware_object_table.h"
+#include "json_utils.h"
 #include "printer_discovery.h"
+#include "tool_heaters.h"
 #include "translation_loader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string_view>
 
 namespace helix::calibration {
@@ -54,6 +58,22 @@ const std::array<RoutineInfo, kRoutineCount> kInfos{{
 }};
 // clang-format on
 
+/// Takes the place of the catalog's own input shaper step on a printer whose
+/// Provider::measures_shapers is set.
+constexpr RoutineInfo kShaperInfo{
+    "input_shaper",
+    TR_NOOP("Input shaper"),
+    TR_NOOP("Input shaping reduces vibration artifacts (ringing) in your prints."),
+    TR_NOOP("It saves the result and restarts Klipper when it finishes."),
+    {TR_NOOP("Homes the printer"), TR_NOOP("Shaking each axis through a frequency sweep"), nullptr,
+     nullptr},
+    Tier::Recommended,
+    5,
+    true,
+    false,
+    false,
+    kPrereqBedClear};
+
 bool has_object(const PrinterDiscovery& hw, std::string_view name) {
     const auto& objects = hw.printer_objects();
     return std::find(objects.begin(), objects.end(), name) != objects.end();
@@ -80,6 +100,8 @@ struct Provider {
     const char* name;
     bool (*detect)(const PrinterDiscovery& hw);
     std::vector<RoutineRow> rows;
+    /// See firmware_measures_shapers().
+    bool measures_shapers = false;
 };
 
 // Kalico port of the Creality K2 (Jacob10383/k2-plus-custom-firmware)
@@ -106,6 +128,16 @@ struct Provider {
 constexpr std::string_view kBeltModulePrefix = "belt_mdl ";
 constexpr const char* kKalicoBeltMacro = "BELT_TENSION";
 constexpr const char* kK2CutterCommand = "CALIBRATE_CUT_POS";
+
+// motor_control.py#cmd_CALIBRATE_CUT_POS prints one line per 0.1 mm stroke
+// from [box] pre_cut_cal_pos_x toward check_cut_pos_x_min, then its summary.
+constexpr ProgressSource kK2CutterProgress{"Cut calibration: probing X=",
+                                           "Cut calibration complete",
+                                           "box",
+                                           "pre_cut_cal_pos_x",
+                                           "check_cut_pos_x_min",
+                                           -5.0,
+                                           -9.5};
 
 bool kalico_k2_detect(const PrinterDiscovery& hw) {
     return hw.is_kalico() &&
@@ -200,7 +232,9 @@ bool kalico_k2_has_cutter_calibration(const PrinterDiscovery& hw) {
 
 std::vector<RoutineVariant> kalico_k2_cutter_variants(const PrinterDiscovery&) {
     // The search steps the toolhead 0.1 mm at a time.
-    return {{"", {routine_gcode(kK2CutterCommand, TR_NOOP("Finding the cutter"), 5 * kMinuteMs)}}};
+    return {{"",
+             {routine_gcode(kK2CutterCommand, TR_NOOP("Finding the cutter"), 5 * kMinuteMs,
+                            &kK2CutterProgress)}}};
 }
 
 bool kalico_k2_has_probe_scan_calibration(const PrinterDiscovery& hw) {
@@ -212,6 +246,30 @@ std::vector<RoutineVariant> kalico_k2_probe_scan_variants(const PrinterDiscovery
              {routine_gcode("G28", TR_NOOP("Homing"), kHomingMs),
               routine_gcode("PRTOUCH_SCAN_CALIBRATE", TR_NOOP("Calibrating the probe"),
                             10 * kMinuteMs)}}};
+}
+
+// Sovol M1D (stock Macro.cfg, klippy/extras/resonance_tester.py)
+//
+// T0 and the docked nozzles ride separate X carriages, and [resonance_tester]
+// accel_chip names T0's sensor whichever carriage moves. _INPUT_SHAPER homes, then
+// mounts T0 and one docked nozzle in turn and runs SHAPER_CALIBRATE TOOL=T<n>
+// CHIPS="lis2dw <extruder>" for each. TOOL= picks the keys the result is staged
+// under: shaper_type_x for T0, shaper_type_x_flexible_extruder for T1-T6. Every tool
+// change re-applies the mounted carriage's keys from the config Klipper loaded, so a
+// result counts only after SAVE_CONFIG and its restart. INPUT_SHAPER is the same
+// macro with SAVE_CONFIG at its end; the save is an action here, so its restart is
+// told from an error.
+constexpr const char* kM1dShaperMacro = "_INPUT_SHAPER";
+
+bool m1d_has_shaper_macro(const PrinterDiscovery& hw) {
+    return hw.has_macro(kM1dShaperMacro);
+}
+
+std::vector<RoutineVariant> m1d_shaper_variants(const PrinterDiscovery&) {
+    return {{"",
+             {routine_gcode(kM1dShaperMacro, TR_NOOP("Shaking each axis through a frequency sweep"),
+                            15 * kMinuteMs),
+              routine_save_config(TR_NOOP("Saving config... Klipper will restart."))}}};
 }
 
 const std::vector<Provider>& providers() {
@@ -226,6 +284,10 @@ const std::vector<Provider>& providers() {
              {"probe_scan_calibration", kalico_k2_has_probe_scan_calibration,
               kalico_k2_probe_scan_variants},
          }},
+        {"Sovol M1D",
+         tool_heaters::is_sovol_m1d,
+         {{kShaperInfo.id, m1d_has_shaper_macro, m1d_shaper_variants}},
+         /*measures_shapers=*/true},
     };
     return kProviders;
 }
@@ -252,11 +314,58 @@ bool firmware_reply_is(std::string_view line, std::string_view reply) {
     return line == reply;
 }
 
+std::string firmware_reply_text(std::string_view line) {
+    line = strip_respond_info_prefix(line);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\r' || line.back() == '\n')) {
+        line.remove_suffix(1);
+    }
+    return std::string(line);
+}
+
 bool firmware_reply_begins(std::string_view line, std::string_view reply) {
     if (reply.empty()) {
         return false;
     }
     return strip_respond_info_prefix(line).substr(0, reply.size()) == reply;
+}
+
+namespace {
+std::optional<double> config_number(const nlohmann::json& config, const char* section,
+                                    const char* key) {
+    const nlohmann::json* v = json_util::find_path(config, section, key);
+    if (!v) {
+        return std::nullopt;
+    }
+    if (v->is_number()) {
+        return v->get<double>();
+    }
+    return v->is_string() ? text_io::parse_double(v->get_ref<const std::string&>()) : std::nullopt;
+}
+} // namespace
+
+ProgressRange progress_range(const ProgressSource& source, const nlohmann::json& config) {
+    return {config_number(config, source.section, source.start_key).value_or(source.start_fallback),
+            config_number(config, source.section, source.end_key).value_or(source.end_fallback)};
+}
+
+std::optional<double> progress_fraction(const ProgressSource& source, std::string_view line,
+                                        const ProgressRange& range) {
+    if (firmware_reply_begins(line, source.done_prefix)) {
+        return 1.0;
+    }
+    if (!firmware_reply_begins(line, source.prefix)) {
+        return std::nullopt;
+    }
+    const double span = range.end - range.start;
+    if (span == 0.0) {
+        return std::nullopt;
+    }
+    const auto at = text_io::parse_leading<double>(
+        strip_respond_info_prefix(line).substr(std::string_view(source.prefix).size()));
+    if (!at || !std::isfinite(*at)) {
+        return std::nullopt;
+    }
+    return std::clamp((*at - range.start) / span, 0.0, 1.0);
 }
 
 bool k2_cutter_calibration_available(const PrinterDiscovery& hw) {
@@ -278,7 +387,12 @@ const RoutineInfo* routine_info(std::string_view id) {
             return &info;
         }
     }
-    return nullptr;
+    return id == kShaperInfo.id ? &kShaperInfo : nullptr;
+}
+
+bool firmware_measures_shapers(const PrinterDiscovery& hw) {
+    const Provider* provider = resolve(hw);
+    return provider && provider->measures_shapers;
 }
 
 std::vector<Routine> available_routines(const PrinterDiscovery& hw) {
@@ -287,7 +401,7 @@ std::vector<Routine> available_routines(const PrinterDiscovery& hw) {
     if (!provider) {
         return out;
     }
-    for (const auto& info : kInfos) {
+    const auto add = [&](const RoutineInfo& info) {
         for (const auto& row : provider->rows) {
             if (info.id != std::string_view(row.id) || !row.available(hw)) {
                 continue;
@@ -298,7 +412,11 @@ std::vector<Routine> available_routines(const PrinterDiscovery& hw) {
             }
             break;
         }
+    };
+    for (const auto& info : kInfos) {
+        add(info);
     }
+    add(kShaperInfo);
     return out;
 }
 

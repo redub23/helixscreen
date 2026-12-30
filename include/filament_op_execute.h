@@ -249,7 +249,7 @@ struct FilamentOpSurface {
     const char* log_tag = "[Filament]";
 
     /// Macro-tier parameter policy. A surface the user tapped a button on can
-    /// afford to raise the parameter modal; one layered under a live dialog
+    /// afford to raise the parameter panel; one layered under a live dialog
     /// must not put a second modal on top of it.
     ParamPolicy param_policy = ParamPolicy::Suppress;
 
@@ -287,7 +287,7 @@ struct FilamentOpSurface {
     /// Wrap a callback that may outlive this surface. Unset runs it directly,
     /// which is correct ONLY for a surface that outlives every dispatch it
     /// starts. A surface torn down with a panel must supply the token.defer()
-    /// wrapper here, or a macro-parameter modal answered after the teardown
+    /// wrapper here, or a macro-parameter panel answered after the teardown
     /// reaches freed memory.
     helix::SharedCallback<void(helix::SharedCallback<void()>)> guard;
 
@@ -313,7 +313,8 @@ struct FilamentOpSurface {
     helix::SharedCallback<std::optional<PreheatTarget>()> preheat_fallback_material;
 
     /// The preheat this op waited on ended without running it: the user
-    /// withdrew it, another op replaced it, or it could not complete. Unset is
+    /// withdrew it, another op replaced it, or it could not complete; or its macro was
+    /// refused because it picks a tool and none is known. Unset is
     /// right for a surface whose user saw the heater's toast and has nothing
     /// waiting on the op; a surface with a continuation (a flow that moves on
     /// once the op finishes) must set it, or that flow stalls silently. Runs on
@@ -340,6 +341,12 @@ struct FilamentOpSurface {
 /// dangle by the time the reply lands. Deliberately `const char*` rather than
 /// `std::string` so that constraint is visible instead of being paid for on
 /// every dispatch.
+
+/// Where the backend refuses this load until the lane names a material
+/// (ILoadMaterial::load_needs_material()), open the filament picker: a pick is
+/// recorded on the lane and @p then runs, closing the picker sends nothing.
+/// @return true when the picker was opened, so the caller sends nothing now.
+bool ask_load_material(AmsBackend* backend, int slot, std::function<void()> then);
 
 /// Execute a load for `slot` on `backend` (which may be null), resolving the
 /// tier through plan_load() and running it. `log_tag` prefixes the spdlog lines

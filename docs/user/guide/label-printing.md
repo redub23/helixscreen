@@ -4,7 +4,7 @@ Print spool labels directly from HelixScreen. Each label leads with the **spool 
 
 There are two ways to print labels:
 
-- **Thermal label printers** (Brother, Phomemo, Niimbot, MakeID) print one label at a time onto a roll or tape. Most of this page covers them.
+- **Thermal label printers** (Brother, Phomemo, Polono, Niimbot, MakeID) print one label at a time onto a roll or tape. Most of this page covers them.
 - **An ordinary office printer** (inkjet or laser) can print onto **Avery-style sheet labels**. See [Office-Printer (Sheet) Labels](#office-printer-sheet-labels).
 
 > Label printing is not available on the Adventurer 5M and 5M Pro builds or on the BigTreeTech K-Touch (ESP32) screen. The K-Touch hides the **Label Printer** row. On the Adventurer 5M builds the row and the spool menu's **Print Label** can still appear, but they do nothing.
@@ -20,10 +20,11 @@ There are two ways to print labels:
 | **Brother QL** | Network or Bluetooth | QL-820NWB, QL-810W, QL-800 and other QL, TD and RJ models |
 | **Brother PT** | Bluetooth | PT-P300BT, PT-P710BT, PT-P910BT and other P-Touch models with Bluetooth |
 | **Phomemo** | USB or Bluetooth | M110, M120, M02, Q199 and other M and Q series |
+| **Polono** | USB or Bluetooth | PM240 (also sold as the TYPONOS PM240) |
 | **Niimbot** | Bluetooth | B21 and the other B-series printers, D11, D110 |
 | **MakeID** | Bluetooth | E1 (it advertises itself as "YichipFPGA-" followed by digits), L1, M1, with 9, 12 or 16 mm continuous tape |
 
-Bluetooth printing needs a Bluetooth adapter on the device running HelixScreen (a Raspberry Pi 4 or 5 has one built in). Without Bluetooth hardware the **Type** dropdown offers only Network and USB. If Bluetooth is turned off for UART use, see the [Bluetooth Setup Guide](bluetooth-setup.md).
+Bluetooth printing needs a Bluetooth adapter on the device running HelixScreen (a Raspberry Pi 4 or 5 has one built in). Without Bluetooth hardware the **Connection Type** dropdown offers only Network and USB. If Bluetooth is turned off for UART use, see the [Bluetooth Setup Guide](bluetooth-setup.md).
 
 ---
 
@@ -37,24 +38,24 @@ Go to **Settings > Printing > Spoolman > Label Printer**.
 
 ### Step 2: Choose the connection type
 
-Under **Connection Type**, set **Type**:
+Set **Connection Type**, the first row on the page:
 
 | Type | Use it for |
 |------|------------|
 | **Network** | Brother QL printers on Ethernet or Wi-Fi, and office printers for sheet labels |
-| **USB** | Phomemo printers on a USB cable |
+| **USB** | Phomemo and Polono printers on a USB cable |
 | **Bluetooth** | Any supported printer paired over Bluetooth |
 
 ### Step 3: Select your printer
 
-**Network.** HelixScreen searches your network and lists what it finds under **Discovered Printers**. Pick yours and the address and port are filled in. You can also type the address and port by hand under **Manual** (the standard port for a Brother QL is 9100).
+**Network.** HelixScreen searches your network and lists what it finds in the **Printer** dropdown. Pick yours and the address and port are filled in. You can also type the address and port by hand (the standard port for a Brother QL is 9100).
 
-**USB.** Plug the printer in and pick it from **Detected USB Printers**.
+**USB.** Plug the printer in and pick it from the **Printer** dropdown.
 
 **Bluetooth.**
 
 1. Turn the printer on and put it in pairing mode.
-2. Tap **Scan for Printers**.
+2. Tap **Scan**.
 3. Pick your printer from the **Printer** dropdown. If it is not paired yet, HelixScreen asks **Pair with** the printer's name. Tap **Pair**. Most label printers pair without a PIN.
 4. Tap **Connect** to check the link. **Forget** removes the pairing.
 
@@ -66,7 +67,7 @@ The **Label Size** dropdown follows the printer you picked, so a Niimbot D11 sho
 |---------|-------|
 | Brother QL | 29 mm and 38 mm continuous, 62 mm continuous, 23x23, 29x90, 62x29 and 62x100 mm |
 | Brother PT | Set automatically (see below) |
-| Phomemo | 40x30, 40x20, 50x30, 50x50, 50x80, 30x20, 25x10 and 40x60 mm |
+| Phomemo and Polono | 40x30, 40x20, 50x30, 50x50, 50x80, 30x20, 25x10 and 40x60 mm |
 | Niimbot B-series | 50x30, 40x30, 30x20, 30x40, 40x40, 50x50, 40x20, 25x30, 14x40, 14x60 and 50x80 mm |
 | Niimbot D11 and D110 | 12x22, 12x30, 12x40, 12x50, 12x60 and 12x70 mm |
 | MakeID E1 | 9x30, 9x40, 12x30, 12x40, 12x50, 16x30, 16x40 and 16x50 mm |
@@ -116,8 +117,8 @@ If you have no thermal label printer, HelixScreen can print spool labels onto Av
 
 ### Set it up
 
-1. Go to **Settings > Printing > Spoolman > Label Printer** and set **Type** to **Network**.
-2. Open the **Printer** dropdown under **Discovered Printers**. Office printers that support driverless printing show **[IPP]** after their name, for example `Office HP LaserJet (192.168.1.40) [IPP]`. Pick one of those. The port is set to 631 for you.
+1. Go to **Settings > Printing > Spoolman > Label Printer** and set **Connection Type** to **Network**.
+2. Open the **Printer** dropdown. Office printers that support driverless printing show **[IPP]** after their name, for example `Office HP LaserJet (192.168.1.40) [IPP]`. Pick one of those. The port is set to 631 for you.
 3. Set **Label Size** to the sheet you loaded:
 
 | Sheet | Layout |
@@ -135,9 +136,9 @@ If you have no thermal label printer, HelixScreen can print spool labels onto Av
 
 4. Pick a **Preset**. **Labels Per Sheet** sets how many copies of a label go on a sheet by default.
 
-![The lower half of Label Printer settings with an office printer chosen](../../images/user/label-printer-settings-2.png)
+![The label size, preset and test print controls in Label Printer settings](../../images/user/label-printer-settings-2.png)
 
-1. Label Size, here the Avery sheet you loaded.
+1. Label Size. With an office printer chosen, it lists the Avery sheets.
 2. Preset.
 3. Test Print.
 

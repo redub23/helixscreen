@@ -40,6 +40,7 @@ struct MemoryInfo;
 #include "print_progress_text.h"
 #include "print_status_layout_fitter.h"
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <set>
@@ -248,6 +249,10 @@ class PrintStatusPanel : public OverlayBase {
     lv_obj_t* delete_hook_root_ = nullptr;
 
   public:
+    /// Republish the More menu's paused rows: after a pause, a macro list, a
+    /// filament system or the picked macros change.
+    void refresh_paused_more();
+
     //
     // Legacy Compatibility
 
@@ -400,12 +405,23 @@ class PrintStatusPanel : public OverlayBase {
     // camera (a webcam, a remote screen, platform extras). Shared by the
     // preview card's camera button and the More menu's Camera row.
     helix::Subject camera_available_subject_{};
+    /// Rows the More menu adds while paused, and each one's visibility and name.
+    helix::Subject paused_row_count_subject_{};
+    std::array<helix::Subject, 3> paused_filament_subjects_{};
+    std::array<helix::Subject, 2> paused_macro_subjects_{};
+    std::array<helix::Subject, 2> paused_name_subjects_{};
+    std::array<std::array<char, 64>, 2> paused_name_bufs_{};
     // print_status_camera_showing: 1 while the preview card shows the camera
     // in place of the preview (available, chosen, exclude map closed).
     helix::Subject camera_showing_subject_{};
     // print_status_camera_has_frame: 1 once the running stream's first frame
     // is on screen; hides the connecting indicator.
     helix::Subject camera_has_frame_subject_{};
+    // print_status_camera_switch_shown: 1 while the card shows the camera and
+    // there is another to switch to. print_status_camera_name: the one shown.
+    helix::Subject camera_switch_shown_subject_{};
+    helix::Subject camera_name_subject_{};
+    std::array<char, 64> camera_name_buf_{};
 
     // 1 once the user taps the print end overlay to dismiss it. Reset to 0
     // on new-print transitions so the next outcome's overlay appears normally.
@@ -581,6 +597,14 @@ class PrintStatusPanel : public OverlayBase {
     void start_preview_camera();
     void stop_preview_camera();
     void handle_camera_toggle();
+    void handle_camera_switch(lv_obj_t* button);
+    /// Open the fullscreen view on the card's camera. A switch made there is
+    /// the card's too.
+    void open_camera_fullscreen();
+    /// Show camera @p name on the card, and remember it for this printer.
+    void show_camera(const std::string& name);
+    /// Name the shown camera and offer the switch button when there is another.
+    void update_camera_switch();
     void update_button_states(); ///< Enable/disable buttons based on current print state
 
     /// The two per-job resets, shared by the job-state edge and the
@@ -607,6 +631,7 @@ class PrintStatusPanel : public OverlayBase {
     void handle_temp_card_click();
     void recompute_end_overlay_visibility();
     void recompute_paused_overlay_visibility();
+    void run_paused_action(int action);
     void handle_tune_button();
     void handle_reprint_button(); ///< Reprint the cancelled file
     /// The file Reprint starts: the original, never a rewritten temp copy.
@@ -714,8 +739,12 @@ class PrintStatusPanel : public OverlayBase {
     ObserverGuard gcode_render_mode_observer_; ///< Watches settings changes to update viewer mode
     /// Inputs of print_status_camera_available / _showing
     ObserverGuard camera_webcam_observer_;
+    ObserverGuard camera_count_observer_;
     ObserverGuard camera_remote_observer_;
     ObserverGuard camera_choice_observer_;
+    ObserverGuard paused_lifecycle_observer_;
+    ObserverGuard paused_macros_observer_;
+    ObserverGuard paused_ams_observer_;
     ObserverGuard camera_exclude_map_observer_;
     bool display_asleep_ = false;          ///< Last display sleep edge the camera view reported
     ObserverGuard print_outcome_observer_; ///< Drives show_{complete,cancelled,error}_overlay

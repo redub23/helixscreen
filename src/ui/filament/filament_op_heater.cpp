@@ -18,6 +18,7 @@
 #include "lvgl.h"
 #include "panel_widget_manager.h"
 #include "post_op_cooldown_manager.h"
+#include "print_control_buttons.h"
 #include "print_lifecycle_state.h"
 #include "printer_cache_registry.h"
 #include "printer_network_state.h"
@@ -188,6 +189,7 @@ FilamentOpHeater::~FilamentOpHeater() {
     temp_observer_.reset();
     target_observer_.reset();
     lifecycle_observer_.reset();
+    pending_action_observer_.reset();
     action_observer_.reset();
     slots_observer_.reset();
     if (!PrinterCacheRegistry::is_destroyed()) {
@@ -235,7 +237,6 @@ void FilamentOpHeater::forget(FilamentOpTicket ticket) {
                    watches_.end());
     if (watches_.empty()) {
         action_observer_.reset();
-        ignored_observer_.reset();
     }
     holds_.erase(std::remove_if(holds_.begin(), holds_.end(),
                                 [ticket](const Hold& h) { return h.ticket == ticket; }),
@@ -477,6 +478,12 @@ FilamentOpHeater::Outcome FilamentOpHeater::run_after_preheat(PreheatRequest req
         nozzle.extruder.empty() ? temps.active_extruder_name() : nozzle.extruder;
     const std::string extruder = heater == temps.active_extruder_name() ? std::string() : heater;
     const std::optional<int> inherited = take_over(heater);
+    if (heater.empty() && req.skip == PreheatSkip::None) {
+        spdlog::warn("{} {} not run: no nozzle is mounted to heat", req.log_tag,
+                     filament_heat_op_name(req.op));
+        NOTIFY_WARNING(lv_tr("No nozzle is mounted. Pick up a tool, then try again."));
+        return Outcome::Cancelled;
+    }
 
     MaterialOp material_op{ticket, req.op, heater, req.slot, std::nullopt};
     if (req.op == FilamentHeatOp::Load) {
@@ -615,6 +622,10 @@ void FilamentOpHeater::start_heating(Pending p, int send_c, const std::string& m
         state_.print_state().get_print_lifecycle_subject(), this,
         [](FilamentOpHeater* self, int /*lifecycle*/) { self->on_lifecycle(); },
         state_.get_subjects_lifetime());
+    pending_action_observer_ = observe<int>(
+        PrintControlButtons::instance().pending_action_subject(), this,
+        [](FilamentOpHeater* self, int /*action*/) { self->on_lifecycle(); },
+        PrintControlButtons::instance().get_subjects_lifetime());
     cancel_deadline_timer();
     // TIMER_DTOR_OK: cancelled in the destructor through cancel_deadline_timer().
     deadline_timer_ = lv_timer_create(
@@ -651,6 +662,7 @@ void FilamentOpHeater::end_pending(PreheatPhase phase) {
     temp_observer_.reset();
     target_observer_.reset();
     lifecycle_observer_.reset();
+    pending_action_observer_.reset();
     cancel_deadline_timer();
     if (phase != PreheatPhase::Reached) {
         forget(ended.ticket);
@@ -735,7 +747,11 @@ bool FilamentOpHeater::lifecycle_lost() const {
     }
     // Asked for during a pause (a runout reload): the op belongs to that pause,
     // and once the print resumes or ends it would run into whatever comes next.
-    return pending_->paused_at_request && now != PrintState::Paused;
+    // A sent Resume leaves the lifecycle Paused until RESUME ends, and anything sent
+    // meanwhile queues behind it, into the resumed print.
+    return pending_->paused_at_request &&
+           (now != PrintState::Paused ||
+            PrintControlButtons::instance().pending_action() == PendingAction::Resuming);
 }
 
 void FilamentOpHeater::on_lifecycle() {
@@ -747,7 +763,9 @@ void FilamentOpHeater::on_lifecycle() {
     const bool restore = !job_holds_machine(state_.print_state().get_print_lifecycle());
     abandon(pending_->job_free_at_request ? "A print took the machine during the preheat"
                                           : "The pause ended during the preheat",
-            lv_tr("Preheat canceled"), restore);
+            pending_->job_free_at_request ? lv_tr("Preheat canceled")
+                                          : lv_tr("Not run: the print is no longer paused"),
+            restore);
 }
 
 void FilamentOpHeater::check_deadlines() {
@@ -924,34 +942,10 @@ void FilamentOpHeater::watch_backend_completion(FilamentOpTicket ticket) {
     lv_subject_t* action = AmsState::instance().get_ams_action_subject();
     const int current = action ? lv_subject_get_int(action) : -1;
     watches_.push_back(Watch{ticket, current, false, now() + kBackendWatchTimeout});
-    if (!ignored_observer_) {
-        lv_subject_t* ignored = AmsState::instance().get_ams_operation_ignored_subject();
-        ignored_seen_ = lv_subject_get_int(ignored);
-        ignored_observer_ = observe<int>(
-            ignored, this,
-            [](FilamentOpHeater* self, int count) { self->on_operation_ignored(count); },
-            AmsState::instance().get_subjects_lifetime());
-    }
     if (!action_observer_) {
         action_observer_ = observe<int>(
             action, this, [](FilamentOpHeater* self, int value) { self->on_ams_action(value); },
             AmsState::instance().get_subjects_lifetime());
-    }
-}
-
-void FilamentOpHeater::on_operation_ignored(int count) {
-    if (count == ignored_seen_) {
-        return;
-    }
-    ignored_seen_ = count;
-    std::vector<FilamentOpTicket> ignored;
-    for (const auto& w : watches_) {
-        if (!w.seen_busy) {
-            ignored.push_back(w.ticket);
-        }
-    }
-    for (FilamentOpTicket ticket : ignored) {
-        op_failed(ticket);
     }
 }
 

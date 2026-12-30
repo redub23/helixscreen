@@ -51,7 +51,7 @@
 
 #pragma once
 
-#include "ui_hidden_network_modal.h"
+#include "ui_hidden_network_overlay.h"
 #include "ui_step_progress.h"
 #include "ui_widget_ref.h"
 
@@ -292,6 +292,11 @@ class NetworkSettingsOverlay : public OverlayBase {
 
     // Cached networks for async UI update
     std::vector<WiFiNetwork> cached_networks_;
+
+    /// A failed join's message for the user, with the hint the joined
+    /// network's scan entry and this screen's radio give.
+    std::string join_failure_text(WiFiResult result, const std::string& error,
+                                  const std::string& auth_message) const;
 
     // Bumped (main thread) on toggle, connect start, forget and cleanup. A
     // status answer issued under an older value describes a state the user has

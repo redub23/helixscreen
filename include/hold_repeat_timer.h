@@ -39,18 +39,22 @@ class HoldRepeatTimer {
         press_tick_ = lv_tick_get();
         stop_timer();
         timer_ = lv_timer_create(&HoldRepeatTimer::on_timer, kPollMs, this);
+        set_held(true);
+        last_begin_tick_ = press_tick_;
     }
 
     /// Finger up: ticks stop; a fired repeat still swallows the click.
     void release() {
         hold_.release();
         stop_timer();
+        set_held(false);
     }
 
     /// Press lost or teardown: ticks stop and the repeat is forgotten.
     void cancel() {
         hold_.cancel();
         stop_timer();
+        set_held(false);
     }
 
     /// Halt repeats without touching the swallow state.
@@ -74,6 +78,13 @@ class HoldRepeatTimer {
         return true;
     }
 
+    /// Whether a press that began at @p press_start or later is still an owner's
+    /// hold, repeating or stopped at a limit or by a slide: nothing else should
+    /// take it. A hold whose release never came counts only against its own press.
+    static bool held_since(uint32_t press_start) {
+        return held_count_ > 0 && static_cast<int32_t>(last_begin_tick_ - press_start) >= 0;
+    }
+
     bool ticking() const {
         return timer_ != nullptr;
     }
@@ -88,6 +99,7 @@ class HoldRepeatTimer {
     /// call this explicitly.
     void teardown() {
         stop_timer();
+        set_held(false);
     }
 
     ~HoldRepeatTimer() {
@@ -116,6 +128,18 @@ class HoldRepeatTimer {
 
     /// 50 ms divides both 400 and 150, so repeats land exactly on a poll.
     static constexpr uint32_t kPollMs = 50;
+
+    void set_held(bool held) {
+        if (held != held_) {
+            held_ = held;
+            held_count_ += held ? 1 : -1;
+        }
+    }
+
+    // LVGL thread only.
+    static inline int held_count_ = 0;
+    static inline uint32_t last_begin_tick_ = 0;
+    bool held_ = false;
 
     HoldRepeat hold_;
     FireFn fire_ = nullptr;

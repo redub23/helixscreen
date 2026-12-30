@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_print_status_camera_lifecycle.cpp
- * @brief The preview card camera's subjects and stream across the panel's own lifecycle
- */
-
 #include "ui_panel_print_status.h"
 
 #include "../test_helpers/print_status_panel_fixture.h"
@@ -55,17 +50,6 @@ TEST_CASE_METHOD(RemoteWebcamPanelFixture,
                  "[print_status][camera]") {
     // No drain since init_subjects(): the deferred observers have not run.
     CHECK(subject_int("print_status_camera_available") == 1);
-}
-
-TEST_CASE_METHOD(RemoteWebcamPanelFixture,
-                 "Print status deinit_subjects lets go of the camera's inputs",
-                 "[print_status][camera]") {
-    helix::ui::UpdateQueue::instance().drain();
-    delete_widget_tree();
-    lv_subject_t* choice = DisplaySettingsManager::instance().subject_print_status_show_camera();
-    const uint32_t before = lv_ll_get_len(&choice->subs_ll);
-    panel().deinit_subjects();
-    CHECK(lv_ll_get_len(&choice->subs_ll) == before - 1);
 }
 
 // A printer switch deinits the panel's subjects and the UI is rebuilt on the

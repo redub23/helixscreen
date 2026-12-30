@@ -119,6 +119,15 @@ class NavigationManager {
     void set_app_layout(lv_obj_t* app_layout);
 
     /**
+     * @brief Register the full-screen setup page that sits beside the app layout
+     *
+     * The setup wizard is a screen child that is neither an overlay nor a main panel. Closing
+     * a panel opened over it must leave it showing, not sweep it away as a stale overlay.
+     * Held weakly; nullptr clears it.
+     */
+    void set_setup_screen(lv_obj_t* setup_screen);
+
+    /**
      * @brief Wire up event handlers to navigation bar widget
      *
      * Attaches click handlers to navbar icons for panel switching.
@@ -149,6 +158,14 @@ class NavigationManager {
 
     /// The overlay on top of the nav stack, or nullptr while a main panel is on top.
     [[nodiscard]] lv_obj_t* top_overlay() const;
+
+    /// The fault_title() of the overlay on top, or nullptr when it shows no fault.
+    [[nodiscard]] const char* top_overlay_fault_title() const;
+    /// Tell the active main panel and every open overlay that a printer fault's dialog
+    /// came up over them (IPanelLifecycle::on_fault_raised()).
+    void tell_views_fault_raised();
+    /// Tell the same views that a dialog opened (IPanelLifecycle::on_dialog_opened()).
+    void tell_views_dialog_opened();
 
     /// True when @p obj is an overlay backdrop this manager tracks.
     [[nodiscard]] bool is_overlay_backdrop(const lv_obj_t* obj) const {
@@ -317,7 +334,7 @@ class NavigationManager {
      * - the active main panel
      * - every overlay in overlay_instances_ (visible or hidden)
      * - every overlay in persistent_overlay_instances_
-     * - the top modal (stubbed in Task 7; implemented in Task 8)
+     * - the top modal
      *
      * Safe to call on the LVGL main thread only.
      */
@@ -595,6 +612,12 @@ class NavigationManager {
      */
     bool is_panel_in_stack(lv_obj_t* panel) const;
 
+    /// True while the app is taking every overlay down (a lost connection), so a
+    /// view being deactivated can tell that from the user leaving it.
+    bool is_sweeping() const {
+        return sweeping_;
+    }
+
     /// True from push_overlay(panel) until its queued push runs. A caller that
     /// guards against opening twice must ask this too: until then the panel is
     /// neither visible nor in the stack.
@@ -715,6 +738,7 @@ class NavigationManager {
     void toggle_printer_menu();
 
   private:
+    void tell_views(void (IPanelLifecycle::*notice)());
     // Private constructor/destructor for singleton
     NavigationManager() = default;
     ~NavigationManager(); // Defined in .cpp - sets g_nav_manager_destroyed flag
@@ -744,6 +768,7 @@ class NavigationManager {
 
     // Clear overlay stack (used during connection loss)
     void clear_overlay_stack();
+    bool sweeping_ = false;
 
     // Internal panel switch implementation (called via queue_update)
     void switch_to_panel_impl(int panel_id);
@@ -787,6 +812,19 @@ class NavigationManager {
     void keep_suspended(IPanelLifecycle* view);
     // Drop the wake record if it names `view`, which is going away.
     void forget_suspended_view(const IPanelLifecycle* view);
+
+    /// The lifecycle of the stack entry at @p index: the active main panel at 0,
+    /// a registered overlay above it. nullptr when it has none.
+    IPanelLifecycle* lifecycle_at(size_t index);
+
+    /// Whether only views that keep the view below running
+    /// (keeps_covered_view_running()) cover the entry at @p index: it was told Suspended, and is
+    /// owed a NavigateAway if it goes without coming back on top.
+    bool held_under_unasked(size_t index);
+
+    /// Deactivate the view on top for a push over it. @p unasked: the pushed view
+    /// opened by itself, so the one it covers is Suspended.
+    void deactivate_covered(bool unasked);
 
     // Observer handlers (used by factory-created observers)
     void handle_active_panel_change(int32_t new_active_panel);
@@ -865,6 +903,8 @@ class NavigationManager {
     /// content cap unless its lifecycle opts out (uses_full_content_width()).
     void write_overlay_geometry(lv_obj_t* overlay, const OverlayGeometry& geometry);
     static void nav_button_clicked_cb(lv_event_t* event);
+    /// The top overlay, if it holds edits, asks before a navigation bar tap to @p panel_id.
+    bool hold_user_navigation(int panel_id);
 
     // Active panel tracking
     helix::Subject active_panel_subject_{};
@@ -895,6 +935,8 @@ class NavigationManager {
 
     // App layout widget reference
     helix::ui::WidgetRef app_layout_widget_;
+    /// The setup wizard's page while one runs, else null.
+    helix::ui::WidgetRef setup_screen_;
 
     // Panel stack: tracks ALL visible panels in z-order
     std::vector<lv_obj_t*> panel_stack_;

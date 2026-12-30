@@ -11,9 +11,9 @@
 #include "ams_error.h"
 #include "ams_types.h"
 #include "core/update_queue.h"
+#include "lane_source_store.h"
 #include "lane_status_parse.h"
 #include "printer_discovery.h"
-#include "test_helpers/mock_printer.h"
 #include "test_helpers/registered_backend.h"
 
 #include <string>
@@ -99,7 +99,7 @@ TEST_CASE("lane_status claims a printer only when no backend of its own does",
         // It subscribes the spec's keys by name, and nothing else.
         const json objects = AmsBackendLaneStatus::required_status_objects(hw);
         REQUIRE(objects.contains("lane_status"));
-        CHECK(objects["lane_status"].size() == 13);
+        CHECK(objects["lane_status"].size() == 14);
         CHECK(helix::AmsBackend::required_status_objects(hw).contains("lane_status"));
     }
     SECTION("a vendor backend beside it keeps the printer") {
@@ -198,15 +198,40 @@ TEST_CASE_METHOD(HelixTestFixture, "every lane_data field lands on its lane",
     CHECK(slot.mapped_tool == 3);                          // tool
     CHECK(slot.status == SlotStatus::AVAILABLE);           // loaded: true
     CHECK(b.get_slot_info(2).status == SlotStatus::EMPTY); // loaded: false
+
+    // An unlink is confirmed by the record naming no spool. Another field typed beside it
+    // is not sent, and the edit says so.
+    b.feed({{"capabilities", {"set_spool_id"}}});
+    const auto before = b.get_slot_info(0);
+    auto unlinked = before;
+    unlinked.clear_spoolman_link();
+    unlinked.material = "ABS";
+    const auto result = b.commit_user_edit(0, before, unlinked);
+    CHECK(result.partially_applied);
+    CHECK(b.commands == std::vector<std::string>{"SET_SPOOL_ID LANE=E1 SPOOL_ID="});
+    full["spool_id"] = nullptr;
+    b.adopt_records({{"T3", full}});
+    CHECK_FALSE(helix::ams::lane_sources(reg.lane(0)).pending.has_value());
+    CHECK(b.get_slot_info(0).spoolman_id == 0);
+    CHECK(b.get_slot_info(0).material == "PETG");
 }
 
 // Absent, extra and foreign data
 
 TEST_CASE_METHOD(HelixTestFixture, "an absent or extra key changes nothing it should not",
-                 "[ams][lane_status]") {
+                 "[ams][lane_status][2044]") {
     LaneStatusHarness b;
     b.feed(controller_status());
 
+    SECTION("current_lane holds only while it names a listed lane") {
+        json object = {{"spec_version", "0.1"}, {"lanes", {"E1", "E2"}}, {"current_lane", "E2"}};
+        CHECK(helix::lane_status::parse_status(object).current_lane == "E2");
+        object["lanes"] = {"E1"};
+        CHECK(helix::lane_status::parse_status(object).current_lane.empty());
+        object["lanes"] = {"E1", "E2"};
+        object["current_lane"] = "E9";
+        CHECK(helix::lane_status::parse_status(object).current_lane.empty());
+    }
     SECTION("an update carries only what changed") {
         b.feed({{"state", "Loading"}, {"acme_motor_temp", 41}});
         CHECK(b.get_system_info().total_slots == 3);
@@ -270,20 +295,6 @@ TEST_CASE("lane_data records join by lane_name under the writer rule", "[ams][la
     CHECK(joined[2]->identity.material == "TPU");
 }
 
-TEST_CASE("lane_status parse keeps current_lane only while it names a listed lane",
-          "[ams][lane_status][2044]") {
-    json object = {{"spec_version", "0.1"}, {"lanes", {"E1", "E2"}}, {"current_lane", "E2"}};
-    CHECK(helix::lane_status::parse_status(object).current_lane == "E2");
-
-    // A producer that drops the lane from its list, or names one it never
-    // listed, leaves no lane to feed the active extruder.
-    object["lanes"] = {"E1"};
-    CHECK(helix::lane_status::parse_status(object).current_lane.empty());
-    object["lanes"] = {"E1", "E2"};
-    object["current_lane"] = "E9";
-    CHECK(helix::lane_status::parse_status(object).current_lane.empty());
-}
-
 // Commands
 
 TEST_CASE_METHOD(HelixTestFixture, "a controller's listed commands are sent; nothing else is",
@@ -306,7 +317,10 @@ TEST_CASE_METHOD(HelixTestFixture, "a controller's listed commands are sent; not
         CHECK(b.commands.empty());
     }
     SECTION("a controller that does not list a command does not get it") {
+        CHECK(b.head_filament_ops(0).load == helix::FilamentOpSupport::Automatic);
         b.feed({{"capabilities", {"unload"}}});
+        CHECK(b.head_filament_ops(0).load == helix::FilamentOpSupport::Unavailable);
+        CHECK(b.head_filament_ops(0).unload == helix::FilamentOpSupport::Automatic);
         CHECK(b.load_filament(2).result == AmsResult::NOT_SUPPORTED);
         CHECK(b.commands.empty());
     }
@@ -314,14 +328,4 @@ TEST_CASE_METHOD(HelixTestFixture, "a controller's listed commands are sent; not
         CHECK(b.apply_user_edit(2, b.get_slot_info(2)).result == AmsResult::NOT_SUPPORTED);
         CHECK_FALSE(b.clear_spool_refusal(2).empty());
     }
-}
-
-// The factory
-
-TEST_CASE("the factory builds the lane status backend for a printer that reports it",
-          "[ams][lane_status][factory][2044]") {
-    MockPrinter printer;
-    auto backend = helix::AmsBackend::create(AmsType::LANE_STATUS, &printer.api, &printer.client);
-    REQUIRE(backend != nullptr);
-    CHECK(backend->get_type() == AmsType::LANE_STATUS);
 }

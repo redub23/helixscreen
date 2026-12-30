@@ -21,7 +21,7 @@ class PrinterState;
 }
 
 namespace helix::ui {
-class ColorPickerModal;
+class ColorPickerPanel;
 }
 
 namespace helix::led {
@@ -70,6 +70,8 @@ class LedControlOverlay : public OverlayBase {
 
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
+    void before_show() override;
+    void on_dismissed() override;
     void cleanup() override;
 
     /// Ends a Custom color preview that is still open: the light goes back to
@@ -78,8 +80,8 @@ class LedControlOverlay : public OverlayBase {
     /// session calls it as its last word, while the printer can still be told.
     void before_disconnect();
 
-    /// Freed on close; the next open rebuilds it. Focus and the current look live
-    /// in members, the page in subjects, so nothing is lost with the widgets.
+    /// Freed on close, or kept for a fast reopen (OverlayRetention). Focus and the current look
+    /// live in members, the page in subjects, so nothing is lost with the widgets.
     bool destroy_on_close() const override {
         return true;
     }
@@ -216,7 +218,9 @@ class LedControlOverlay : public OverlayBase {
 
     /// The Custom color picker. Its callbacks capture this overlay, so it lives
     /// and dies with it; created on first use.
-    std::unique_ptr<helix::ui::ColorPickerModal> color_picker_;
+    std::unique_ptr<helix::ui::ColorPickerPanel> color_picker_;
+    void end_visit();
+    bool resuming_from_picker_ = false; ///< the color page is closing over this overlay
 };
 
 } // namespace helix::led

@@ -13,6 +13,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 
 /**
  * @file ui_runout_guidance_modal.h
@@ -28,7 +29,7 @@
  * - btn_purge           -> on_quinary()   (purge after loading)
  * - btn_resume          -> on_cancel()    (resume paused print)
  * - btn_cancel_print    -> on_tertiary()  (cancel print)
- * - btn_ok              -> on_senary()    (dismiss when idle)
+ * - btn_ok, btn_leave   -> on_senary()    (dismiss when idle, leave while paused)
  *
  * @example
  *   runout_modal_.set_on_load_filament([this]() { start_load(); });
@@ -61,9 +62,9 @@ class RunoutGuidanceModal : public Modal {
      * @brief Set whether the active backend recovers filament on resume.
      *
      * Drives the capability-aware layout: when true (e.g. Snapmaker U1, where
-     * Resume runs AUTO_FEEDING), the message reads "Refill the spool, then
-     * Resume.", the manual Load/Unload/Purge row is demoted (muted + "Manual"
-     * label), and Resume is emphasized. When false (basic runout sensor), Load
+     * Resume runs AUTO_FEEDING), the message is set_refill_guidance()'s, the
+     * manual Load/Unload/Purge row is hidden, and Resume is ringed and reads
+     * "Load & Resume". When false (basic runout sensor), Load
      * stays prominent and the message reads "Load filament, then Resume."
      *
      * Safe to call only on the main thread (the modal is shown from the main
@@ -73,6 +74,36 @@ class RunoutGuidanceModal : public Modal {
      */
     void set_autofeed_capable(bool autofeed_capable) {
         lv_subject_set_int(&autofeed_capable_subject_, autofeed_capable ? 1 : 0);
+        publish_resume_text();
+    }
+
+    /**
+     * @brief What an autofeed runout asks of the user: refill the feeder, or
+     *        load what the refilled feeder now holds.
+     *
+     * @param message  The guidance, translated, naming the head and its feeder.
+     * @param refilled true once the feeder that ran empty holds filament again.
+     *                 False with Resume enabled reads as a stuck motion sensor.
+     *
+     * Main thread only.
+     */
+    void set_refill_guidance(const std::string& message, bool refilled) {
+        if (message != lv_subject_get_string(&refill_message_subject_)) {
+            lv_subject_set_string(&refill_message_subject_, message.c_str());
+        }
+        set_int_if_changed(&refilled_subject_, refilled ? 1 : 0);
+    }
+
+    /**
+     * @brief Say how the user loads a runout head that Resume cannot load: @p message
+     *        replaces the generic question over the Load/Unload/Purge row. Empty ends it.
+     *
+     * set_autofeed_capable(false) goes with it.
+     * Main thread only.
+     */
+    void set_manual_reload_guidance(const std::string& message) {
+        set_refill_guidance(message, /*refilled=*/false);
+        set_int_if_changed(&manual_reload_subject_, message.empty() ? 0 : 1);
     }
 
     /**
@@ -153,15 +184,38 @@ class RunoutGuidanceModal : public Modal {
      * @brief Offer "Use Another Toolhead" (#2137): continue the paused print on
      *        another loaded head.
      *
-     * Set at every show from RunoutOtherHeadModal::available(); the button also
+     * Set at every show from RunoutOtherHeadOverlay::available(); the button also
      * hides outside a pause. Main thread only.
      */
     void set_other_head_offered(bool offered) {
         lv_subject_set_int(&other_head_offered_subject_, offered ? 1 : 0);
     }
 
+    /// @name Stepping aside for a panel
+    ///
+    /// The dialog closes, so it takes no touch and no key, without running
+    /// set_on_hidden() or set_on_left(): what drives it carries on, and step_back()
+    /// shows it again. drop_step_aside() gives the return up. Main thread only.
+    /// @{
+    void step_aside() {
+        stepped_aside_ = true;
+        hide();
+    }
+    void step_back(lv_obj_t* parent) {
+        if (std::exchange(stepped_aside_, false)) {
+            show(parent);
+        }
+    }
+    void drop_step_aside() {
+        stepped_aside_ = false;
+    }
+    [[nodiscard]] bool is_stepped_aside() const {
+        return stepped_aside_;
+    }
+    /// @}
+
     /// Callback for the "Use Another Toolhead" button (btn_other_head). The
-    /// dialog stays open: the chooser stacks on it and Back returns here.
+    /// dialog steps aside for the chooser: Back returns here.
     void set_on_use_other_head(Callback cb) {
         on_use_other_head_ = std::move(cb);
     }
@@ -258,6 +312,13 @@ class RunoutGuidanceModal : public Modal {
         on_hidden_ = std::move(cb);
     }
 
+    /// Runs after set_on_hidden()'s callback when the user closed the dialog without
+    /// answering it: its X or Close button, ESC, or a tap beside it. Installing it says
+    /// a notice will stay to reopen the dialog, and the line under the buttons says so.
+    void set_on_left(Callback cb) {
+        on_left_ = std::move(cb);
+    }
+
     /// @name Which handlers are currently installed
     ///
     /// Every on_*() below null-checks its callback and then hide()s (or stays
@@ -309,8 +370,16 @@ class RunoutGuidanceModal : public Modal {
     void on_show() override;
 
     void on_hide() override {
+        if (stepped_aside_) {
+            return;
+        }
         if (on_hidden_) {
             on_hidden_();
+        }
+        if (on_left_ && (close_reason_ == ModalCloseReason::ButtonPress ||
+                         close_reason_ == ModalCloseReason::EscKey ||
+                         close_reason_ == ModalCloseReason::BackdropTap)) {
+            on_left_();
         }
     }
 
@@ -393,18 +462,20 @@ class RunoutGuidanceModal : public Modal {
     }
 
     /**
-     * @brief Called when user clicks OK button (dismiss when idle)
+     * @brief Called when user clicks Close (idle) or the X (paused)
      *
-     * Invokes the ok dismiss callback if set, then hides the modal.
+     * Invokes the ok dismiss callback if set, then hides the modal. The only button
+     * that closes with ButtonPress: Resume and Cancel Print answer the dialog.
      */
     void on_senary() override {
         if (on_ok_dismiss_) {
             on_ok_dismiss_();
         }
-        hide();
+        hide(ModalCloseReason::ButtonPress);
     }
 
   private:
+    bool stepped_aside_ = false;
     Callback on_load_filament_;
     Callback on_unload_filament_;
     Callback on_purge_;
@@ -413,6 +484,7 @@ class RunoutGuidanceModal : public Modal {
     Callback on_ok_dismiss_;
     Callback on_use_other_head_;
     Callback on_hidden_;
+    Callback on_left_;
 
     static void other_head_button_cb(lv_event_t* e) {
         auto* self = static_cast<RunoutGuidanceModal*>(lv_event_get_user_data(e));
@@ -449,6 +521,17 @@ class RunoutGuidanceModal : public Modal {
     // ends on its own; the printer's own work leaves it enabled.
     static inline helix::Subject cancel_blocked_subject_{};
     static inline char switch_message_buf_[192] = {};
+    // set_refill_guidance()'s message, and 1 once the feeder is refilled.
+    static inline helix::Subject refill_message_subject_{};
+    static inline helix::Subject refilled_subject_{};
+    // 1 while set_manual_reload_guidance() holds a message.
+    static inline helix::Subject manual_reload_subject_{};
+    static inline char refill_message_buf_[256] = {};
+    // 1 when this showing leaves a notice behind (set_on_left()).
+    static inline helix::Subject leaves_notice_subject_{};
+    // btn_resume's label: Resume also loads the head on an autofeed backend.
+    static inline helix::Subject resume_text_subject_{};
+    static inline char resume_text_buf_[64] = {};
     // What set_resume_blocked() last said, and whether a switch is shown;
     // runout_resume_blocked carries either.
     static inline bool port_blocks_resume_ = false;
@@ -460,6 +543,8 @@ class RunoutGuidanceModal : public Modal {
             lv_subject_set_int(subject, value);
         }
     }
+
+    static void publish_resume_text();
 
     static void publish_resume_blocked() {
         set_int_if_changed(&resume_blocked_subject_,
@@ -478,6 +563,12 @@ class RunoutGuidanceModal : public Modal {
         switch_in_progress_subject_.init_int(0);
         cancel_blocked_subject_.init_int(0);
         switch_message_subject_.init_string(switch_message_buf_, "");
+        refill_message_subject_.init_string(refill_message_buf_, "");
+        refilled_subject_.init_int(0);
+        manual_reload_subject_.init_int(0);
+        leaves_notice_subject_.init_int(0);
+        resume_text_subject_.init_string(resume_text_buf_, "");
+        publish_resume_text();
         port_blocks_resume_ = false;
         switch_in_progress_ = false;
 
@@ -488,6 +579,11 @@ class RunoutGuidanceModal : public Modal {
         lv_xml_register_subject(nullptr, "runout_switch_in_progress", &switch_in_progress_subject_);
         lv_xml_register_subject(nullptr, "runout_switch_message", &switch_message_subject_);
         lv_xml_register_subject(nullptr, "runout_cancel_blocked", &cancel_blocked_subject_);
+        lv_xml_register_subject(nullptr, "runout_refill_message", &refill_message_subject_);
+        lv_xml_register_subject(nullptr, "runout_refilled", &refilled_subject_);
+        lv_xml_register_subject(nullptr, "runout_manual_reload", &manual_reload_subject_);
+        lv_xml_register_subject(nullptr, "runout_resume_text", &resume_text_subject_);
+        lv_xml_register_subject(nullptr, "runout_leaves_notice", &leaves_notice_subject_);
 
         StaticSubjectRegistry::instance().register_deinit("RunoutGuidanceModal", []() {
             if (!subjects_initialized_)
@@ -499,6 +595,11 @@ class RunoutGuidanceModal : public Modal {
             lv_xml_unregister_subject(nullptr, "runout_switch_in_progress");
             lv_xml_unregister_subject(nullptr, "runout_switch_message");
             lv_xml_unregister_subject(nullptr, "runout_cancel_blocked");
+            lv_xml_unregister_subject(nullptr, "runout_refill_message");
+            lv_xml_unregister_subject(nullptr, "runout_refilled");
+            lv_xml_unregister_subject(nullptr, "runout_manual_reload");
+            lv_xml_unregister_subject(nullptr, "runout_resume_text");
+            lv_xml_unregister_subject(nullptr, "runout_leaves_notice");
             autofeed_capable_subject_.reset();
             resume_blocked_subject_.reset();
             advisory_subject_.reset();
@@ -506,6 +607,11 @@ class RunoutGuidanceModal : public Modal {
             switch_in_progress_subject_.reset();
             switch_message_subject_.reset();
             cancel_blocked_subject_.reset();
+            refill_message_subject_.reset();
+            refilled_subject_.reset();
+            manual_reload_subject_.reset();
+            leaves_notice_subject_.reset();
+            resume_text_subject_.reset();
             subjects_initialized_ = false;
         });
     }

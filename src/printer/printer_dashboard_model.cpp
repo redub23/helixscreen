@@ -4,6 +4,7 @@
 #include "printer_dashboard_model.h"
 
 #include "core/gcode_filename.h"
+#include "core/temperature_units.h"
 #include "display_format.h"
 #include "format_utils.h"
 #include "json_utils.h"
@@ -154,6 +155,11 @@ TileState classify(const PeerStatus& status) {
     return TileState::Idle;
 }
 
+bool idle_proven(const PeerStatus& status) {
+    const TileState state = classify(status);
+    return state == TileState::Idle || state == TileState::Complete || state == TileState::Canceled;
+}
+
 double job_progress(const PeerStatus& status) {
     if (status.display_progress > 0.0) {
         return std::min(status.display_progress, 1.0);
@@ -216,7 +222,9 @@ TileDetail detail_for_tile(int tile_w, int tile_h, int line_h) {
 namespace {
 
 std::string heaters_line(const PeerStatus& s) {
-    auto deg = [](double v) { return std::to_string(static_cast<int>(std::lround(v))) + "°"; };
+    auto deg = [](double v) {
+        return std::to_string(helix::units::to_display_temp_whole(v)) + "°";
+    };
     auto heater = [&](const char* label, double temp, double target) {
         std::string out = std::string(lv_tr(label)) + " " + deg(temp);
         if (target > 0.0) {

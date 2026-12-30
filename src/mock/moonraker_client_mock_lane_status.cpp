@@ -90,23 +90,32 @@ nlohmann::json MoonrakerClientMock::Impl::lane_status_json() const {
                              ? nlohmann::json(kLanes[static_cast<std::size_t>(current)].name)
                              : nlohmann::json(nullptr)},
         {"state", "Idle"},
+        {"switches_active_spool", false},
         {"error", {{"active", false}, {"message", nullptr}, {"type", nullptr}}},
     };
+}
+
+bool MoonrakerClientMock::Impl::is_mock_lane_tags() const {
+    const char* afc_tags = std::getenv("HELIX_MOCK_AFC_TAGS");
+    return is_mock_lane_status() ||
+           (is_mock_afc_rig() && afc_tags != nullptr && std::string(afc_tags) == "1");
 }
 
 nlohmann::json MoonrakerClientMock::Impl::lane_tags_json() const {
     // Every key from the first status (SPEC.md §2.2): a reader per fed lane, a
     // tag seated on lane1, lane2's spool taken out after its tag was read.
     return {
-        {"readers",
-         {{"reader_1", {{"type", "pn532"}, {"alive", true}, {"lanes", {"lane1"}}}},
-          {"reader_2", {{"type", "pn532"}, {"alive", true}, {"lanes", {"lane2"}}}}}},
-        {"lanes",
-         {{"lane1", {{"present", true}, {"uid", "04A1B2C3D4E580"}}},
-          {"lane2", {{"present", false}, {"uid", "04F1E2D3C4B580"}}},
-          {"lane3", {{"present", false}, {"uid", nullptr}}},
-          {"lane4", {{"present", false}, {"uid", nullptr}}}}},
-        {"pending", nullptr},
+        {"tags",
+         {{"readers",
+           {{"reader_1", {{"type", "pn532"}, {"alive", true}, {"lanes", {"lane1"}}}},
+            {"reader_2", {{"type", "pn532"}, {"alive", true}, {"lanes", {"lane2"}}}}}},
+          {"lanes",
+           {{"lane1", {{"present", true}, {"uid", "04A1B2C3D4E580"}}},
+            {"lane2", {{"present", false}, {"uid", "04F1E2D3C4B580"}}},
+            {"lane3", {{"present", false}, {"uid", nullptr}}},
+            {"lane4", {{"present", false}, {"uid", nullptr}}}}},
+          {"pending", nullptr}}},
+        {"switches_active_spool", false},
     };
 }
 

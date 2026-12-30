@@ -223,6 +223,10 @@ void app_globals_init_subjects();
  */
 namespace helix {
 void reset_app_globals_subject_values_for_test();
+
+/// Clear a pending quit or restart request. Tests only: a case that triggers one
+/// must not leave the process asking to exit.
+void reset_quit_request_for_test();
 } // namespace helix
 
 /**
@@ -414,7 +418,8 @@ std::function<void()> get_wizard_cancel_callback();
  *    - K2:    /mnt/UDISK/helixscreen-state, then /usr/data/helixscreen-state
  *             (/usr/data is the small root overlay on the K2, not user storage)
  *    - AD5X, Creator 5, Creator 5 Pro: /srv/helixscreen-state, or
- *             /opt/config/mod_data/helixscreen-state under Forge-X
+ *             /opt/config/mod_data/helixscreen-state under Forge-X; a
+ *             Creator 5 without /srv (Reforge) uses /usr/data/helixscreen-state
  *    - Snapmaker U1: /userdata/helixscreen-state
  * 4. XDG_CACHE_HOME/helix/<subdir>
  * 5. $HOME/.cache/helix/<subdir>
@@ -571,10 +576,9 @@ std::string app_get_config_dir();
 // platform that defaults to managed turns self-update back on, from the CLI or a
 // deploy script, without a rebuild.
 //
-// This used to be the flag alone, defaulting to self-managed everywhere. On the
-// Snapmaker U1 that meant firmware-managed installs self-updated over a package
-// the firmware owns, because the firmware hook never set the flag (it exports
-// HELIX_DATA_DIR/HELIX_SUPERVISED and nothing else).
+// The platform default is needed because the flag cannot carry the decision
+// alone: the Snapmaker U1's firmware owns the package, and its hook sets no flag
+// (it exports HELIX_DATA_DIR/HELIX_SUPERVISED and nothing else).
 bool compute_updates_externally_managed(const char* disable_auto_updates, bool platform_default);
 
 // Returns true when software updates are owned by the device firmware, in which

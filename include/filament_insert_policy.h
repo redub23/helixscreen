@@ -16,10 +16,12 @@ namespace helix {
 struct FilamentInsertContext {
     std::optional<bool> was_present; ///< Last stated presence (nullopt = no reading yet)
     std::optional<bool> is_present;  ///< Presence now (nullopt = no reading)
-    bool print_active = false;       ///< PRINTING or PAUSED
+    bool print_active = false;       ///< a job holds the machine
     bool operation_busy = false;     ///< A load/unload/tool change is running or just finished
+    bool unload_busy = false;        ///< The busy operation is an unload (implies operation_busy)
     bool setting_enabled = false;    ///< The user opted in
     bool editor_open = false;        ///< The slot editor is already on screen
+    bool editor_on_holder = false;   ///< ...and it is open on the holder this insert is for
 };
 
 /// Presence the ENTRY and TOOLHEAD sensors state together, from their detected
@@ -40,6 +42,26 @@ struct FilamentInsertContext {
 [[nodiscard]] constexpr bool should_open_editor_on_insert(const FilamentInsertContext& c) {
     return c.setting_enabled && c.was_present == false && c.is_present == true && !c.print_active &&
            !c.operation_busy && !c.editor_open;
+}
+
+/// An insert edge that only a waiting guard blocks: it waits for the guard to clear
+/// instead of being dropped. The waiting guards are an unload in progress (the user
+/// feeds the next spool while the old one retracts, or while the unload waits on its
+/// prompt) and the slot editor open on another holder. An editor already open on the
+/// inserted holder shows that spool, so the edge is dropped, not held. Any other busy operation was
+/// started by the app (a load, a gate check) and owns the filament it moves, so an edge it causes
+/// is dropped; setting and print guards drop too.
+[[nodiscard]] constexpr bool insert_held(const FilamentInsertContext& c) {
+    const bool busy_holds = c.operation_busy && c.unload_busy;
+    const bool busy_drops = c.operation_busy && !c.unload_busy;
+    const bool editor_holds = c.editor_open && !c.editor_on_holder;
+    if (busy_drops || !(busy_holds || editor_holds)) {
+        return false;
+    }
+    FilamentInsertContext clear = c;
+    clear.operation_busy = false;
+    clear.editor_open = false;
+    return should_open_editor_on_insert(clear);
 }
 
 /// What a lane's insert does to the slot editor once its presence edge passed

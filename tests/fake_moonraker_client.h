@@ -71,6 +71,8 @@ class FakeMoonrakerClient : public helix::IMoonrakerClient {
         helix::SharedCallback<void(const MoonrakerError&)> error_cb;
         /// The four-argument form's timeout; 0 for the others
         uint32_t timeout_ms = 0;
+        /// What the caller promised about reporting a failure; the full form only
+        std::optional<helix::rpc_error_policy::CallerIntent> intent = std::nullopt;
     };
 
     /// How respond_to() answers one method. Runs inside send_jsonrpc, on the
@@ -338,8 +340,8 @@ class FakeMoonrakerClient : public helix::IMoonrakerClient {
                  helix::SharedCallback<void(const nlohmann::json&)> success_cb,
                  helix::SharedCallback<void(const MoonrakerError&)> error_cb, uint32_t timeout_ms,
                  bool /*silent*/,
-                 std::optional<helix::rpc_error_policy::CallerIntent> /*intent*/) override {
-        rpc_calls.push_back({method, params, success_cb, error_cb, timeout_ms});
+                 std::optional<helix::rpc_error_policy::CallerIntent> intent) override {
+        rpc_calls.push_back({method, params, success_cb, error_cb, timeout_ms, intent});
         answer(method, params, success_cb, error_cb);
         return ++next_request_id_;
     }
@@ -401,6 +403,9 @@ class FakeMoonrakerClient : public helix::IMoonrakerClient {
     void parse_objects(const nlohmann::json&) override {}
     void clear_discovery_cache() override {}
     void set_non_tool_extruders(std::vector<std::string>) override {}
+    bool discovery_completed() const override {
+        return false;
+    }
     void
     set_on_hardware_discovered(std::function<void(const helix::PrinterDiscovery&)> cb) override {
         on_hardware_discovered = std::move(cb);
@@ -414,6 +419,12 @@ class FakeMoonrakerClient : public helix::IMoonrakerClient {
         const helix::SubscriptionId id = ++next_subscription_id_;
         notify_callbacks.emplace(id, std::move(cb));
         return id;
+    }
+    helix::SubscriptionId
+    register_notify_frame(helix::SharedCallback<void(const helix::NotificationPtr&)> cb) override {
+        return register_notify_update([cb = std::move(cb)](const nlohmann::json& msg) {
+            cb(std::make_shared<const nlohmann::json>(msg));
+        });
     }
     bool unsubscribe_notify_update(helix::SubscriptionId id) override {
         return notify_callbacks.erase(id) > 0;

@@ -36,6 +36,7 @@
 #include "hardware_role_registry.h"
 #include "hardware_validator.h"
 #include "helix_version.h"
+#include "host_identity.h"
 #include "i_moonraker_client.h"
 #include "input_settings_manager.h"
 #include "job_queue_state.h"
@@ -76,6 +77,7 @@
 #include "rotation_probe.h"
 #include "rpc_error_correlation.h"
 #include "screenshot.h"
+#include "send_bundle_cmd.h"
 #include "sensor_state.h"
 #include "sound_manager.h"
 #include "spoolman_active_spool_sync.h"
@@ -102,6 +104,7 @@
 #include "ui_event_safety.h"
 #include "ui_fan_control_overlay.h"
 #include "ui_filament_motion_glyph.h"
+#include "ui_freeze_question.h"
 #include "ui_gcode_viewer.h"
 #include "ui_gradient_canvas.h"
 #include "ui_guided_device_flow.h"
@@ -496,6 +499,11 @@ int Application::run(int argc, char** argv) {
         return 0; // Help shown or parse error
     }
 
+    // Beside a live instance and with nothing of its own started: it only reads.
+    if (m_args.send_debug_bundle) {
+        return helix::run_send_debug_bundle();
+    }
+
     // Prevent multiple instances from running simultaneously.
     // Two instances fighting for DRM causes 100% CPU (flush retry loop) and segfaults.
     //
@@ -702,9 +710,12 @@ int Application::run(int argc, char** argv) {
     // Phase 9b: Initialize Moonraker (creates client + API)
     // PrinterState exists from phase 9a.
     // Start HTTP executors first — the Moonraker APIs submit to them on
-    // every request. Two lanes (fast for REST, slow for file transfers)
+    // every request. Separate lanes (fast for REST, slow for file transfers)
     // prevent a large upload from head-of-line blocking status polls.
     helix::http::HttpExecutor::start_all();
+    // Learn this machine's addresses now: they are the fallback answer to "is the
+    // printer this machine" if a hung driver keeps the kernel from answering later.
+    (void)helix::local_interface_ips();
     if (!m_session.init_moonraker()) {
         shutdown();
         return 1;
@@ -813,6 +824,8 @@ int Application::run(int argc, char** argv) {
             }
         }
 
+        helix::ui::freeze_question::start();
+
         // Register wizard completion callback for add-printer recovery
         set_wizard_completion_callback([this]() {
             if (!m_session.wizard_previous_printer_id().empty()) {
@@ -868,6 +881,9 @@ int Application::run(int argc, char** argv) {
                 m_config->save();
             }
         }
+
+        // Before the wizard: a touch screen that is off needs the way out there too.
+        install_touch_hold_recalibrate();
 
         // Phase 12: Run wizard if needed
         if (run_wizard()) {
@@ -1030,6 +1046,9 @@ int Application::run(int argc, char** argv) {
 int Application::main_loop() {
     spdlog::info("[Application] Entering main loop");
     m_running = true;
+#ifdef __ANDROID__
+    helix::MainLoopHeartbeat::set_thread_id(gettid());
+#endif
 
     uint32_t start_time = DisplayManager::get_ticks();
     m_last_timeout_check = start_time;
@@ -1219,6 +1238,10 @@ int Application::main_loop() {
                     .count();
             TelemetryManager::instance().record_frame_time(static_cast<uint32_t>(frame_us));
 
+#ifdef __ANDROID__
+            watch_presented_frames(current_tick);
+#endif
+
             m_splash_manager.run_handoff_frame(m_display.get(), current_tick);
 
             // Benchmark mode - force redraws and report FPS
@@ -1239,6 +1262,9 @@ int Application::main_loop() {
                 // A running screensaver's refresh-period hold lowers the floor to pace its frames.
                 timing.loop_min_sleep_ms =
                     helix::active_refresh_period_hold().loop_min_sleep_ms(timing.loop_min_sleep_ms);
+                if (m_display->touch_pacer().fast()) {
+                    timing.loop_min_sleep_ms = helix::RefreshTiming::kMinLoopSleepMs;
+                }
                 const bool display_sleeping = m_display->is_display_sleeping();
                 // Set from the sleep state on every pass, so no wake path can leave it slow.
                 auto& update_queue = helix::ui::UpdateQueue::instance();
@@ -1363,6 +1389,9 @@ void Application::on_enter_foreground() {
         return;
     m_backgrounded = false;
     spdlog::info("[Application] Resuming from background");
+#ifdef __ANDROID__
+    restart_presented_frame_watch();
+#endif
 
     // 1. Re-enable rendering
     lv_display_enable_invalidation(lv_display_get_default(), true);

@@ -25,6 +25,7 @@ The `-s WIDTHxHEIGHT` flag sets the window size. The `--test` flag runs against 
 | Size | Category | Notes |
 |------|----------|-------|
 | `480x272` | Micro | Smallest supported. Controls switches to a denser arrangement here. |
+| `532x300` | Micro | Elegoo Centauri Carbon 2. Same tokens as 480x272 with a little more room. |
 | `480x320` | Tiny | Where most bugs live. |
 | `800x480` | Standard / Medium | The "default" target. Most common screen. |
 | `1024x600` | Large | Waveshare 7" and similar. |
@@ -72,8 +73,8 @@ There is **one tier table and two ladders**. Both feed the same seven tiers belo
 
 | Tier | Index | Suffix | Axis range | Target Devices | Fallback |
 |------|-------|--------|-------------|----------------|----------|
-| MICRO | 0 | `_micro` | <= 272px | 480x272 | Falls back to `_tiny` |
-| TINY | 1 | `_tiny` | 273 -- 390px | 480x320 | Falls back to `_small` |
+| MICRO | 0 | `_micro` | <= 300px | 480x272, 532x300 | Falls back to `_tiny` |
+| TINY | 1 | `_tiny` | 301 -- 390px | 480x320 | Falls back to `_small` |
 | SMALL | 2 | `_small` | 391 -- 460px | 480x400, 1920x440 | **Required** (core tier) |
 | MEDIUM | 3 | `_medium` | 461 -- 550px | 800x480 | **Required** (core tier) |
 | LARGE | 4 | `_large` | 551 -- 700px | 1024x600 | **Required** (core tier) |
@@ -314,7 +315,7 @@ HelixScreen uses 16 semantic color tokens. These work across light and dark mode
 | `#tertiary` | Tertiary accent |
 | `#info` | Info state (blue) |
 | `#success` | Success state (green) |
-| `#warning` | Warning state (amber) |
+| `#warning` | Warning state (amber): something needs attention, or heat. A value the user changed is `styles.text_tone_changed` (the accent), never this |
 | `#danger` | Error/danger (red) |
 | `#focus` | Focus ring outline |
 
@@ -503,11 +504,43 @@ The tokens behind it, per breakpoint:
 
 The actions slot pads its ends by `#header_action_hit` and spaces its buttons by
 `#header_action_gap`. `collapse="auto"` (the default) hides the label on micro and tiny and in
-portrait below the large breakpoint; `collapse="never"` keeps it. A header holds three actions
+portrait below the large breakpoint; `collapse="never"` keeps it, `collapse="narrow"` hides it only in portrait below medium. A header holds three actions
 at most and one primary. The `header-actions` rule of `scripts/check_xml_rules.py`, run as
 `qc_xml_rules`, fails anything else in the slot and any styling attribute on an action, and
 warns past three actions or one primary. The full prop table and gate rules are in
 [LVGL9_XML_GUIDE.md § header_action](LVGL9_XML_GUIDE.md#header_action).
+
+### page_action (the buttons at a page's foot)
+
+A page's own actions sit in one full-width row at its foot, with their words, at every screen size.
+Each is a `<page_action>` in `<overlay_panel-footer_actions>`; `ui_xml/page_action.xml` owns the look.
+
+```xml
+<overlay_panel-footer_actions>
+  <page_action name="btn_reset" text="Reset" variant="secondary" solid="false" callback="on_reset"/>
+  <page_action name="btn_save" text="Save" callback="on_save">
+    <bind_state_if_eq subject="form_dirty" state="disabled" ref_value="0"/>
+  </page_action>
+</overlay_panel-footer_actions>
+```
+
+- The main action is last (right) and the only solid one. A second action sits left of it, unfilled;
+  a destructive one takes `variant="danger" solid="false"`. Two buttons that replace each other by a
+  binding (Done / Print) may each be solid.
+- A page that keeps edits until its main action shows how to leave without them: a form asks when
+  Back would drop a draft (`FormPanelOverlay`), and a page that just drops them has a Cancel left of
+  the main action (`filament_mapping_overlay.xml`).
+- What belongs to the action (an "I understand" box, checkboxes) goes in
+  `<overlay_panel-overlay_footer>`, pinned above the row.
+- The keyboard covers the row while the user types. Enter goes to the next field and closes the
+  keyboard on the last (`helix::ui::wire_form_fields()`, which `FormPanelOverlay` calls).
+- A row whose buttons are all hidden takes no height, so a Save that comes and goes moves the page.
+  Keep a button in the row, or keep Save there disabled.
+- A page whose content needs its full height (the color grid, the filament catalog) keeps its action
+  in the header with its words: `<header_action collapse="never">`.
+
+The `footer-actions` rule of `scripts/check_xml_rules.py` refuses anything else in the slot, a button
+without words, a styling attribute on one, and a solid button that is not the last.
 
 ### icon
 
@@ -567,7 +600,7 @@ it, and with animations off nothing moves at all. Each drop rasterizes itself in
 ARGB8888 buffer it owns (re-rendered only when size, reading, phase or palette changes) and
 draws that as one image, so a frame costs one blit per drop. The pure geometry and the
 rasterizer live in `include/humidity_drop_geometry.h` (no LVGL; tested in
-`tests/unit/test_humidity_drop.cpp`, tag `[humidity_drop]`), the widget in
+`tests/unit/test_environment_sensors.cpp`, tag `[humidity_drop]`), the widget in
 `src/ui/filament/ui_humidity_drop.cpp`.
 
 ### spinner
@@ -764,10 +797,10 @@ rule itself is the pure `lv_xml_grid_fit_columns()`; code that has to size
 something per cell (a gradient buffer) asks `lv_xml_responsive_grid_get_fit(grid)`
 after `lv_obj_update_layout()` instead of repeating it. The rule is tested in
 helix-xml's suite (`tests/cases/test_responsive_grid.c`); where children land
-on this app's display config, in `tests/unit/test_responsive_grid.cpp`.
+on this app's display config, in `tests/unit/test_ui_layout_helpers.cpp`.
 
-Users: `macro_param_modal.xml` (fields; the card widens once there are two),
-`timelapse_videos_overlay.xml` (video cards, 140-230px), `belt_names_modal.xml`
+Users: `macro_param_fields.xml` (fields, as many columns as fit),
+`timelapse_videos_overlay.xml` (video cards, 140-230px), `belt_names_overlay.xml`
 (the four layout choices, two to a row).
 
 Use `fit_tile_grid()` below instead when the tiles must fit a fixed box
@@ -902,6 +935,11 @@ has the C++ side.
 
 ### Dialogs: `dialog_frame`
 
+First check that it is a dialog at all: only a confirmation or a one-word answer is.
+Settings, lists and forms are slide-in panels on every screen size, and a lint rule refuses
+a new dialog that breaks this. The rule:
+[MODAL_SYSTEM.md § Dialog or panel](MODAL_SYSTEM.md#dialog-or-panel).
+
 Every titled dialog extends `dialog_frame` (`ui_xml/components/dialog_frame.xml`). The
 frame draws the card, the header (icon, title, optional close X), a body that scrolls past
 `#dialog_content_max`, and a footer, so the same title, padding and height cap hold on
@@ -920,6 +958,9 @@ every screen size. To change a dialog's layout:
 that keep their own card.
 
 ### Overlay headers: the `actions` slot
+
+A page's main action is not a header button: it sits at the foot (§ page_action). What stays
+in the header is a tool of the page (refresh, settings, search).
 
 An overlay's header buttons are not props of the header. They sit in the header's
 `actions` slot at its right end, `<overlay_panel-actions>` in a view extending

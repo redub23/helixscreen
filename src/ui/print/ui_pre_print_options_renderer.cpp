@@ -134,7 +134,7 @@ std::string PrePrintOptionsRenderer::default_icon_for(const std::string& id) {
     if (id == "qgl" || id == "z_tilt") {
         return "spirit_level";
     }
-    if (id == helix::kHeatSoakOptionId) {
+    if (id == helix::kHeatSoakOptionId || id == "k2_heat_soak") {
         return "hourglass";
     }
     return "tune";

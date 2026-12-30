@@ -6,10 +6,15 @@
 #include "ui_callback_helpers.h"
 #include "ui_emergency_stop.h"
 
+#include "app_globals.h"
 #include "audio_settings_manager.h"
 #include "detection_manager.h"
+#include "printer_detector.h"
+#include "printer_profile_state.h"
+#include "printer_state.h"
 #include "safety_settings_manager.h"
 #include "settings_manager.h"
+#include "tuning_test_print.h"
 #include "ui/ui_widget_helpers.h"
 
 #include <spdlog/spdlog.h>
@@ -58,6 +63,11 @@ void SafetySettingsOverlay::register_callbacks() {
              SafetySettingsManager::instance().set_motors_off_require_confirmation(
                  event_checked(e));
          }},
+        {"on_test_print_confirm_changed",
+         [](lv_event_t* e) {
+             SafetySettingsManager::instance().set_test_print_require_confirmation(
+                 event_checked(e));
+         }},
         {"on_power_confirm_changed",
          [](lv_event_t* e) {
              SafetySettingsManager::instance().set_power_require_confirmation(event_checked(e));
@@ -71,11 +81,40 @@ void SafetySettingsOverlay::register_callbacks() {
          [](lv_event_t* e) { helix::detection::apply_detection_switch(event_checked(e)); }},
         {"on_bed_check_changed",
          [](lv_event_t* e) { helix::detection::apply_bed_check_switch(event_checked(e)); }},
+        {"on_detection_level_changed",
+         [](lv_event_t* e) {
+             helix::detection::apply_detection_level(
+                 helix::detection::DetectionSource::LevelFeature::Spaghetti, event_selected(e));
+         }},
+        {"on_bed_check_level_changed",
+         [](lv_event_t* e) {
+             helix::detection::apply_detection_level(
+                 helix::detection::DetectionSource::LevelFeature::BedClear, event_selected(e));
+         }},
         {"on_detection_pause_changed",
          [](lv_event_t* e) {
              SettingsManager::instance().set_detection_pause_on_detect(event_checked(e));
          }},
     });
+}
+
+} // namespace helix::settings
+
+namespace helix::settings {
+
+void apply_test_print_confirm_default() {
+    const auto entry =
+        PrinterDetector::get_test_print(get_printer_state().profile_state().printer_type());
+    SafetySettingsManager::instance().default_test_print_require_confirmation(
+        entry.confirm.value_or(true));
+}
+
+void SafetySettingsOverlay::on_activate() {
+    OverlayBase::on_activate();
+    // The printer's status object is not subscribed, so a level changed from
+    // its own screen or a console is picked up each time this page opens.
+    helix::detection::refresh_detection_levels();
+    apply_test_print_confirm_default();
 }
 
 } // namespace helix::settings

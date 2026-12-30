@@ -166,6 +166,7 @@ images:
     recipe: host-access
   - path: docs/images/user/advanced-host-terminal.png
     kind: app
+    env: {SHELL: /bin/sh, PS1: "$ ", ENV: ""}
     recipe: host-terminal
   - path: docs/images/user/advanced-history.png
     kind: app
@@ -326,7 +327,7 @@ images:
     steps:
       - navigate advanced
       - click row_calibration
-      - click cal_tile_pa_tuning
+      - click cal_tile_pressure_advance
   - path: docs/images/user/color-mismatch.png
     kind: app
     recipe: color-mismatch
@@ -403,9 +404,14 @@ images:
     source: captured by hand before the manifest existed
     recapture: turn into an app entry in its docs-sweep wave, or describe the capture here
   - path: docs/images/user/home-job-queue.png
-    kind: manual
-    source: captured by hand before the manifest existed
-    recapture: turn into an app entry in its docs-sweep wave, or describe the capture here
+    kind: app
+    steps:
+      - navigate home
+      - home remove temp_graph
+      - home place job_queue 4 1 2 1
+      - wait_idle
+      - click job_queue
+      - wait_idle
   - path: docs/images/user/home-led-control.png
     kind: manual
     source: captured by hand before the manifest existed
@@ -492,6 +498,14 @@ images:
       - wait_idle
       - scroll section_row_tool_offsets
       - wait_idle
+  - path: docs/images/user/skew-ring-measure.png
+    kind: app
+    steps:
+      - navigate advanced
+      - click row_calibration
+      - click cal_tile_skew_ring
+      - click btn_skew_ring_have
+      - click btn_skew_ring_112
   - path: docs/images/user/u1-multiace-overview.png
     kind: app
     env:
@@ -529,6 +543,10 @@ images:
       - {n: 3, widget: nav_btn_filament, at: top_right}
       - {n: 4, widget: nav_btn_settings, at: top_right}
       - {n: 5, widget: nav_btn_advanced, at: top_right}
+  - path: docs/images/user/orca-sync-overwriting.png
+    kind: manual
+    source: "OrcaSlicer 2.5.4's Synchronize AMS Filament Information dialog, not a HelixScreen screen"
+    recapture: "in a virtual desktop, point OrcaSlicer at a Moonraker serving four ASA/ABS slots, open a project whose filaments are PLA, press the filament sync button, choose Overwriting, crop to the tiles and the preview"
   - path: docs/images/user/preflight-check.png
     kind: app
     recipe: preflight-check
@@ -557,7 +575,13 @@ images:
       - freeze
   - path: docs/images/user/print-tune.png
     kind: app
-    recipe: print-tune
+    steps: &print_tune_changed
+      - demo print-tune
+      - wait_idle
+      - click btn_speed_plus
+      - click btn_z_lower_nozzle
+      - click btn_z_lower_nozzle
+      - wait_idle
   - path: docs/images/user/runout-modal.png
     kind: app
     recipe: runout-modal
@@ -803,12 +827,13 @@ images:
       - {n: 4, widget: btn_cancel, at: top_right}
   - path: docs/images/user/print-tune-callouts.png
     kind: app
-    recipe: print-tune
+    steps: *print_tune_changed
     markers:
-      - {n: 1, widget: speed_readout, at: top_right}
-      - {n: 2, widget: flow_readout, at: top_right}
-      - {n: 3, widget: btn_reset, at: top_right}
-      - {n: 4, widget: z_offset_section, at: top_right}
+      - {n: 1, widget: tune_z_tile, at: top_right}
+      - {n: 2, widget: speed_section, at: top_right}
+      - {n: 3, widget: flow_section, at: top_right}
+      - {n: 4, widget: tune_pa_line, at: top_right}
+      - {n: 5, widget: btn_reset, at: top_right}
   - path: docs/images/user/preflight-material.png
     kind: app
     recipe: preflight-material
@@ -916,11 +941,11 @@ images:
       HELIX_MOCK_AMS: "toolchanger"
     steps:
       - navigate filament
+      - click tool_target_cell_2
       - wait_idle
-    crop: filament_operations_group
-    margin: 12
     markers:
-      - {n: 1, widget: tool_card_row, at: top_right}
+      - {n: 1, widget: tool_target_cell_1, at: top_right}
+      - {n: 2, widget: btn_target_tool_pickup, at: top_right}
   - path: docs/images/user/spoolman-settings.png
     kind: app
     steps:
@@ -941,7 +966,7 @@ images:
       - click row_spoolman_settings
       - click row_label_printer
       - wait_idle
-      - scroll overlay_content 0 -300
+      - scroll btn_test_print
     markers:
       - {n: 1, widget: row_label_size, at: top_right}
       - {n: 2, widget: row_preset, at: top_right}
@@ -1006,7 +1031,7 @@ images:
       - wait_idle
       - click row_led_on_at_start
       - wait_idle
-    crop: group_startup
+    crop: group_led
     margin: 12
     markers:
       - {n: 1, widget: row_led_on_at_start, at: top_right}
@@ -1031,7 +1056,7 @@ images:
       - {n: 1, widget: host_input, at: top_right}
       - {n: 2, widget: port_input, at: top_right}
       - {n: 3, widget: btn_test_connection, at: top_right}
-      - {n: 4, widget: modal_save_btn, at: top_right}
+      - {n: 4, widget: btn_change_host_save, at: top_right}
   - path: docs/images/user/language-time-rows.png
     kind: app
     recipe: language-time

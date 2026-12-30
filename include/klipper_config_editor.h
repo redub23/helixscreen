@@ -30,10 +30,9 @@ struct MoonrakerError;
 namespace helix::system {
 
 struct ConfigKey {
-    std::string name;      // Key name (lowercased)
-    std::string value;     // Raw value string (first line only for multi-line)
-    std::string delimiter; // ":" or "=" — preserved for round-trip fidelity
-    int line_number = 0;   // 0-indexed line number
+    std::string name;    // Key name (lowercased)
+    std::string value;   // Raw value string (first line only for multi-line)
+    int line_number = 0; // 0-indexed line number
     bool is_multiline = false;
     int end_line = 0; // Last line of value (for multi-line)
 };
@@ -47,7 +46,6 @@ struct ConfigSection {
 
 struct ConfigStructure {
     std::map<std::string, ConfigSection> sections;
-    std::vector<std::string> includes;
     int save_config_line = -1;
     int total_lines = 0;
 
@@ -68,6 +66,13 @@ struct ConfigEdit {
     Type type;
     std::string key;
     std::string value; // ignored for REMOVE_KEY
+};
+
+/// A whole-file change computed from what @c before read, applied only while it still does.
+struct FileRewrite {
+    std::string path; ///< relative to the config root
+    std::string before;
+    std::string after;
 };
 
 /// True when every edit is an ADD_KEY, i.e. the whole list reads "make sure this
@@ -114,8 +119,14 @@ struct ExpectedSetting {
 bool settings_hold(const nlohmann::json& settings, const std::vector<ExpectedSetting>& expected,
                    std::string* mismatch = nullptr);
 
-/// How long a safe edit waits for Klipper to come back READY by default.
+/// How long a safe edit waits for Klipper to come back READY by default. A Klippy seen
+/// starting up gets RestartWatch::startup_allowance_ms more.
 inline constexpr int kSafeEditRestartTimeoutMs = 15000;
+
+/// The startup allowance as a multiple of the restart timeout: two minutes in all by default.
+/// Klippy itself turns a startup that cannot finish into ERROR (an MCU connect gives up after
+/// 90 s), and a FlashForge AD5X takes 30 to 40 s to reach READY on a good config.
+inline constexpr int kStartupAllowanceFactor = 7;
 
 /// The restart a safe edit sends once the file is written. Every option the app edits is
 /// read by the host alone, so RESTART reloads it; a FIRMWARE_RESTART would also reset the
@@ -150,7 +161,7 @@ struct RestartWatch {
     int timeout_ms = 15000;
     /// Extra time a Klippy still starting up (or still away) is given past the
     /// timeout: a slow MCU handshake is not a failed config.
-    int startup_allowance_ms = 15000;
+    int startup_allowance_ms = 15000 * kStartupAllowanceFactor;
     bool saw_restart = false;
 };
 
@@ -269,6 +280,15 @@ class KlipperConfigEditor {
     resolve_includes(const std::map<std::string, std::string>& files, const std::string& root_file,
                      int max_depth = 5) const;
 
+    /// Insert @p line into the multi-line value of @p section @p key, ahead of the file line
+    /// @p before_line (0-indexed). That is any line of the value after the key's own, or one
+    /// past its last to append. The new line takes the value's indentation and line ending;
+    /// every other byte stays. nullopt for a missing key or a position outside the value.
+    static std::optional<std::string> insert_value_line(const std::string& content,
+                                                        const std::string& section,
+                                                        const std::string& key, int before_line,
+                                                        const std::string& line);
+
     /// Append a new, empty [section] header to a file's content.
     /// Inserted before the `#*# <--- SAVE_CONFIG` block when one is present,
     /// since everything from that line down belongs to Klipper.
@@ -288,13 +308,6 @@ class KlipperConfigEditor {
     /// Results are cached in section_map_ and file_cache_.
     void load_config_files(IMoonrakerAPI& api, SectionMapCallback on_complete,
                            ErrorCallback on_error);
-
-    /// Edit a value in the correct config file with backup.
-    /// Finds the file containing the section, backs it up, applies the edit,
-    /// and uploads the modified content.
-    void edit_value(IMoonrakerAPI& api, const std::string& section, const std::string& key,
-                    const std::string& new_value, SuccessCallback on_success,
-                    ErrorCallback on_error);
 
     /// Create backup of a config file at config_backup_path()
     void backup_file(IMoonrakerAPI& api, const std::string& file_path, SuccessCallback on_success,
@@ -331,21 +344,6 @@ class KlipperConfigEditor {
         restart_announcement_ = std::move(message);
     }
 
-    /// Perform a safe config edit: edit value, restart firmware, monitor health.
-    /// If Klipper fails to restart within the timeout, auto-restore backups
-    /// and restart again.
-    /// @param api Moonraker API instance
-    /// @param section Config section to edit
-    /// @param key Key to edit
-    /// @param new_value New value
-    /// @param on_success Called when edit is confirmed working
-    /// @param on_error Called with error message if edit failed and was reverted
-    /// @param restart_timeout_ms How long to wait for Klipper to come back (default 15000ms)
-    void safe_edit_value(IMoonrakerAPI& api, const std::string& section, const std::string& key,
-                         const std::string& new_value, SuccessCallback on_success,
-                         ErrorCallback on_error,
-                         int restart_timeout_ms = kSafeEditRestartTimeoutMs);
-
     /// The files an edit list changes, whole, once every copy of a key is accounted for.
     struct MergedEditPlan {
         std::vector<std::pair<std::string, std::string>> files; ///< path, new content
@@ -377,12 +375,20 @@ class KlipperConfigEditor {
     /// reports why through @p on_error.
     /// With the plugin's config_edit feature ready, the plugin writes the edits
     /// instead (config_edit_route()), and the restart and revert are the same.
-    /// Call safe_multi_edit() and safe_edit_value() from the main thread.
+    /// Call safe_multi_edit() from the main thread.
     void safe_multi_edit(IMoonrakerAPI& api, const std::string& section,
                          const std::vector<ConfigEdit>& edits, SuccessCallback on_success,
                          ErrorCallback on_error, int restart_timeout_ms = kSafeEditRestartTimeoutMs,
                          std::vector<ExpectedSetting> expected = {},
                          RestartKind restart = RestartKind::Klipper);
+
+    /// Write whole files worked out elsewhere (and shown to the user), then RESTART, with
+    /// safe_multi_edit()'s backups, refusals and revert. Refused, with nothing written, when
+    /// a file no longer reads as its @c before. File API only. Main thread.
+    void safe_write_files(IMoonrakerAPI& api, std::vector<FileRewrite> files,
+                          SuccessCallback on_success, ErrorCallback on_error,
+                          int restart_timeout_ms = kSafeEditRestartTimeoutMs,
+                          std::vector<ExpectedSetting> expected = {});
 
   private:
     /// How a restart that Klipper does not survive is undone, and what a

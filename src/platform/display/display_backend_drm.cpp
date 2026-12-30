@@ -368,6 +368,20 @@ DetectedResolution DisplayBackendDRM::detect_resolution() const {
     return result;
 }
 
+void DisplayBackendDRM::wait_frame_shown() {
+    lv_linux_drm_wait_flip(display_);
+}
+
+namespace {
+
+/// Refresh rate in millihertz from the mode's clock (kHz) and total size.
+uint32_t mode_refresh_mhz(const drmModeModeInfo& m) {
+    const uint64_t total = uint64_t{m.htotal} * m.vtotal;
+    return total == 0 ? 0 : static_cast<uint32_t>(uint64_t{m.clock} * 1'000'000U / total);
+}
+
+} // namespace
+
 lv_display_t* DisplayBackendDRM::create_display(int width, int height) {
     spdlog::info("[DRM Backend] Creating DRM display on {}", drm_device_);
 
@@ -388,7 +402,8 @@ lv_display_t* DisplayBackendDRM::create_display(int width, int height) {
                     for (int m = 0; m < connector->count_modes; m++) {
                         const auto& mm = connector->modes[m];
                         modes.push_back({mm.hdisplay, mm.vdisplay, mm.vrefresh,
-                                         (mm.type & DRM_MODE_TYPE_PREFERRED) != 0});
+                                         (mm.type & DRM_MODE_TYPE_PREFERRED) != 0,
+                                         mode_refresh_mhz(mm)});
                     }
                     drmModeFreeConnector(connector);
                     break; // first connected connector only
@@ -563,6 +578,9 @@ lv_display_t* DisplayBackendDRM::create_display(int width, int height) {
 
     screen_width_ = lv_display_get_horizontal_resolution(display_);
     screen_height_ = lv_display_get_vertical_resolution(display_);
+    const int shown = helix::find_matching_mode(modes, static_cast<uint32_t>(screen_width_),
+                                                static_cast<uint32_t>(screen_height_));
+    panel_refresh_mhz_ = shown != helix::DrmModeMatch::kNoMatch ? modes[shown].refresh_mhz : 0;
     apply_render_scale();
     panel_width_ = lv_display_get_horizontal_resolution(display_);
     panel_height_ = lv_display_get_vertical_resolution(display_);
@@ -965,6 +983,11 @@ bool DisplayBackendDRM::open_touch_device(bool reopening) {
             const bool env_swap_override = swap_axes != nullptr;
             const helix::TouchRangeSettings stored_range =
                 pointer_is_evdev_ ? helix::load_touch_range() : helix::TouchRangeSettings{};
+            // Unknown under an environment range, so the stored one is not judged.
+            const helix::TouchRangeSettings uncalibrated = helix::uncalibrated_touch_range(
+                got_range && pointer_is_evdev_ && !env_range_override, abs_x.minimum, abs_x.maximum,
+                abs_y.minimum, abs_y.maximum, helix::env_truthy(swap_axes), false, screen_width_,
+                screen_height_);
             // Asked of the display, not of `/display/rotate`, and via the same
             // helper the calibration solver gates on - the key is only the
             // request, and it differs from the applied rotation both ways
@@ -974,7 +997,7 @@ bool DisplayBackendDRM::open_touch_device(bool reopening) {
             // applies rotation, so the display is already at its final rotation.
             const int applied_rotation = display_rotation_degrees();
             const helix::TouchRangeSource range_source = helix::resolve_touch_range_source(
-                env_range_override, stored_range, applied_rotation);
+                env_range_override, stored_range, applied_rotation, uncalibrated);
             if (env_range_override) {
                 spdlog::info("[DRM Backend] Touch range source: environment override{}",
                              stored_range.valid ? " (stored calibration range ignored)" : "");
@@ -989,7 +1012,7 @@ bool DisplayBackendDRM::open_touch_device(bool reopening) {
                              stored_range.min_x, stored_range.max_x, stored_range.min_y,
                              stored_range.max_y, stored_range.swap_axes,
                              env_swap_override ? " (swap held by environment override)" : "");
-            } else if (stored_range.valid) {
+            } else if (stored_range.valid && applied_rotation != 0) {
                 spdlog::warn("[DRM Backend] Ignoring stored touch range on a"
                              " {}°-rotated display - not stamped as solved unrotated"
                              " (rotation={}), affine-only path applies",
@@ -998,7 +1021,7 @@ bool DisplayBackendDRM::open_touch_device(bool reopening) {
                 spdlog::info("[DRM Backend] Touch range source: kernel/MT-declared ABS range");
             }
 
-            calibration_ = helix::load_touch_calibration();
+            calibration_ = helix::load_touch_calibration(uncalibrated);
 
             // An affine solved while MT-only digitizers got no evdev linear scaling
             // (#943) lives in unscaled coordinates. On a non-resistive panel whose
@@ -1090,6 +1113,7 @@ bool DisplayBackendDRM::open_touch_device(bool reopening) {
                 pipeline.declared_min_y = abs_y.minimum;
                 pipeline.declared_max_y = abs_y.maximum;
                 pipeline.stored = stored_range;
+                pipeline.uncalibrated = uncalibrated;
                 pipeline.swap_axes = env_swap_override
                                          ? helix::env_truthy(swap_axes)
                                          : (range_source == helix::TouchRangeSource::Stored &&

@@ -4,6 +4,7 @@
 #include "wifi_ui_utils.h"
 
 #include "core/file_io.h"
+#include "core/kernel_query.h"
 #include "core/log_redact.h"
 #include "helix_fs.h"
 #include "lvgl.h"
@@ -159,6 +160,51 @@ std::string wifi_saved_join_retry_message(WiFiResult result) {
     return lv_tr("Could not connect with the saved settings. Enter the password.");
 }
 
+JoinFailureHint wifi_join_failure_hint(WiFiResult result, const WiFiNetwork* network,
+                                       bool radio_24ghz_only) {
+    switch (result) {
+    case WiFiResult::AUTHENTICATION_FAILED:
+    case WiFiResult::CONNECTION_FAILED:
+    case WiFiResult::TIMEOUT:
+    case WiFiResult::UNKNOWN_ERROR:
+        break;
+    default:
+        return JoinFailureHint::None;
+    }
+    if (network && network->wpa3_only) {
+        return JoinFailureHint::Wpa3Only;
+    }
+    // A 2.4 GHz-only radio never sees a 5 GHz twin in its scan, so the hint
+    // cannot wait for one.
+    if (radio_24ghz_only) {
+        return JoinFailureHint::Band24Only;
+    }
+    return JoinFailureHint::None;
+}
+
+JoinFailureHint wifi_join_failure_hint(WiFiResult result, const std::vector<WiFiNetwork>& scanned,
+                                       const std::string& ssid, bool radio_24ghz_only) {
+    const auto it = std::find_if(scanned.begin(), scanned.end(),
+                                 [&ssid](const WiFiNetwork& n) { return n.ssid == ssid; });
+    return wifi_join_failure_hint(result, it == scanned.end() ? nullptr : &*it, radio_24ghz_only);
+}
+
+std::string wifi_with_join_hint(const std::string& message, JoinFailureHint hint) {
+    switch (hint) {
+    case JoinFailureHint::Wpa3Only:
+        return message + "\n" +
+               lv_tr("This network allows only WPA3, which this screen may not support. "
+                     "Try a network that allows WPA2.");
+    case JoinFailureHint::Band24Only:
+        return message + "\n" +
+               lv_tr("This screen uses 2.4 GHz only. If your router steers devices to 5 GHz, "
+                     "turn that off or use a 2.4 GHz network.");
+    case JoinFailureHint::None:
+        break;
+    }
+    return message;
+}
+
 std::string wifi_get_device_mac(const std::string& interface) {
 #ifdef __APPLE__
     // macOS: Parse ifconfig output for ether line
@@ -251,6 +297,11 @@ std::string iface_global_ipv4([[maybe_unused]] const std::string& iface) {
     freeifaddrs(ifap);
     return found;
 #endif
+}
+
+OsWifiLink current_os_wifi_link() {
+    static KernelQuery<OsWifiLink> query;
+    return query.ask([] { return probe_os_wifi_link(); }).value_or(OsWifiLink{});
 }
 
 OsWifiLink probe_os_wifi_link(const std::string& sysfs_root, const std::string& proc_root) {

@@ -167,6 +167,15 @@ class EmergencyStopOverlay {
     void create();
 
     /**
+     * @brief Act on a press of an emergency stop control
+     *
+     * Stops at once, or opens the confirmation dialog when the setting requires
+     * it; a press while that dialog is up confirms. Never refuses for an idle
+     * printer. Main thread only.
+     */
+    void handle_click();
+
+    /**
      * @brief Force visibility update
      *
      * Recalculates and applies estop_visible subject based on current
@@ -333,6 +342,14 @@ class EmergencyStopOverlay {
     // cancel_recovery_recheck_timer().
     lv_timer_t* recovery_recheck_timer_ = nullptr;
 
+    // One-shot hold on an ERROR that has no reason yet. Cancelled from
+    // deinit_subjects() and the destructor.
+    lv_timer_t* klippy_reason_wait_timer_ = nullptr;
+
+    // An ERROR with no reason has not had its dialog: it is being held, or a
+    // powered-off device dropped it. The reason arriving asks again. Main thread.
+    bool klippy_reason_owed_ = false;
+
     // Consecutive re-checks show_recovery_for_main() declined for the currently
     // latched reason. Bounds the retry loop that follows a decline: the setup
     // wizard can hold its guard true for as long as the user takes over it, and
@@ -377,7 +394,6 @@ class EmergencyStopOverlay {
     ObserverGuard wizard_observer_;
 
     // Event handlers
-    void handle_click();
     void execute_emergency_stop();
     void begin_lock_hold();
     /// Advances the hold's fill; true when it completed and fired the stop.
@@ -430,6 +446,14 @@ class EmergencyStopOverlay {
     void cancel_recovery_recheck_timer();
 
     static void recovery_recheck_cb(lv_timer_t* timer);
+
+    /// How long an ERROR with no reason waits for one before the dialog opens
+    /// with generic text. printer.info normally answers well inside this.
+    static constexpr uint32_t kKlippyReasonWaitMs = 2000;
+
+    /// Stop waiting: a dialog is being built, or the session is torn down.
+    void cancel_klippy_reason_wait();
+    static void klippy_reason_wait_cb(lv_timer_t* timer);
     /// Main-thread half of show_recovery_for(). Reads and writes
     /// recovery_dialog_/recovery_reason_ and queries ModalStack, none of which
     /// may be touched from the libhv thread.
@@ -440,7 +464,7 @@ class EmergencyStopOverlay {
     ///         pending_recovery_reason_ to get here must put it back rather than
     ///         treat the decline as delivery. true when the dialog was shown,
     ///         queued, or is already up.
-    bool show_recovery_for_main(RecoveryReason reason);
+    bool show_recovery_for_main(RecoveryReason reason, bool may_wait_for_reason = true);
     void dismiss_recovery_dialog();
     void update_recovery_dialog_content();
 

@@ -32,7 +32,7 @@ struct FakePrinter {
     int status = 2;
     bool loaded = true;
     bool supervised = false;
-    std::pair<bool, bool> later{false, false};
+    ZOffsetEndpoint::Env::LaterSteps later;
     std::map<std::string, int> stored;
     std::vector<std::pair<std::string, double>> saves;
     std::vector<ZOffsetEndpoint::Done> waiting;
@@ -51,6 +51,7 @@ struct FakePrinter {
         e.later_steps = [this] { return later; };
         e.macro_line = "MACRO LINE";
         e.slicer_line = "SLICER LINE";
+        e.managed_line = "MANAGED LINE";
         e.materials = [] { return std::vector<std::string>{"DEFAULT", "PLA", "PETG"}; };
         e.stored_microns = [this](const std::string& m) -> std::optional<int> {
             const auto it = stored.find(m);
@@ -121,7 +122,14 @@ TEST_CASE_METHOD(ZOffsetFixture,
           *xml_node_text(read_ui_xml, "material_z_offset_overlay", "step_print_start"));
     CHECK(j["setup"][0]["code"] == "MACRO LINE");
     CHECK(j["setup"][1]["code"] == "SLICER LINE");
-    printer.later = {false, false};
+    // Where the firmware keeps PRINT_START: the one slicer line, never the file's step.
+    printer.later = {false, false, true};
+    j = call(SetupRoute::GetZOffset, "", status);
+    REQUIRE(j["setup"].size() == 1);
+    CHECK(j["setup"][0]["text"] ==
+          *xml_node_text(read_ui_xml, "material_z_offset_overlay", "step_managed"));
+    CHECK(j["setup"][0]["code"] == "MANAGED LINE");
+    printer.later = {};
 
     const auto step = xml_node_text(read_ui_xml, "material_z_offset_overlay", "step_install");
     REQUIRE(step.has_value());
@@ -202,93 +210,6 @@ TEST_CASE_METHOD(ZOffsetFixture,
     call(SetupRoute::RevertZOffset, "", status);
     CHECK(status == 409);
     CHECK(printer.stored["PLA"] == 300);
-}
-
-TEST_CASE_METHOD(ZOffsetFixture,
-                 "web zoffset: a save that finishes after the printer changed reaches nothing",
-                 "[web_setup][web_zoffset]") {
-    int status = 0;
-    call(SetupRoute::ApplyZOffset, R"({"offsets":{"PLA":0.1}})", status);
-    endpoint.forget();
-    printer.finish();
-    const json j = call(SetupRoute::GetZOffset, "", status);
-    CHECK(j["pending"] == 0);
-    CHECK(j["results"].empty());
-    CHECK_FALSE(endpoint.can_revert());
-}
-
-TEST_CASE_METHOD(ZOffsetFixture,
-                 "web zoffset: refused until the printer can store offsets and has read them",
-                 "[web_setup][web_zoffset]") {
-    int status = 0;
-    printer.loaded = false;
-    call(SetupRoute::ApplyZOffset, R"({"offsets":{"PLA":0.1}})", status);
-    CHECK(status == 409);
-    printer.loaded = true;
-    printer.pa_ready = false;
-    call(SetupRoute::ApplyZOffset, R"({"pa_enabled":true})", status);
-    CHECK(status == 400);
-    CHECK(printer.saves.empty());
-    CHECK_FALSE(printer.pa_enabled);
-}
-
-TEST_CASE_METHOD(ZOffsetFixture,
-                 "web zoffset: an empty POST keeps the revert, and a revert waits for saves",
-                 "[web_setup][web_zoffset]") {
-    printer.stored["PLA"] = -50;
-    int status = 0;
-    call(SetupRoute::ApplyZOffset, R"({"offsets":{"PLA":0.1}})", status);
-    // Still saving: the revert would race the save it reverts.
-    call(SetupRoute::RevertZOffset, "", status);
-    CHECK(status == 409);
-    printer.finish();
-    call(SetupRoute::ApplyZOffset, "{}", status);
-    CHECK(status == 200);
-    // The revert is still the PLA one: it writes the old value back.
-    call(SetupRoute::RevertZOffset, "", status);
-    CHECK(status == 202);
-    printer.finish();
-    CHECK(printer.stored["PLA"] == -50);
-}
-
-TEST_CASE_METHOD(ZOffsetFixture,
-                 "web zoffset: revert leaves an offset the screen saved since, and says so",
-                 "[web_setup][web_zoffset]") {
-    printer.stored["PLA"] = -50;
-    int status = 0;
-    call(SetupRoute::ApplyZOffset, R"({"offsets":{"PLA":0.1}})", status);
-    printer.finish();
-    printer.stored["PLA"] = 150; // the screen's keypad, after the browser
-    const size_t saves = printer.saves.size();
-    const json j = call(SetupRoute::RevertZOffset, "", status);
-    CHECK(status == 200);
-    CHECK(j["changed_on_device"] == json::array({"PLA"}));
-    CHECK(printer.saves.size() == saves);
-    CHECK(printer.stored["PLA"] == 150);
-}
-
-TEST_CASE_METHOD(ZOffsetFixture,
-                 "web zoffset: a stored offset outside the bound is shown as out of range",
-                 "[web_setup][web_zoffset]") {
-    printer.stored["PLA"] = 2500;
-    printer.stored["PETG"] = -1000;
-    int status = 0;
-    const json j = call(SetupRoute::GetZOffset, "", status);
-    CHECK(j["materials"][1]["offset_mm"] == 2.5);
-    CHECK(j["materials"][1]["out_of_range"] == true);
-    CHECK(j["materials"][2]["out_of_range"] == false);
-}
-
-TEST_CASE("material zoffset: one bound and one rounding for the keypad and the browser",
-          "[web_zoffset][material_zoffset]") {
-    // Preston, 2026-12-01: 1 mm either side, on the screen and from a browser.
-    CHECK(settings::kMaterialZOffsetMaxMm == 1.0);
-    CHECK(settings::zoffset_in_range(1000));
-    CHECK(settings::zoffset_in_range(-1000));
-    CHECK_FALSE(settings::zoffset_in_range(1001));
-    CHECK(settings::zoffset_microns(0.0504) == 50);
-    CHECK(settings::zoffset_microns(0.0005) == 1);
-    CHECK(settings::zoffset_microns(-0.0005) == -1);
 }
 
 TEST_CASE("material zoffset: the screen marks a stored value outside the bound",

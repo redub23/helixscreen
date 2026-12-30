@@ -61,10 +61,18 @@ jobs:
           if git merge upstream/main --no-edit; then
             merged=true
           else
+            # translations/*.yml are sorted key lists: a conflict there is
+            # neighbouring additions, so take both sides.
+            yml=$(git diff --name-only --diff-filter=U -- 'translations/*.yml')
+            if [ -n "$yml" ]; then
+              python3 scripts/fork_resolve_translations.py $yml
+              git add $yml
+            fi
             # ui_xml/translations/*.xml are generated from translations/*.yml:
             # take upstream's copy and regenerate rather than leave markers.
+            # Generation needs every catalog free of markers.
             gen=$(git diff --name-only --diff-filter=U -- 'ui_xml/translations/*.xml')
-            if [ -n "$gen" ]; then
+            if [ -n "$gen" ] && [ -z "$(git diff --name-only --diff-filter=U -- 'translations/*.yml')" ]; then
               git checkout --theirs -- $gen
               python3 scripts/generate_translations.py
               git add ui_xml/translations

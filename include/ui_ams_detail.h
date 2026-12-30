@@ -86,6 +86,17 @@ void ams_detail_destroy_slots(AmsDetailWidgets& w, helix::ui::WidgetRef slot_wid
 
 namespace helix::ui {
 /**
+ * @brief Lay the row's slots out again at the size the view now gives them, keeping the slots
+ *
+ * The slots ams_detail_create_slots() made for @p unit_index, their labels and badges already
+ * on their layers, take the row's spool size again (a unit cut to fit its path takes a smaller
+ * one) without being made again. A slot_count of 0 in the result means the row must be made
+ * new: another unit or lane count, a missing slot, or a row of two spool rows.
+ */
+AmsDetailSlotResult ams_detail_resize_slots(AmsDetailWidgets& w, WidgetRef slot_widgets[],
+                                            int slot_count, int unit_index);
+
+/**
  * @brief Hold, or release, the pressed look on a slot whose menu is open
  *
  * While its lane menu is up the slot keeps what a touch shows: the press wash
@@ -328,10 +339,12 @@ void finish_slot_clear(const SlotClear& clear);
  * start_slot_clear() and finish_slot_clear() without waiting for the printer.
  * A refusal shows as a toast.
  *
+ * @param record_only drop HelixScreen's record and leave what the firmware
+ *        holds (AmsState::drop_slot_record())
  * @return true when the lane's record was cleared (fully, or partly with the
  *         error already shown), false when nothing was cleared
  */
-bool clear_slot_spool(int slot);
+bool clear_slot_spool(int slot, bool record_only = false);
 
 } // namespace ui
 } // namespace helix

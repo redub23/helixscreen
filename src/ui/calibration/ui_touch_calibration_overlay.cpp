@@ -5,7 +5,9 @@
 
 #include "ui_callback_helpers.h"
 #include "ui_effects.h"
+#include "ui_modal.h"
 #include "ui_nav.h"
+#include "ui_next_tick.h"
 #include "ui_panel_common.h"
 #include "ui_toast_manager.h"
 
@@ -261,7 +263,9 @@ lv_obj_t* TouchCalibrationOverlay::create(lv_obj_t* parent) {
 
 // Show/Hide
 
-bool TouchCalibrationOverlay::show(lv_obj_t* parent_screen, CompletionCallback callback) {
+bool TouchCalibrationOverlay::show(lv_obj_t* parent_screen, CompletionCallback callback,
+                                   bool close_when_idle) {
+    close_when_idle_ = close_when_idle;
     completion_callback_ = std::move(callback);
     callback_invoked_ = false;
     return OverlayBase::show(parent_screen);
@@ -360,10 +364,27 @@ void TouchCalibrationOverlay::on_activate() {
     }
 
     update_crosshair_position();
+
+    if (close_when_idle_) {
+        // One that opened between the request and now.
+        if (!ModalStack::instance().empty()) {
+            on_dialog_opened();
+            return;
+        }
+        idle_timer_.reset(lv_timer_create(
+            [](lv_timer_t* t) {
+                auto* self = static_cast<TouchCalibrationOverlay*>(lv_timer_get_user_data(t));
+                self->idle_timer_.reset();
+                spdlog::info("[{}] No point captured; closing", self->get_name());
+                self->abort_session(lv_tr("Calibration canceled."));
+            },
+            kIdleCloseMs, this));
+    }
 }
 
 void TouchCalibrationOverlay::on_deactivating(DeactivateReason reason) {
     spdlog::debug("[{}] on_deactivating({})", get_name(), deactivate_reason_name(reason));
+    idle_timer_.reset();
 
     // Reparent the capture surface + Cancel chip back into the overlay subtree
     // BEFORE the slide-out, so a live full-screen touch target doesn't linger on
@@ -371,8 +392,17 @@ void TouchCalibrationOverlay::on_deactivating(DeactivateReason reason) {
     restore_reparented_widgets();
 
     // A suspended session stays open: the wake re-lifts the widgets in
-    // on_activate() and the user carries on from the same crosshair.
+    // on_activate() and the user carries on from the same crosshair. Under a
+    // panel that opened by itself it cannot stay: capture disables the touch
+    // mapping, and that panel's buttons need it. Closing ends the session.
     if (reason == DeactivateReason::Suspended) {
+        helix::ui::run_next_tick(object_lifetime_.token(), [this]() {
+            lv_obj_t* root = get_root();
+            if (root && helix::nav::is_in_stack(root) && !helix::nav::is_on_top(root)) {
+                spdlog::info("[{}] Covered mid-session; closing", get_name());
+                close();
+            }
+        });
         return;
     }
 
@@ -387,6 +417,22 @@ void TouchCalibrationOverlay::on_deactivating(DeactivateReason reason) {
     // recalibration before accepting left the affine disabled until the next
     // reboot, so touch reverted to raw/unscaled coordinates (#943).
     controller_.end();
+}
+
+void TouchCalibrationOverlay::on_dialog_opened() {
+    // Its buttons need the touch mapping that capture turns off.
+    if (is_visible()) {
+        spdlog::info("[{}] A dialog opened over calibration; closing", get_name());
+        close();
+    }
+}
+
+void TouchCalibrationOverlay::on_fault_raised() {
+    // The dialog's buttons need the touch mapping that capture turns off.
+    if (is_visible()) {
+        spdlog::info("[{}] A printer fault opened mid-session; closing", get_name());
+        close();
+    }
 }
 
 // Cleanup
@@ -646,6 +692,9 @@ void TouchCalibrationOverlay::update_state_subject() {
         break;
     }
 
+    if (idle_timer_ && state_value != lv_subject_get_int(&state_subject_)) {
+        lv_timer_reset(idle_timer_.get());
+    }
     lv_subject_set_int(&state_subject_, state_value);
 }
 

@@ -119,7 +119,7 @@ VALIDATE_XML_DEPS := \
 	$(SPDLOG_OBJS) \
 	$(LV_MARKDOWN_OBJS) \
 	$(QUIRC_OBJS) \
-	$(MONOCYPHER_OBJS) \
+	$(MONOCYPHER_OBJS) $(PQ_OBJS) \
 	$(VTERM_OBJS) \
 	$(LUA_OBJS) \
 	$(FONT_OBJS)
@@ -280,7 +280,7 @@ check-xml-schema:
 # Build-time snapshot of every <color>/<px>/<string> design token in ui_xml/,
 # mirroring theme_token_scan.cpp's runtime scan (top-level files, sorted,
 # last-wins). Committed artifact consumed by src/generated/theme_token_table.cpp
-# callers; staleness is caught by the Task 4 parity test, not this target.
+# callers; staleness is caught by the parity test, not this target.
 #
 # Targets:
 #   make regen-tokens        — regenerate src/generated/theme_token_table.cpp
@@ -344,6 +344,12 @@ regen-lvgl-event-codes:
 
 check-lvgl-event-codes:
 	$(Q)python3 scripts/gen_lvgl_event_codes.py --check
+
+# The rules that keep personal data out of public crash issues, from the crash
+# worker's public-scrub-rules.json to include/system/public_scrub_rules.h.
+.PHONY: regen-scrub-rules
+regen-scrub-rules:
+	$(Q)python3 scripts/gen_scrub_rules.py
 
 # What a tag push builds and per-push CI does not, run before tagging: version and
 # changelog sanity, the installer bundles, then packaged docker cross builds of

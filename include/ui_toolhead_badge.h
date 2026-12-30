@@ -17,6 +17,8 @@
 #include "lvgl/lvgl.h"
 #include "settings_manager.h"
 
+#include <vector>
+
 namespace helix::ui {
 
 /// Drawn extent of a toolhead glyph, inclusive, in display coordinates.
@@ -49,13 +51,17 @@ ToolheadInlet toolhead_inlet(ToolheadStyle style, int32_t nozzle_y, int32_t scal
 struct ToolBadgeColors {
     lv_color_t bg, text;
 };
-/// A tool badge's fill (warning for a user override, else muted) and its
-/// contrast-adjusted label color.
-ToolBadgeColors tool_badge_colors(bool is_override);
+/// A tool badge's fill and its contrast-adjusted label color.
+ToolBadgeColors tool_badge_colors();
 
-/// Label an ams_tool_badge component with @p tool ("T0"), its fill marking a user
-/// override, its label in tool_badge_colors()' contrast color.
-void paint_tool_badge(lv_obj_t* badge, int tool, bool is_override);
+/// Label an ams_tool_badge component with @p tool ("T0"), its label in tool_badge_colors()'
+/// contrast color.
+///
+/// @p lane_tools is the lane's whole tool list when it carries several: the badge then reads
+/// the tool in use and a count of the rest ("T2 +2"), lane_tool_badge_text(); @p compact_tools
+/// drops the count.
+void paint_tool_badge(lv_obj_t* badge, int tool, const std::vector<int>& lane_tools = {},
+                      bool compact_tools = false);
 
 struct ToolBadgeLook {
     int32_t height, min_width, pad_h, radius, inset;
@@ -64,7 +70,7 @@ struct ToolBadgeLook {
     ToolBadgeColors colors;
 };
 /// The spool tool badge's look at the current breakpoint and theme.
-ToolBadgeLook tool_badge_look(bool is_override = false);
+ToolBadgeLook tool_badge_look();
 
 enum class BadgeCorner : uint8_t { UpperLeft, LowerRight, BelowCenter };
 

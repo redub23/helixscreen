@@ -34,6 +34,12 @@ struct FilamentSlotOverride {
     std::string spoolman_orca_filament_id;
     float remaining_weight_g = -1.0f;
     float total_weight_g = -1.0f;
+    // The lane's linear pressure advance K, the nozzle it was found with and its
+    // source (SlotInfo::pressure_advance). Persisted as the record's
+    // `pressure_advance`, `pressure_advance_nozzle_mm` and `pressure_advance_source`.
+    std::optional<float> pressure_advance;
+    std::optional<double> pressure_advance_nozzle_mm;
+    std::string pressure_advance_source;
     // Hardware-truth fields, override-wins.
     //
     // color_rgb stores the 24-bit RGB color (high byte unused). `color_set`
@@ -112,6 +118,10 @@ struct FilamentSlotOverride {
     // or the firmware), not from a user edit, so a later outside relink
     // replaces it. Persistence: `helix_spool_link: "adopted"`.
     bool spool_link_adopted = false;
+    // A copy of the firmware's reading for a lane nobody edited, written for
+    // OrcaSlicer and never read back as a record (is_firmware_copy()).
+    // Persistence: `helix_firmware_copy: true`, omitted otherwise.
+    bool firmware_copy = false;
     // Whether a spool is in the lane, the record's `loaded` (Lane Status Surface §5).
     // Unset is unknown and writes null.
     std::optional<bool> loaded;

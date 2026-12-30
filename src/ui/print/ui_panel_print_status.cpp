@@ -6,6 +6,7 @@
 #include "ui_ams_current_tool.h"
 #include "ui_breakpoint.h"
 #include "ui_callback_helpers.h"
+#include "ui_camera_switch_menu.h"
 #include "ui_error_reporting.h"
 #include "ui_event_safety.h"
 #include "ui_exclude_object_badges.h"
@@ -17,6 +18,7 @@
 #include "ui_next_tick.h"
 #include "ui_overlay_temp_graph.h"
 #include "ui_panel_common.h"
+#include "ui_panel_filament.h"
 #include "ui_panel_print_select.h"
 #include "ui_pause_markers.h"
 #include "ui_print_start_controller.h"
@@ -29,6 +31,8 @@
 #include "app_constants.h"
 #include "app_globals.h"
 #include "bed_dimensions.h"
+#include "camera_fullscreen.h"
+#include "camera_view_settings.h"
 #include "config.h"
 #include "core/file_io.h"
 #include "core/gcode_filename.h"
@@ -37,6 +41,7 @@
 #include "core/subject.h"
 #include "core/timer_guard.h"
 #include "core/update_queue.h"
+#include "device_display_name.h"
 #include "display_format.h"
 #include "display_manager.h"
 #include "display_numbering.h"
@@ -49,6 +54,7 @@
 #include "gcode_preview_setup.h"
 #include "gcode_render_mode_policy.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "home_macro_run.h"
 #include "i_moonraker_api.h"
 #include "job_queue_state.h"
 #include "layout_manager.h"
@@ -72,6 +78,7 @@
 #include "printer_state.h"
 #include "runtime_config.h"
 #include "settings_manager.h"
+#include "standard_macros.h"
 #include "system/crash_handler.h"
 #include "system/subject_registry.h"
 #include "system/usage_actions.h"
@@ -80,6 +87,7 @@
 #include "tool_state.h"
 #include "tune_controller.h"
 #include "ui/ui_widget_helpers.h"
+#include "webcam_selection.h"
 #include "wizard_config_paths.h"
 #include "z_offset_utils.h"
 
@@ -96,15 +104,6 @@ namespace tio = helix::text_io;
 #include <memory>
 #include <set>
 #include <vector>
-
-#if HELIX_HAS_CAMERA
-// Defined in src/ui/panel_widgets/camera_widget.cpp; that directory is not on
-// this file's include path, so forward-declare rather than including the
-// header (same pattern as ui_settings_hardware.cpp).
-namespace helix {
-bool open_standalone_camera_fullscreen(lv_obj_t* parent_screen);
-}
-#endif
 
 // Take the panel's LV_EVENT_DELETE hook, and the viewer-leaves observer installed
 // beside it, off the tree @p root names and clear the tracking pointer. Both carry
@@ -172,19 +171,6 @@ static void log_tree_created(PrintState state, size_t available_mb) {
                     "tree #{} has no recorded destruction",
                     s_tree_number, print_state_name(state), available_mb, s_tree_number - 1);
     }
-}
-
-// No-ops when no webcam is configured or a fullscreen view is already open;
-// reuses an attached home CameraWidget's stream when one exists
-// (single-MJPEG-client safe).
-// Returns whether a fullscreen view opened.
-static bool open_print_status_camera() {
-#if HELIX_HAS_CAMERA
-    return helix::open_standalone_camera_fullscreen(lv_screen_active());
-#else
-    spdlog::debug("[PrintStatusPanel] Camera support disabled in this build");
-    return false;
-#endif
 }
 
 using helix::ui::find_required;
@@ -616,9 +602,25 @@ void PrintStatusPanel::init_subjects() {
     UI_MANAGED_SUBJECT_INT(exclude_map_active_subject_, 0, "exclude_map_active", subjects_);
     UI_MANAGED_SUBJECT_INT(camera_available_subject_, 0, "print_status_camera_available",
                            subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_row_count_subject_, 0, "print_more_paused_rows", subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_filament_subjects_[0], 0, "print_more_load_shown", subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_filament_subjects_[1], 0, "print_more_unload_shown", subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_filament_subjects_[2], 0, "print_more_purge_shown", subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_macro_subjects_[0], 0, "print_more_macro_1_shown", subjects_);
+    UI_MANAGED_SUBJECT_INT(paused_macro_subjects_[1], 0, "print_more_macro_2_shown", subjects_);
+    UI_MANAGED_SUBJECT_STRING_N(paused_name_subjects_[0], paused_name_bufs_[0].data(),
+                                paused_name_bufs_[0].size(), "", "print_more_macro_1_name",
+                                subjects_);
+    UI_MANAGED_SUBJECT_STRING_N(paused_name_subjects_[1], paused_name_bufs_[1].data(),
+                                paused_name_bufs_[1].size(), "", "print_more_macro_2_name",
+                                subjects_);
     UI_MANAGED_SUBJECT_INT(camera_showing_subject_, 0, "print_status_camera_showing", subjects_);
     UI_MANAGED_SUBJECT_INT(camera_has_frame_subject_, 0, "print_status_camera_has_frame",
                            subjects_);
+    UI_MANAGED_SUBJECT_INT(camera_switch_shown_subject_, 0, "print_status_camera_switch_shown",
+                           subjects_);
+    UI_MANAGED_SUBJECT_STRING_N(camera_name_subject_, camera_name_buf_.data(),
+                                camera_name_buf_.size(), "", "print_status_camera_name", subjects_);
     UI_MANAGED_SUBJECT_INT(end_overlay_dismissed_subject_, 0, "end_overlay_dismissed", subjects_);
 
     UI_MANAGED_SUBJECT_INT(arrangement_subject_, 0, "ps_arrangement", subjects_);
@@ -644,6 +646,9 @@ void PrintStatusPanel::init_subjects() {
         auto& caps = printer_state_.capabilities_state();
         camera_webcam_observer_ = observe<int>(caps.subject(helix::Capability::HasWebcam), this,
                                                camera_inputs_changed, caps.get_subjects_lifetime());
+        camera_count_observer_ =
+            observe<int>(caps.subject(helix::Capability::WebcamListGeneration), this,
+                         camera_inputs_changed, caps.get_subjects_lifetime());
         camera_remote_observer_ =
             observe<int>(printer_state_.network_state().get_moonraker_is_remote_subject(), this,
                          camera_inputs_changed, printer_state_.get_subjects_lifetime());
@@ -836,6 +841,23 @@ void PrintStatusPanel::init_subjects() {
     // Re-evaluate the paused overlay whenever the shared controller's pending
     // action flips (optimistic Pausing/Resuming) — decoupled from our own
     // print_state_enum observer to avoid an ordering race between the two.
+    // The paused More rows follow the lifecycle, the printer's macros and its
+    // filament system; a Resume in flight reaches them through
+    // recompute_paused_overlay_visibility().
+    paused_lifecycle_observer_ = observe<int>(
+        printer_state_.print_state().get_print_lifecycle_subject(), this,
+        [](PrintStatusPanel* self, int) { self->refresh_paused_more(); },
+        printer_state_.print_state().get_static_subjects_lifetime());
+    paused_macros_observer_ = observe<int>(
+        StandardMacros::instance().get_macros_version_subject(), this,
+        [](PrintStatusPanel* self, int) { self->refresh_paused_more(); },
+        StandardMacros::instance().get_subjects_lifetime());
+    if (auto& ams = AmsState::instance(); ams.are_subjects_initialized()) {
+        paused_ams_observer_ = observe<int>(
+            ams.get_ams_type_subject(), this,
+            [](PrintStatusPanel* self, int) { self->refresh_paused_more(); },
+            ams.get_subjects_lifetime());
+    }
     pending_action_observer_ = observe<int>(
         helix::ui::PrintControlButtons::instance().pending_action_subject(), this,
         [](PrintStatusPanel* self, int) { self->recompute_paused_overlay_visibility(); },
@@ -902,6 +924,13 @@ void PrintStatusPanel::init_subjects() {
          [](lv_event_t*) { get_global_print_status_panel().handle_view_toggle(); }},
         {"on_print_status_camera_toggle",
          [](lv_event_t*) { get_global_print_status_panel().handle_camera_toggle(); }},
+        {"on_print_status_camera_tap",
+         [](lv_event_t*) { get_global_print_status_panel().open_camera_fullscreen(); }},
+        {"on_print_status_camera_switch",
+         [](lv_event_t* e) {
+             get_global_print_status_panel().handle_camera_switch(
+                 static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
+         }},
         {"on_print_status_dismiss_overlay",
          [](lv_event_t*) {
              // recompute_end_overlay_visibility() then zeroes the show_* subjects
@@ -982,6 +1011,7 @@ void PrintStatusPanel::deinit_subjects() {
     end_overlay_dismissed_observer_.reset();
     print_stop_reason_observer_.reset();
     camera_webcam_observer_.reset();
+    camera_count_observer_.reset();
     camera_remote_observer_.reset();
     camera_choice_observer_.reset();
     camera_exclude_map_observer_.reset();
@@ -1278,6 +1308,7 @@ void PrintStatusPanel::on_activate() {
     crash_handler::breadcrumb::note("pstat_act", "enter");
     OverlayBase::on_activate(); // Sets visible_ = true
     is_active_ = true;
+    refresh_paused_more(); // The picked macros may have changed in Settings
 
     // RAW_PRINT_STATE_OK: pairs with the scoped-runout guard's reason below.
     int state_enum =
@@ -1323,11 +1354,11 @@ void PrintStatusPanel::on_activate() {
     }
     // Re-resolve which fan owns each chip: classify_primary_fans() is
     // runtime-adaptive (#1124), so the names can be stale, not just the values
-    // (#1181). The checklist re-reads too, since its elapsed time moves with no
-    // subject of its own.
+    // (#1181).
     bind_fan_observers();
-    tiles_.refresh_checklist();
     sync_inline_tune();
+    // The tiles stood still while hidden; this draws them current in the first frame.
+    tiles_.set_showing(helix::ui::PrintStatusTiles::Showing::Yes);
 
     // This is the earliest point where overlay_root_ is visible, so LVGL
     // computes real sizes. Deferred so layout has a tick to settle.
@@ -1346,6 +1377,10 @@ void PrintStatusPanel::on_deactivating(DeactivateReason reason) {
     exclude_map_requested_ = false;
     spdlog::debug("[{}] on_deactivating()", get_name());
     sync_inline_tune();
+    // A keypad over this panel deactivates it and leaves it in view.
+    tiles_.set_showing(reason == DeactivateReason::NavigateAway
+                           ? helix::ui::PrintStatusTiles::Showing::InView
+                           : helix::ui::PrintStatusTiles::Showing::No);
 
     // The panel is no longer visible: drop the queued G-code load, unless its
     // 2D render feeds the home tile while hidden.
@@ -1357,6 +1392,9 @@ void PrintStatusPanel::on_deactivating(DeactivateReason reason) {
     // when widgets are deleted. Manual lv_anim_delete(bar_ptr) uses the wrong
     // var pointer (bar animations use &bar->cur_value_anim internally).
 
+#if HELIX_HAS_CAMERA
+    helix::ui::hide_camera_switch_menu();
+#endif
     // Overlays get no cleanup() until shutdown, so the camera stops here.
     stop_preview_camera();
 
@@ -1770,7 +1808,8 @@ void PrintStatusPanel::update_preview_camera() {
     const bool available =
         kCameraBuild &&
         is_set(printer_state_.capabilities_state().subject(helix::Capability::HasWebcam)) &&
-        is_set(printer_state_.network_state().get_moonraker_is_remote_subject()) &&
+        (is_set(printer_state_.network_state().get_moonraker_is_remote_subject()) ||
+         is_set(lv_xml_get_subject(nullptr, "platform_print_camera"))) &&
         is_set(lv_xml_get_subject(nullptr, "platform_extras_available"));
     const bool showing = available &&
                          DisplaySettingsManager::instance().get_print_status_show_camera() &&
@@ -1787,10 +1826,17 @@ void PrintStatusPanel::update_preview_camera() {
         apply_gcode_viewer_pause();
     }
     if (showing && is_active_ && !display_asleep_) {
+#if HELIX_HAS_CAMERA
+        if (camera_view_.has_stream() &&
+            camera_view_.feed_changed(helix::camera_views::print_screen_camera())) {
+            stop_preview_camera();
+        }
+#endif
         start_preview_camera();
     } else {
         stop_preview_camera();
     }
+    update_camera_switch();
 }
 
 void PrintStatusPanel::start_preview_camera() {
@@ -1799,18 +1845,22 @@ void PrintStatusPanel::start_preview_camera() {
         return;
     }
     const bool started = camera_view_.start(
-        "", nlohmann::json::object(), {preview_camera_image_},
+        helix::camera_views::print_screen_camera(), {preview_camera_image_},
         [this](lv_draw_buf_t* frame) {
             if (!preview_camera_image_) {
                 return;
             }
             lv_image_set_src(preview_camera_image_, frame);
-            if (lv_subject_get_int(&camera_has_frame_subject_) == 0) {
-                lv_subject_set_int(&camera_has_frame_subject_, 1);
+            const int live = camera_view_.is_feed_down() ? 0 : 1;
+            if (lv_subject_get_int(&camera_has_frame_subject_) != live) {
+                lv_subject_set_int(&camera_has_frame_subject_, live);
             }
         },
         [this](const std::string& status) {
             spdlog::debug("[{}] Preview camera: {}", get_name(), status);
+            if (camera_view_.is_feed_down()) {
+                lv_subject_set_int(&camera_has_frame_subject_, 0);
+            }
         });
     if (!started) {
         return;
@@ -1829,6 +1879,45 @@ void PrintStatusPanel::stop_preview_camera() {
     if (subjects_initialized_ && lv_subject_get_int(&camera_has_frame_subject_) != 0) {
         lv_subject_set_int(&camera_has_frame_subject_, 0);
     }
+}
+
+void PrintStatusPanel::update_camera_switch() {
+#if HELIX_HAS_CAMERA
+    if (!subjects_initialized_) {
+        return;
+    }
+    const std::string name = camera_view_.has_stream() ? camera_view_.feed().name : std::string();
+    lv_subject_set_string(&camera_name_subject_, name.c_str());
+    const bool offer =
+        camera_view_.has_stream() &&
+        helix::webcam::next_camera(printer_state_.capabilities_state().get_webcams(), name).kind !=
+            helix::webcam::CameraStep::Kind::None;
+    lv_subject_set_int(&camera_switch_shown_subject_, offer ? 1 : 0);
+#endif
+}
+
+void PrintStatusPanel::handle_camera_switch(lv_obj_t* button) {
+#if HELIX_HAS_CAMERA
+    helix::ui::switch_camera(camera_view_.feed().name, button,
+                             [this](const std::string& name) { show_camera(name); });
+#else
+    (void)button;
+#endif
+}
+
+void PrintStatusPanel::show_camera(const std::string& name) {
+    helix::camera_views::set_print_screen_camera(name);
+    // The old picture goes with its stream; "Connecting Camera..." stands in.
+    stop_preview_camera();
+    update_preview_camera();
+}
+
+void PrintStatusPanel::open_camera_fullscreen() {
+#if HELIX_HAS_CAMERA
+    // The view joins the card's stream before the card leaves it.
+    helix::CameraFullscreen::open(helix::camera_views::print_screen_camera(),
+                                  [this](const std::string& name) { show_camera(name); });
+#endif
 }
 
 void PrintStatusPanel::handle_camera_toggle() {
@@ -2210,15 +2299,9 @@ void PrintStatusPanel::rebind_single_fan(ObserverGuard& guard, SubjectLifetime& 
         return;
     }
 
-    auto token = lifetime_.token();
+    // The tiles decide whether anyone sees them: a deactivated panel can be in view.
     guard = helix::ui::observe<int>(
-        subj, this,
-        [token](PrintStatusPanel* self, int) {
-            if (token.expired())
-                return;
-            self->tiles_.request_update();
-        },
-        lt);
+        subj, this, [](PrintStatusPanel* self, int) { self->tiles_.request_value_update(); }, lt);
 }
 
 lv_obj_t* PrintStatusPanel::tune_section() const {
@@ -2248,9 +2331,8 @@ void PrintStatusPanel::sync_inline_tune() {
 
 void PrintStatusPanel::on_tune_build_changed(bool built) {
     if (built && overlay_root_) {
-        // The stacked section takes its content height, which grows with rows
-        // that come and go (a tool changer's Z target, the PA Tuner button, the
-        // saved-offset line): the tiles give it room again each time.
+        // The stacked section takes its content height: the tiles give it room again whenever
+        // that changes.
         if (lv_obj_t* section = tune_section()) {
             // DECLARATIVE_OK: SIZE_CHANGED has no XML binding equivalent.
             lv_obj_add_event_cb(section, on_tune_size_changed, LV_EVENT_SIZE_CHANGED, this);
@@ -2300,10 +2382,35 @@ void PrintStatusPanel::on_content_size_changed(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
+void PrintStatusPanel::refresh_paused_more() {
+    if (!subjects_initialized_) {
+        return;
+    }
+    const helix::PausedMoreRows rows = helix::ui::PrintStatusMoreMenu::current_paused_rows();
+    // The card was placed and sized for the rows it opened with, so a pause that
+    // starts or ends under it closes it.
+    const bool was_paused = lv_subject_get_int(&paused_row_count_subject_) > 0;
+    if (was_paused != (rows.count() > 0)) {
+        more_menu_.hide();
+    }
+    for (size_t i = 0; i < rows.filament.size(); ++i) {
+        lv_subject_set_int(&paused_filament_subjects_[i], rows.filament[i] ? 1 : 0);
+    }
+    for (size_t i = 0; i < rows.macros.size(); ++i) {
+        const std::string& macro = rows.macros[i];
+        lv_subject_set_string(
+            &paused_name_subjects_[i],
+            macro.empty() ? "" : helix::get_display_name(macro, helix::DeviceType::MACRO).c_str());
+        lv_subject_set_int(&paused_macro_subjects_[i], macro.empty() ? 0 : 1);
+    }
+    lv_subject_set_int(&paused_row_count_subject_, rows.count());
+}
+
 void PrintStatusPanel::handle_more_clicked(lv_obj_t* anchor) {
     if (!anchor || more_menu_.is_visible()) {
         return;
     }
+    refresh_paused_more();
     more_menu_.set_action_callback(
         [this](int action, int /*item*/) { handle_more_action(action); });
     more_menu_.show_below_widget(lv_obj_get_screen(anchor), anchor);
@@ -2312,13 +2419,7 @@ void PrintStatusPanel::handle_more_clicked(lv_obj_t* anchor) {
 void PrintStatusPanel::handle_more_action(int action) {
     switch (action) {
     case helix::ui::PrintStatusMoreMenu::kActionCamera:
-        // Most MJPEG streamers serve one client: the fullscreen viewer's
-        // stream replaces the card's, which restarts when this panel returns,
-        // or now when no viewer opened.
-        stop_preview_camera();
-        if (!open_print_status_camera()) {
-            update_preview_camera();
-        }
+        open_camera_fullscreen();
         break;
     case helix::ui::PrintStatusMoreMenu::kActionTimelapse:
         light_timelapse_controls_.handle_timelapse_button();
@@ -2326,14 +2427,58 @@ void PrintStatusPanel::handle_more_action(int action) {
     case helix::ui::PrintStatusMoreMenu::kActionLight:
         light_timelapse_controls_.handle_light_button();
         break;
+    case helix::ui::PrintStatusMoreMenu::kActionLoad:
+    case helix::ui::PrintStatusMoreMenu::kActionUnload:
+    case helix::ui::PrintStatusMoreMenu::kActionPurge:
+    case helix::ui::PrintStatusMoreMenu::kActionMacro1:
+    case helix::ui::PrintStatusMoreMenu::kActionMacro2:
+        run_paused_action(action);
+        break;
     default:
         break;
     }
 }
 
+void PrintStatusPanel::run_paused_action(int action) {
+    using Menu = helix::ui::PrintStatusMoreMenu;
+    const helix::PausedMoreRows rows = Menu::current_paused_rows();
+    // Asked again when the macro is about to go out: a dialog or a preheat can
+    // outlast the pause.
+    const auto still_offered = [](std::function<bool(const helix::PausedMoreRows&)> row) {
+        return [row = std::move(row)]() {
+            const bool ok = row(Menu::current_paused_rows());
+            if (!ok) {
+                NOTIFY_WARNING(lv_tr("Not run: the print is no longer paused"));
+            }
+            return ok;
+        };
+    };
+    if (action >= Menu::kActionMacro1) {
+        const auto i = static_cast<size_t>(action - Menu::kActionMacro1);
+        const std::string macro = rows.macros[i];
+        if (!macro.empty()) {
+            helix::run_home_macro(api_, {macro, true, lv_obj_get_screen(overlay_root_),
+                                         "PausedMore", still_offered([i, macro](const auto& now) {
+                                             return now.macros[i] == macro;
+                                         })});
+        }
+        return;
+    }
+    const auto i = static_cast<size_t>(action - Menu::kActionLoad);
+    if (!rows.filament[i]) {
+        return;
+    }
+    constexpr StandardMacroSlot kSlots[] = {StandardMacroSlot::LoadFilament,
+                                            StandardMacroSlot::UnloadFilament,
+                                            StandardMacroSlot::Purge};
+    get_global_filament_panel().run_for_host(
+        kSlots[i], overlay_root_, [i]() { return Menu::current_paused_rows().filament[i]; });
+}
+
 void PrintStatusPanel::recompute_paused_overlay_visibility() {
     if (!subjects_initialized_)
         return;
+    refresh_paused_more();
 
     auto pending = static_cast<helix::ui::PendingAction>(
         lv_subject_get_int(helix::ui::PrintControlButtons::instance().pending_action_subject()));
@@ -2515,7 +2660,8 @@ void PrintStatusPanel::on_print_state_changed(PrintJobState job_state) {
     } else {
         update_all_displays();
         update_button_states();
-        show_gcode_viewer(result.should_show_viewer);
+        preview_.release_if_viewer_disabled();
+        show_gcode_viewer(result.should_show_viewer && helix::ui::preview_viewer_enabled());
         spdlog::debug("[{}] Print state changed: {} -> {}", get_name(),
                       print_job_state_to_string(job_state), static_cast<int>(result.new_state));
     }
@@ -2611,7 +2757,7 @@ void PrintStatusPanel::update_speed_flow_text() {
         return;
     }
     progress_text_.refresh_speed_flow();
-    tiles_.request_update();
+    tiles_.request_value_update();
 }
 
 void PrintStatusPanel::on_gcode_z_offset_changed(int /* microns */) {

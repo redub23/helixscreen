@@ -10,7 +10,6 @@
 
 #include "ui_ams_lane_settings.h"
 #include "ui_callback_helpers.h"
-#include "ui_language_refresh.h"
 #include "ui_panel_filament.h"
 #include "ui_print_select_detail_view.h"
 #include "ui_print_start_controller.h"
@@ -46,6 +45,7 @@
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "test_helpers/afc_test_access.h"
+#include "test_helpers/ams_job_test_access.h"
 #include "test_helpers/backend_harness.h"
 #include "test_helpers/backend_user_edit.h"
 #include "test_helpers/config_dir_guard.h"
@@ -56,16 +56,16 @@
 #include "test_helpers/print_start_controller_test_access.h"
 #include "test_helpers/registered_backend.h"
 #include "test_helpers/scoped_cache_dir.h"
-#include "test_helpers/scoped_language.h"
+#include "test_helpers/script_lines.h"
 #include "test_helpers/seeded_override.h"
 #include "test_helpers/update_queue_test_access.h"
 #include "tools_used_cache.h"
 
 #include <algorithm>
 #include <chrono>
-#include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
@@ -142,17 +142,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
         return AfcTestAccess::active_load_lane(*this);
     }
 
-    // Lane AFC reports as gripped by the extruder (AFC.current_load only), as
-    // tracked by apply_afc_state() — distinct from active_load_lane_, which
-    // prefers the transient AFC.current_lane.
-    void set_toolhead_lane(const std::string& lane_name) {
-        AfcTestAccess::toolhead_lane(*this) = lane_name;
-    }
-
-    std::string get_toolhead_lane() const {
-        return AfcTestAccess::toolhead_lane(*this);
-    }
-
     void set_current_lane(const std::string& lane_name) {
         AfcTestAccess::current_lane_name(*this) = lane_name;
     }
@@ -193,14 +182,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
             AfcTestAccess::lane_sensors(*this)[AfcTestAccess::slots(*this).name_of(lane_index)]
                 .loaded_to_hub = state;
         }
-    }
-
-    // AFC_stepper.extruder — which extruder this lane feeds. Present whether or
-    // not the lane is seated, unlike the lane_loaded back-reference.
-    void set_lane_extruder(int lane_index, const std::string& extruder_name) {
-        auto* entry = AfcTestAccess::slots(*this).get_mut(lane_index);
-        if (entry)
-            entry->info.extruder_name = extruder_name;
     }
 
     // Put a whole Spoolman link on the live slot — the shape a linked slot
@@ -355,30 +336,36 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
     // For persistence tests: capture G-code commands
     std::vector<std::string> captured_gcodes;
 
-    // Override execute_gcode to capture commands for testing
+    // A script of several commands is captured one command at a time.
+    void capture(const std::string& gcode) {
+        for (std::string& line : helix::test::script_lines(gcode)) {
+            captured_gcodes.push_back(std::move(line));
+        }
+    }
+
     AmsError execute_gcode(const std::string& gcode) override {
-        captured_gcodes.push_back(gcode);
+        capture(gcode);
         return AmsErrorHelper::success();
     }
 
-    // Filament operations dispatch through the completion-callback form so the
-    // macro's gcode ack can resolve the optimistic action (#1183). Capture it
-    // too, and hold the callback so a test can fire the ack when it wants one.
     AmsError execute_gcode(const std::string& gcode,
                            helix::SharedCallback<void()> on_complete) override {
-        captured_gcodes.push_back(gcode);
-        pending_macro_ack = std::move(on_complete);
+        capture(gcode);
+        pending_gcode_complete = std::move(on_complete);
         return AmsErrorHelper::success();
     }
 
-    helix::SharedCallback<void()> pending_macro_ack;
-
-    // SET_COLOR/SET_MATERIAL dispatch through the error-callback form so a
-    // refused macro can cancel its echo guard. Capture it like the others.
     AmsError execute_gcode(const std::string& gcode, helix::SharedCallback<void()> on_complete,
                            helix::SharedCallback<void(const MoonrakerError&)> on_error,
                            bool /*silent*/ = true) override {
-        captured_gcodes.push_back(gcode);
+        capture(gcode);
+        if (gcode.rfind("LANE_UNLOAD ", 0) == 0) {
+            pending_unload_complete = std::move(on_complete);
+            if (!defer_lane_unload_complete) {
+                complete_pending_unload();
+            }
+            return AmsErrorHelper::success();
+        }
         pending_gcode_complete = std::move(on_complete);
         pending_gcode_error = std::move(on_error);
         return AmsErrorHelper::success();
@@ -405,46 +392,30 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
         helix::ui::UpdateQueue::instance().drain();
     }
 
-    // LANE_UNLOAD dispatch capture
-    //
-    // The production dispatch_lane_unload() goes through api_->execute_gcode()
-    // with success/error callbacks (the queue drains when Moonraker reports
-    // completion). In tests, api_ is null. Override to capture the gcode AND
-    // immediately signal completion so the queue advances synchronously —
-    // letting tests assert on order/contents without async plumbing.
-    //
-    // Tests that need to inspect serialization should set
-    // `defer_lane_unload_complete = true` and call `complete_pending_unload()`
-    // manually to step through the queue one entry at a time.
+    // A LANE_UNLOAD ends at once unless a test steps through the queue with
+    // complete_pending_unload().
     bool defer_lane_unload_complete = false;
-    int pending_unload_completions = 0;
-
-    void dispatch_lane_unload(const std::string& lane_name) override {
-        captured_gcodes.push_back("LANE_UNLOAD LANE=" + lane_name);
-        if (defer_lane_unload_complete) {
-            ++pending_unload_completions;
-        } else {
-            on_lane_unload_done();
-        }
-    }
+    helix::SharedCallback<void()> pending_unload_complete;
 
     void complete_pending_unload() {
-        if (pending_unload_completions > 0) {
-            --pending_unload_completions;
-        }
-        on_lane_unload_done();
+        REQUIRE(pending_unload_complete);
+        std::exchange(pending_unload_complete, nullptr)();
     }
 
-    // Directly seed pending_eject_lanes_ for clear_fault()'s discard test, taking
-    // eject_queue_mutex_ the same way production code does.
+    /// @p lane_name waits behind an eject that is with Klipper.
     void test_queue_pending_eject(const std::string& lane_name) {
-        std::lock_guard<std::mutex> lock(AfcTestAccess::eject_queue_mutex(*this));
-        AfcTestAccess::pending_eject_lanes(*this).push_back(lane_name);
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& queue = AfcTestAccess::eject_queue(*this);
+        if (queue.empty()) {
+            queue.push_back("under way");
+        }
+        queue.push_back(lane_name);
     }
 
     int test_pending_eject_count() {
-        std::lock_guard<std::mutex> lock(AfcTestAccess::eject_queue_mutex(*this));
-        return static_cast<int>(AfcTestAccess::pending_eject_lanes(*this).size());
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto& queue = AfcTestAccess::eject_queue(*this);
+        return queue.empty() ? 0 : static_cast<int>(queue.size()) - 1;
     }
 
     void clear_captured_gcodes() {
@@ -525,9 +496,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
     std::string get_operation_detail() const {
         return system_info_.operation_detail;
     }
-    std::vector<int> get_tool_to_slot_map() const {
-        return get_system_info().tool_to_slot_map;
-    }
 
     /// Per-slot backup edges, via the one shared group-to-edge projection.
     std::vector<int> get_endless_spool_edges() const {
@@ -572,23 +540,7 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
         auto it = map.find(AfcTestAccess::slots(*this).name_of(index));
         return it != map.end() ? it->second : helix::AfcLaneSensors{};
     }
-    bool get_hub_sensor() const {
-        // Returns true if any hub sensor is triggered (backward compat)
-        for (const auto& [name, triggered] : AfcTestAccess::hub_sensors(*this)) {
-            if (triggered)
-                return true;
-        }
-        return false;
-    }
 
-    bool get_hub_sensor(const std::string& hub_name) const {
-        auto it = AfcTestAccess::hub_sensors(*this).find(hub_name);
-        return it != AfcTestAccess::hub_sensors(*this).end() && it->second;
-    }
-
-    const std::unordered_map<std::string, bool>& get_hub_sensors() const {
-        return AfcTestAccess::hub_sensors(*this);
-    }
     bool get_tool_start_sensor() const {
         const auto& sensors = AfcTestAccess::extruder_sensors(*this);
         const auto it = sensors.find("extruder");
@@ -598,9 +550,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
         const auto& sensors = AfcTestAccess::extruder_sensors(*this);
         const auto it = sensors.find("extruder");
         return it != sensors.end() && it->second.tool_end;
-    }
-    bool get_quiet_mode() const {
-        return AfcTestAccess::afc_quiet_mode(*this);
     }
     // AFC.maps — the T-commands AFC registered with Klipper (v1.2.0+)
     const std::vector<std::string>& get_afc_tool_cmds() const {
@@ -613,9 +562,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
             return std::nullopt;
         }
         return it->second;
-    }
-    bool get_led_state() const {
-        return AfcTestAccess::afc_led_state(*this);
     }
 
     // Feed AFC_hub update
@@ -663,11 +609,6 @@ class AmsBackendAfcTestHelper : public AmsBackendAfc {
         AfcTestAccess::extruder_tool_index_warned(*this).clear();
     }
 
-    int tool_index_for(const std::string& ext_name) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return AfcTestAccess::tool_index_for_extruder_unlocked(*this, ext_name);
-    }
-
     /// N extruders, as AFC.extruders reports them on a multi-head machine.
     void setup_toolchanger(int num_extruders) {
         AfcTestAccess::num_extruders(*this) = num_extruders;
@@ -704,6 +645,7 @@ struct AfcEditedLaneFixture : HelixTestFixture {
         edit.material = "PETG";
         edit.color_rgb = 0x1E5AA8;
         REQUIRE(helix::test::apply_edit(helper, 0, edit).success());
+        helper.pending_gcode_complete();
 
         helper.clear_captured_gcodes();
     }
@@ -1063,20 +1005,6 @@ inline nlohmann::json two_unit_objects() {
     return params;
 }
 
-/// The two AFC_buffer objects, distinguishable by state and sensitivity.
-inline nlohmann::json two_buffer_objects() {
-    nlohmann::json params;
-    params["AFC_buffer TN1"] = nlohmann::json{{"state", "Advancing"},
-                                              {"lanes", {"lane1", "lane2", "lane3", "lane4"}},
-                                              {"error_sensitivity", 3},
-                                              {"distance_to_fault", 11.0}};
-    params["AFC_buffer TN2"] = nlohmann::json{{"state", "Trailing"},
-                                              {"lanes", {"lane5", "lane6", "lane7", "lane8"}},
-                                              {"error_sensitivity", 7},
-                                              {"distance_to_fault", 22.0}};
-    return params;
-}
-
 inline void discover_two_units(AmsBackendAfcTestHelper& helper) {
     helper.set_discovered_lanes(
         {"lane1", "lane2", "lane3", "lane4", "lane5", "lane6", "lane7", "lane8"},
@@ -1099,7 +1027,7 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
             if (entry)
                 entry->info.status = SlotStatus::AVAILABLE;
         }
-        // check_preconditions() refuses everything while the backend is stopped.
+        // ready_for_locked() refuses everything while the backend is stopped.
         running_ = true;
         set_event_callback([this](const std::string& event, const std::string&) {
             if (event == EVENT_STATE_CHANGED) {
@@ -1126,6 +1054,23 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
         pending_acks_.push_back(std::move(on_complete));
         return AmsErrorHelper::success();
     }
+
+    AmsError execute_gcode(const std::string& gcode, helix::SharedCallback<void()> on_complete,
+                           helix::SharedCallback<void(const MoonrakerError&)> on_error,
+                           bool /*silent*/) override {
+        pending_reject_ = std::move(on_error);
+        return execute_gcode(gcode, std::move(on_complete));
+    }
+
+    /// Answer the last dispatched macro with an error of @p type.
+    void reject(MoonrakerErrorType type) {
+        REQUIRE(pending_reject_ != nullptr);
+        MoonrakerError err;
+        err.type = type;
+        err.message = "rejected";
+        pending_reject_(err);
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
     bool toolhead_homed() const override {
         return homed;
     }
@@ -1134,13 +1079,10 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
     /// The G28 a dispatch sends ahead of its payload fails.
     bool fail_g28 = false;
 
-    /// Whether an optimistic dispatch is still armed and awaiting resolution
-    /// -- mirrors ToolChangerTestAccess::has_pending_dispatch(). Reachable
-    /// directly here since AfcDispatchAckHelper is already a declared friend
-    /// of AmsBackendAfc.
+    /// A script of ours is still out.
     [[nodiscard]] bool has_pending_dispatch() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return AfcTestAccess::pending_dispatch_action(*this).has_value();
+        return job_.running();
     }
 
     [[nodiscard]] std::string operation_detail() const {
@@ -1174,7 +1116,7 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
 
     void age_action(std::chrono::seconds elapsed) {
         std::lock_guard<std::mutex> lock(mutex_);
-        AfcTestAccess::action_start_time(*this) = std::chrono::steady_clock::now() - elapsed;
+        AmsJobTestAccess::since(job_) = std::chrono::steady_clock::now() - elapsed;
     }
 
     void mark_filament_loaded(bool loaded) {
@@ -1188,7 +1130,7 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
 
     [[nodiscard]] bool latched() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return AfcTestAccess::timed_out_state(*this).has_value();
+        return job_.stuck();
     }
 
     [[nodiscard]] const std::vector<std::string>& sent() const {
@@ -1205,6 +1147,7 @@ class AfcDispatchAckHelper : public AmsBackendAfc {
   private:
     std::vector<std::string> sent_;
     std::vector<helix::SharedCallback<void()>> pending_acks_;
+    helix::SharedCallback<void(const MoonrakerError&)> pending_reject_;
     std::vector<AmsAction> action_trace_;
 };
 } // namespace helix

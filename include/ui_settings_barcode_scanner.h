@@ -2,8 +2,11 @@
 
 #pragma once
 
+#include "ui_bt_device_list.h"
+#include "ui_dropdown_subjects.h"
+
 #include "async_lifetime_guard.h"
-#include "bt_discovery_run.h"
+#include "core/observer_factory.h"
 #include "core/static_panel_registry.h"
 #include "core/subject.h"
 #include "input_device_scanner.h"
@@ -82,6 +85,9 @@ class BarcodeScannerSettingsOverlay : public OverlayBase {
     void handle_device_selected(const std::string& vendor_product, const std::string& device_name,
                                 const std::string& bt_mac);
     void handle_keymap_changed(int dropdown_index);
+    /// Publishes the camera dropdown's list and selection from the webcam list.
+    void publish_scan_camera_choices();
+    void handle_scan_camera_changed(int dropdown_index);
 
     // Bluetooth
     void start_bt_discovery();
@@ -99,30 +105,25 @@ class BarcodeScannerSettingsOverlay : public OverlayBase {
     helix::Subject bt_available_subject_{};
     helix::Subject bt_discovering_subject_{};
     helix::Subject keymap_index_subject_{};
+    helix::Subject scan_camera_options_subject_{};
+    helix::Subject scan_camera_selected_subject_{};
+    helix::ui::SizedOptions scan_camera_options_buf_;
+    ObserverGuard webcam_list_observer_;
     helix::Subject current_device_label_subject_{};
     char current_device_label_buf_[128]{};
 
     // Widget references (set in on_activate)
     lv_obj_t* usb_list_ = nullptr;
-    std::vector<DeviceRow> device_rows_; ///< One per row in usb_list_, in order
+    std::vector<DeviceRow> device_rows_;         ///< One per row in usb_list_, in order
+    std::vector<std::string> scan_camera_names_; ///< dropdown index - 1 -> webcam name; 0 is Auto
     lv_obj_t* bt_dropdown_ = nullptr;
     lv_obj_t* btn_bt_pair_ = nullptr;
     lv_obj_t* btn_bt_forget_ = nullptr;
 
     // BT state
-    struct BtDeviceInfo {
-        std::string mac;
-        std::string name;
-        std::string vendor_product;
-        bool paired = false;
-        bool is_ble = false;
-    };
-
     std::shared_ptr<helix::bluetooth::SharedContext> bt_ctx_ =
         std::make_shared<helix::bluetooth::SharedContext>();
-    helix::bluetooth::DiscoveryRun bt_discovery_;
-    std::vector<BtDeviceInfo> bt_devices_;
-    bool bt_discovering_ = false;
+    helix::bluetooth::DeviceList bt_; ///< scanners only
 };
 
 inline BarcodeScannerSettingsOverlay& get_barcode_scanner_settings_overlay() {

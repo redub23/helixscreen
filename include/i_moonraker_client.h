@@ -37,6 +37,10 @@ using SubscriptionId = uint64_t;
 /** @brief Invalid subscription ID constant */
 inline constexpr SubscriptionId kInvalidSubscriptionId = 0;
 
+/// One received notification, shared read-only between everything that reads it later or on
+/// another thread. The last holder frees it, on whichever thread that is.
+using NotificationPtr = std::shared_ptr<const json>;
+
 /**
  * @brief Marker key stamped onto a synthetic notify_status_update built from a
  *        status snapshot that was captured earlier and is being replayed.
@@ -184,6 +188,10 @@ class IMoonrakerClient {
     ///        clear_discovery_cache(), so a reconnect honors it.
     virtual void set_non_tool_extruders(std::vector<std::string> names) = 0;
 
+    /// @brief A discovery has finished on the current connection: hardware, names and the
+    ///        first status are known. Any thread.
+    [[nodiscard]] virtual bool discovery_completed() const = 0;
+
     /// @brief Set callback for hardware discovery (early phase, before full subscription)
     virtual void
     set_on_hardware_discovered(std::function<void(const helix::PrinterDiscovery&)> cb) = 0;
@@ -198,6 +206,12 @@ class IMoonrakerClient {
 
     /// @brief Register callback for status update notifications
     virtual SubscriptionId register_notify_update(helix::SharedCallback<void(const json&)> cb) = 0;
+
+    /// @brief register_notify_update() for a consumer that keeps the frame, to read it on the
+    /// main thread: it holds the shared notification instead of copying it. Same
+    /// subscription IDs, order and unsubscribe_notify_update().
+    virtual SubscriptionId
+    register_notify_frame(helix::SharedCallback<void(const NotificationPtr&)> cb) = 0;
 
     /// @brief Unsubscribe from status update notifications
     virtual bool unsubscribe_notify_update(SubscriptionId id) = 0;

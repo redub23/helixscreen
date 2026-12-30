@@ -28,6 +28,7 @@
 #include "app_globals.h"
 #include "bed_mesh_state.h"
 #include "bed_occupancy_state.h"
+#include "camera_fullscreen.h"
 #include "cjk_font_manager.h"
 #include "cli_args.h"
 #include "config.h"
@@ -45,6 +46,7 @@
 #include "helix_version.h"
 #include "job_queue_state.h"
 #include "json_utils.h"
+#include "lane_pa_applier.h"
 #include "led/led_auto_state.h"
 #include "led/led_controller.h"
 #include "light_button_config.h"
@@ -56,6 +58,7 @@
 #include "moonraker_client.h"
 #include "moonraker_manager.h"
 #include "moonraker_performance_source.h"
+#include "owed_cleanup.h"
 #include "page_scroll_auto_inject.h"
 #include "panel_factory.h"
 #include "performance_state.h"
@@ -82,6 +85,7 @@
 #include "system/update_checker.h"
 #include "temperature_history_manager.h"
 #include "timelapse_state.h"
+#include "tune_change_log.h"
 #include "ui/ui_widget_helpers.h"
 #include "upgrade_banner.h"
 #include "xml_registration.h"
@@ -700,6 +704,9 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
 
     // Deactivate overlays and clear navigation registries
     helix::nav::shutdown();
+#if HELIX_HAS_CAMERA
+    helix::CameraFullscreen::close();
+#endif
 
     // Detach page-scroll-buttons controllers (gutters + observers) while panel widgets are
     // still alive, before m_panels.reset() / destroy_all() tear down the containers they
@@ -720,6 +727,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         // and the sequencer thread must be stopped first (#714).
         SoundManager::instance().shutdown();
         PostOpCooldownManager::instance().shutdown(); // cancel pending cooldown timers
+        helix::OwedCleanup::instance().shutdown();
     }
 
     // Unload plugins before destroying what they depend on: plugin closers remove
@@ -764,6 +772,10 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         UpdateChecker::instance().detach(*m_moonraker->client());
         helix::settings::get_about_settings_overlay().detach_print_hours(*m_moonraker->client());
         helix::spoolman_sync::detach(*m_moonraker->client());
+    }
+    helix::lane_pa::applier().detach();
+    if (auto* changes = helix::lazy_global_if_exists<helix::tune::ChangeTracker>()) {
+        changes->detach();
     }
 
     // Unsubscribe bed mesh, power device and sensor state

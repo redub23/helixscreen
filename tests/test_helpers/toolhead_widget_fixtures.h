@@ -36,15 +36,13 @@
 #include "test_helpers/tool_topologies.h"
 #include "test_helpers/u1_wire.h"
 #include "tool_state.h"
-#include "toolhead_preset_config_modal.h"
+#include "toolhead_preset_overlay.h"
 
-#include <algorithm>
 #include <array>
 #include <memory>
 #include <optional>
 
 #include "../catch_amalgamated.hpp"
-#include "hv/json.hpp"
 
 using namespace helix;
 using helix::test::Box;

@@ -241,7 +241,7 @@ def nonShippableConfig = [
 // Deliberately narrow: every entry here has zero references from src/ or
 // include/. helixscreen.env, helixscreen.init and helixscreen-update.service
 // are NOT listed — they are named from translation units that Android does
-// compile (config.cpp, log_collector.cpp, update_checker.cpp), so dropping them
+// compile (config.cpp, log_collector.cpp, update_checker_install.cpp), so dropping them
 // would be a behaviour change rather than a packaging one.
 def hostOnlyConfig = [
     'helixscreen.service',              // systemd unit
@@ -261,10 +261,11 @@ def hostOnlyConfig = [
 // the same two out (RELEASE_ASSETS_EXCLUDE in mk/cross.mk).
 def mockOnlyAssets = ['test_gcodes', 'test_timelapse']
 
-// Font sources compiled into libmain.so (FONT_SOURCES in app/jni/CMakeLists.txt).
-// The app reads only the binary faces under fonts/cjk/ at runtime (CjkFontManager),
-// so the C arrays would be dead weight in the APK and in app storage.
-def compiledFontSources = 'fonts/*.c'
+// Assets the app never loads on any platform: compiled font sources, artwork sources,
+// test fixtures. Globs relative to assets/, in Gradle's own syntax.
+def platformsJson = file('../../assets/config/platforms.json')
+def unshippedAssets = new groovy.json.JsonSlurper().parse(platformsJson)
+    .unshipped_assets.keySet().findAll { it != '_comment' }
 
 // The app loads the compact translation packs (<lang>.hxtr) that
 // genTranslationPacks writes beside the XML, never the XML itself
@@ -281,7 +282,7 @@ def nonShippableConfigPatterns = nonShippableConfig.collect {
 // Destinations resolved at configuration time so the task actions below never
 // reach back through `project`.
 def stagedAssetRoot = file('src/main/assets')
-def stagedAssetDirs = ['ui_xml', 'assets', 'config'].collect { new File(stagedAssetRoot, it) }
+def stagedAssetDirs = ['ui_xml', 'assets', 'config', 'licenses'].collect { new File(stagedAssetRoot, it) }
 def stagedConfigDir = new File(stagedAssetRoot, 'config')
 
 // Copy project assets into APK assets directory, preserving directory structure.
@@ -305,7 +306,18 @@ task genTranslationPacks(type: Exec) {
         'write', translationsDir.absolutePath
 }
 
-task copyAssets(type: Copy, dependsOn: genTranslationPacks) {
+// The third-party notices the APK carries in assets/licenses/, built from
+// COPYRIGHT by the script every package shares.
+def noticesFile = layout.buildDirectory.file('licenses/THIRD-PARTY-NOTICES.txt').get().asFile
+task genThirdPartyNotices(type: Exec) {
+    outputs.file(noticesFile)
+    outputs.upToDateWhen { false }
+    doFirst { noticesFile.parentFile.mkdirs() }
+    commandLine 'python3', file('../../scripts/third_party_notices.py').absolutePath,
+        'write', noticesFile.absolutePath
+}
+
+task copyAssets(type: Copy, dependsOn: [genTranslationPacks, genThirdPartyNotices]) {
     doFirst {
         stagedAssetDirs.each { it.deleteDir() }
     }
@@ -316,12 +328,15 @@ task copyAssets(type: Copy, dependsOn: genTranslationPacks) {
     from('../../assets') {
         into 'assets'
         exclude mockOnlyAssets + mockOnlyAssets.collect { "${it}/**" }
-        exclude compiledFontSources
+        exclude unshippedAssets
     }
     from('../../config') {
         into 'config'
         exclude nonShippableConfig
         exclude hostOnlyConfig
+    }
+    from(files('../../LICENSE', '../../LICENSE-EXCEPTIONS.md', '../../COPYRIGHT', noticesFile)) {
+        into 'licenses'
     }
     into 'src/main/assets'
 }

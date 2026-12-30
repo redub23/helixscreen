@@ -31,7 +31,10 @@ struct MockWiFiNetwork {
 
     MockWiFiNetwork(const std::string& ssid, int strength, bool secured,
                     const std::string& security, const std::string& pass = "", int freq_mhz = 0)
-        : network(ssid, strength, secured, security, freq_mhz), password(pass) {}
+        : network(ssid, strength, secured, security, freq_mhz), password(pass) {
+        // The simulated WPA3 networks offer no WPA2 transition.
+        network.wpa3_only = security == "WPA3";
+    }
 };
 
 /**
@@ -132,23 +135,6 @@ class WifiBackendMock : public WifiBackend {
         resolved_interface_ = std::move(iface);
     }
 
-    /// Test helper — makes join_displaces_wired_link() answer true, mirroring
-    /// a single-transport daemon holding the link on Ethernet so the
-    /// manager's advisory can be tested without a netd daemon.
-    void set_join_displaces_wired_link_for_test(bool displaces) {
-        join_displaces_wired_link_ = displaces;
-    }
-
-    bool join_displaces_wired_link() override {
-        return join_displaces_wired_link_;
-    }
-
-    /// Test hook run just before clear_connection() takes the status lock, so a
-    /// test can land a connect on another network at that point.
-    void set_before_connection_clear_for_test(std::function<void()> hook) {
-        before_connection_clear_for_test_ = std::move(hook);
-    }
-
     /// Test helpers for callers that must never block on a status read: the
     /// threads get_status() ran on since the last clear, and a gate that makes
     /// the next get_status() take its answer, then wait for release.
@@ -171,7 +157,6 @@ class WifiBackendMock : public WifiBackend {
     void set_connected_state_locked(bool connected, const std::string& ssid, const std::string& ip,
                                     int signal);
 
-    std::function<void()> before_connection_clear_for_test_;
     bool running_;
     /// Guards the connection: get_status() reads it on workers and the control
     /// lane reads it through clear_connection(), while the radio toggle, a connect
@@ -191,7 +176,6 @@ class WifiBackendMock : public WifiBackend {
     /// The radio toggle reaches the backend from its caller's thread and from a
     /// control-lane operation, so the flag is atomic rather than under status_mutex_.
     std::atomic<bool> radio_enabled_{true};
-    bool join_displaces_wired_link_{false};
     std::optional<helix::wifi::WifiInterface> resolved_interface_;
     mutable std::mutex country_mutex_; ///< get/set_country() run on the control lane
     std::string country_;

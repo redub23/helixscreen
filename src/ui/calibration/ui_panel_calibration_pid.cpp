@@ -15,6 +15,7 @@
 #include "ams_state.h"
 #include "app_globals.h"
 #include "calibration_catalog_inputs.h"
+#include "calibration_config_results.h"
 #include "calibration_history_store.h"
 #include "calibration_run_steps.h"
 #include "config.h"
@@ -26,6 +27,7 @@
 #include "core/timer_guard.h"
 #include "filament_database.h"
 #include "i_moonraker_api.h"
+#include "json_utils.h"
 #include "klippy_state.h"
 #include "locale_formats.h"
 #include "observe_language.h"
@@ -162,6 +164,9 @@ void PIDCalibrationPanel::init_subjects() {
     UI_MANAGED_SUBJECT_STRING(subj_bed_note_, buf_bed_note_, "", "pid_bed_note", subjects_);
     UI_MANAGED_SUBJECT_INT(subj_nozzle_note_warn_, 0, "pid_nozzle_note_warn", subjects_);
     UI_MANAGED_SUBJECT_INT(subj_bed_note_warn_, 0, "pid_bed_note_warn", subjects_);
+    UI_MANAGED_SUBJECT_INT(subj_nozzle_locked_, 0, "pid_nozzle_locked", subjects_);
+    UI_MANAGED_SUBJECT_INT(subj_bed_locked_, 0, "pid_bed_locked", subjects_);
+    UI_MANAGED_SUBJECT_INT(subj_selected_locked_, 0, "pid_selected_locked", subjects_);
     static constexpr const char* kPresetDegNames[4] = {"pid_preset_deg_0", "pid_preset_deg_1",
                                                        "pid_preset_deg_2", "pid_preset_deg_3"};
     for (size_t i = 0; i < subj_preset_deg_.size(); ++i) {
@@ -896,6 +901,7 @@ void PIDCalibrationPanel::send_save_config() {
         api_, "Saving config... Klipper will restart.",
         [this]() {
             if (state_ == State::SAVING) {
+                record_kept_result();
                 set_state(State::COMPLETE);
             }
         },
@@ -907,6 +913,68 @@ void PIDCalibrationPanel::send_save_config() {
                 set_state(State::COMPLETE);
             }
         });
+}
+
+namespace {
+
+/// What a heater's stored result reads as: "Nozzle Kp 22.9 ..." or "Bed MPC".
+std::string heater_summary(const std::string& heater, const nlohmann::json& body) {
+    const std::string label = heater == "heater_bed" ? lv_tr("Bed") : lv_tr("Nozzle");
+    if (helix::json_util::safe_string(body, "control", "pid") == "mpc") {
+        return fmt::format("{} MPC", label);
+    }
+    if (!body.contains("kp")) {
+        return label;
+    }
+    return fmt::format("{} {}", label,
+                       helix::calibration::format_pid(helix::json_util::safe_double(body, "kp"),
+                                                      helix::json_util::safe_double(body, "ki"),
+                                                      helix::json_util::safe_double(body, "kd")));
+}
+
+} // namespace
+
+void PIDCalibrationPanel::record_kept_result() {
+    if (!api_ || run_heater_.empty()) {
+        return;
+    }
+    // The heaters tune one at a time: each keeps what the other recorded, with its own date.
+    auto& history = helix::calibration::CalibrationHistory::instance();
+    nlohmann::json values = nlohmann::json::object();
+    if (const auto* last = history.entry("heaters")) {
+        values = last->values;
+        // A record from before heaters kept their own dates (the guided run's, or an older
+        // save) carries one date for all of them: it is each heater's until replaced.
+        for (auto& [name, body] : values.items()) {
+            if (!body.is_object()) {
+                continue;
+            }
+            if (!body.contains("date")) {
+                body["date"] = last->date;
+            }
+            if (!body.contains("summary")) {
+                body["summary"] = heater_summary(name, body);
+            }
+        }
+    }
+    const bool mpc = selected_method_ == CalibMethod::MPC;
+    nlohmann::json heater = {{"control", mpc ? "mpc" : "pid"},
+                             {"date", helix::calibration::iso_date(std::time(nullptr))}};
+    if (!mpc) {
+        heater["kp"] = result_kp_;
+        heater["ki"] = result_ki_;
+        heater["kd"] = result_kd_;
+    }
+    heater["summary"] = heater_summary(run_heater_, heater);
+    values[run_heater_] = std::move(heater);
+
+    std::string joined;
+    for (const auto& [name, body] : values.items()) {
+        if (body.is_object() && body.contains("summary")) {
+            joined += (joined.empty() ? "" : ", ") + helix::json_util::safe_string(body, "summary");
+        }
+    }
+    history.record(*api_, "heaters", joined, values);
 }
 
 void PIDCalibrationPanel::fetch_old_pid_values() {
@@ -975,6 +1043,7 @@ void PIDCalibrationPanel::on_active_tool_changed() {
         update_fan_slider(0);
     }
     update_fan_section_visibility();
+    update_heater_cards();
 }
 
 void PIDCalibrationPanel::handle_head_clicked(int head) {
@@ -989,6 +1058,7 @@ void PIDCalibrationPanel::handle_head_clicked(int head) {
     }
     update_fan_section_visibility();
     fetch_old_pid_values();
+    update_heater_cards();
 
     if (supports_mpc_) {
         // The new heater's control type is unread until the query answers
@@ -1062,7 +1132,7 @@ void PIDCalibrationPanel::handle_start_clicked() {
     spdlog::debug("[PIDCal] Start clicked (method={})",
                   selected_method_ == CalibMethod::MPC ? "MPC" : "PID");
     run_switched_control_ = false;
-    if (nozzle_heat_refused()) {
+    if (heater_locked(selected_heater_) || nozzle_heat_refused()) {
         return;
     }
     // The nozzle's move to MPC has its own confirm page; the rarer rewrites
@@ -1335,6 +1405,7 @@ void PIDCalibrationPanel::handle_result_keep() {
     }
     // Klipper keeps the staged result until a save or a restart; nothing to send.
     spdlog::info("[PIDCal] Result: Keep for Now");
+    record_kept_result();
     set_state(State::IDLE);
     helix::nav::go_back();
 }
@@ -2151,8 +2222,11 @@ void PIDCalibrationPanel::update_heater_cards() {
     const auto* last = helix::calibration::CalibrationHistory::instance().entry("heaters");
     auto last_tuned = [last](const std::string& heater) -> std::string {
         if (last && last->values.is_object() && last->values.contains(heater)) {
-            const auto date = helix::calibration::parse_iso_date(last->date);
-            return date ? helix::locale::format_localized_month_day(&*date) : last->date;
+            // A heater tuned since the entry was last written has its own date.
+            const auto& body = last->values[heater];
+            const std::string text = helix::json_util::safe_string(body, "date", last->date);
+            const auto date = helix::calibration::parse_iso_date(text);
+            return date ? helix::locale::format_localized_month_day(&*date) : text;
         }
         return lv_tr("never");
     };
@@ -2167,6 +2241,11 @@ void PIDCalibrationPanel::update_heater_cards() {
                            last_tuned(heater));
     };
     auto note = [&](Heater heater, helix::Subject& text, helix::Subject& warn) {
+        if (heater_locked(heater)) {
+            lv_subject_set_string(&text, lv_tr("The printer's firmware does not allow tuning it"));
+            lv_subject_set_int(&warn, 0);
+            return;
+        }
         const auto idx = static_cast<size_t>(heater);
         const CalibMethod target =
             selected_heater_ == heater
@@ -2195,6 +2274,14 @@ void PIDCalibrationPanel::update_heater_cards() {
     lv_subject_set_string(&subj_bed_today_, today(1, "heater_bed").c_str());
     note(Heater::EXTRUDER, subj_nozzle_note_, subj_nozzle_note_warn_);
     note(Heater::BED, subj_bed_note_, subj_bed_note_warn_);
+    lv_subject_set_int(&subj_nozzle_locked_, heater_locked(Heater::EXTRUDER) ? 1 : 0);
+    lv_subject_set_int(&subj_bed_locked_, heater_locked(Heater::BED) ? 1 : 0);
+    lv_subject_set_int(&subj_selected_locked_, heater_locked(selected_heater_) ? 1 : 0);
+}
+
+bool PIDCalibrationPanel::heater_locked(Heater heater) const {
+    return api_ && !api_->hardware().pid_calibrate_allowed(
+                       heater == Heater::BED ? "heater_bed" : nozzle_heater_name());
 }
 
 void PIDCalibrationPanel::update_badges() {

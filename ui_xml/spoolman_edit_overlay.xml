@@ -1,0 +1,174 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Slide-in panel for editing a spool (helix::ui::SpoolEditOverlay). Nothing is written until
+     Save; Back with edits asks first.
+     Layout: spool preview left, form right; the form drops below the preview on a narrow screen. -->
+<component>
+  <styles>
+    <!-- The scrollbar at the panel's very edge, in the right padding, clear of the fields. -->
+    <style name="form_scrollbar_edge" pad_right="0"/>
+    <!-- Landscape: the spool in a column beside the fields. Portrait: a row above them. -->
+    <style name="page_beside" layout="flex" flex_flow="row"/>
+    <style name="page_stacked" layout="flex" flex_flow="column"/>
+    <style name="spool_beside"
+           width="#left_column_width" height="content" layout="flex" flex_flow="column" flex_cross_place="center"/>
+    <style name="spool_stacked"
+           width="100%" height="content" layout="flex" flex_flow="row" flex_cross_place="center"
+           flex_track_place="center"/>
+    <style name="names_beside" width="100%" flex_cross_place="center" flex_track_place="center"/>
+    <style name="names_stacked" width="content"/>
+    <!-- A long color name wraps inside the column. -->
+    <style name="color_beside" width="100%"/>
+    <style name="color_stacked" width="content"/>
+    <style name="color_name_beside" width="0" flex_grow="1" text_align="center"/>
+    <style name="color_name_stacked" width="content"/>
+    <style name="fields_beside" width="0" height="100%" min_height="content" flex_grow="1"/>
+    <style name="fields_stacked" width="100%" height="0" min_height="content" flex_grow="1"/>
+  </styles>
+  <api>
+    <!-- SpoolEditOverlay's per-instance subjects. -->
+    <prop name="title_subject" type="string" default=""/>
+    <prop name="vendor_subject" type="string" default=""/>
+    <prop name="material_subject" type="string" default=""/>
+    <prop name="color_subject" type="string" default=""/>
+    <prop name="price_shown_subject" type="string" default=""/>
+    <prop name="labels_shown_subject" type="string" default=""/>
+    <prop name="dirty_subject" type="string" default=""/>
+  </api>
+  <consts>
+    <!-- Left column sized to fit spool preview + labels -->
+    <px name="left_column_width" value="120"/>
+    <px name="notes_height_max" value="220"/>
+    <!-- Notes textarea height: 2 visible lines + padding (tighter on small screens) -->
+    <px name="notes_height_small" value="44"/>
+    <px name="notes_height_medium" value="72"/>
+    <px name="notes_height_large" value="88"/>
+  </consts>
+  <view name="spoolman_edit_overlay"
+        extends="overlay_panel" title="Edit Spool" title_subject="$title_subject" z_offset_save_subject="">
+    <overlay_panel-overlay_content style_pad_left="#space_md"
+                                   style_pad_right="#space_md" style_pad_top="#space_xs" style_pad_bottom="0"
+                                   style_pad_gap="#space_lg" scrollable="true">
+      <bind_style_if_eq name="page_beside" subject="ui_is_portrait" ref_value="0"/>
+      <bind_style_if_eq name="page_stacked" subject="ui_is_portrait" ref_value="1"/>
+      <style name="form_scrollbar_edge" selector="scrollbar"/>
+      <!-- LEFT: Vendor name, spool canvas preview (centered), read-only info -->
+      <lv_obj name="spool_part" style_pad_all="0" style_pad_gap="#space_sm" scrollable="false">
+        <bind_style_if_eq name="spool_beside" subject="ui_is_portrait" ref_value="0"/>
+        <bind_style_if_eq name="spool_stacked" subject="ui_is_portrait" ref_value="1"/>
+        <spool_canvas name="spool_preview" size="#button_height_lg" color="#text_muted" fill_level="1.0"/>
+        <lv_obj name="spool_names" height="content" style_pad_all="0" flex_flow="column" scrollable="false">
+          <bind_style_if_eq name="names_beside" subject="ui_is_portrait" ref_value="0"/>
+          <bind_style_if_eq name="names_stacked" subject="ui_is_portrait" ref_value="1"/>
+          <text_small name="vendor_label" bind_text="$vendor_subject" style_text_color="#text_muted"/>
+          <text_body name="material_label" bind_text="$material_subject"/>
+        </lv_obj>
+        <lv_obj name="color_row"
+                height="content" style_pad_ver="#space_xxs" style_pad_hor="#space_sm" flex_flow="row"
+                style_flex_cross_place="center" style_pad_gap="#space_xs" scrollable="false" clickable="true"
+                style_radius="#border_radius" style_border_width="1" style_border_color="#text_subtle">
+          <bind_style_if_eq name="color_beside" subject="ui_is_portrait" ref_value="0"/>
+          <bind_style_if_eq name="color_stacked" subject="ui_is_portrait" ref_value="1"/>
+          <style name="styles.press_wash" selector="pressed"/>
+          <text_small name="color_label" bind_text="$color_subject" style_text_color="#text" clickable="false">
+            <bind_style_if_eq name="color_name_beside" subject="ui_is_portrait" ref_value="0"/>
+            <bind_style_if_eq name="color_name_stacked" subject="ui_is_portrait" ref_value="1"/>
+          </text_small>
+          <icon src="palette" size="xs" variant="secondary" clickable="false"/>
+          <event_cb trigger="clicked" callback="spoolman_edit_color_clicked_cb"/>
+        </lv_obj>
+        <!-- Print Label (visible only when label printer configured; starts hidden
+             so it stays hidden wherever the binding cannot resolve) -->
+        <lv_obj name="row_print_label"
+                width="100%" height="content" flex_flow="row" style_flex_main_place="center" style_pad_all="0"
+                scrollable="false" hidden="true">
+          <bind_flag_if_eq subject="$labels_shown_subject" flag="hidden" ref_value="0"/>
+          <ui_button name="btn_print_label"
+                     width="100%" height="#button_height_sm" text="Print Label" icon="printer" variant="secondary">
+            <bind_flag_if_eq subject="label_printer_configured" flag="hidden" ref_value="0"/>
+            <event_cb trigger="clicked" callback="spoolman_edit_print_label_cb"/>
+          </ui_button>
+        </lv_obj>
+      </lv_obj>
+      <!-- The fields; Notes takes the height the others leave. -->
+      <lv_obj name="spool_fields" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm" scrollable="false">
+        <bind_style_if_eq name="fields_beside" subject="ui_is_portrait" ref_value="0"/>
+        <bind_style_if_eq name="fields_stacked" subject="ui_is_portrait" ref_value="1"/>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md"
+                style_flex_cross_place="end" scrollable="false">
+          <lv_obj width="0"
+                  height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
+                  scrollable="false">
+            <text_body width="100%" text="Remaining (g)" long_mode="dots"/>
+            <text_input name="field_remaining"
+                        width="100%" height="#input_height" keyboard_hint="numeric" placeholder="1000" max_length="8">
+              <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+            </text_input>
+          </lv_obj>
+          <lv_obj width="0"
+                  height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
+                  scrollable="false">
+            <text_body width="100%" text="Spool wt (g)" long_mode="dots"/>
+            <text_input name="field_spool_weight"
+                        width="100%" height="#input_height" keyboard_hint="numeric" placeholder="0" max_length="8">
+              <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+            </text_input>
+          </lv_obj>
+          <lv_obj name="field_price_column"
+                  width="0" height="content" flex_grow="1" style_pad_all="0" flex_flow="column"
+                  style_pad_gap="#space_xxs" scrollable="false">
+            <bind_flag_if_eq subject="$price_shown_subject" flag="hidden" ref_value="0"/>
+            <text_body width="100%" text="Price" long_mode="dots"/>
+            <text_input name="field_price"
+                        width="100%" height="#input_height" keyboard_hint="numeric" placeholder="" max_length="10">
+              <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+            </text_input>
+          </lv_obj>
+        </lv_obj>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md"
+                style_flex_cross_place="end" scrollable="false">
+          <lv_obj width="0"
+                  height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
+                  scrollable="false">
+            <text_body width="100%" text="Location" long_mode="dots"/>
+            <text_input name="field_location"
+                        width="100%" height="#input_height" placeholder="Shelf A" placeholder_tag="Shelf A"
+                        max_length="64">
+              <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+            </text_input>
+          </lv_obj>
+          <lv_obj width="0"
+                  height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
+                  scrollable="false">
+            <text_body width="100%" text="Lot/Batch Nr" long_mode="dots"/>
+            <text_input name="field_lot_nr" width="100%" height="#input_height" placeholder="" max_length="32">
+              <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+            </text_input>
+          </lv_obj>
+        </lv_obj>
+        <lv_obj width="100%"
+                height="0" flex_grow="1" style_min_height="#notes_height" style_max_height="#notes_height_max"
+                style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
+          <text_body text="Notes"/>
+          <text_input name="field_comment"
+                      width="100%" height="0" flex_grow="1" placeholder="" max_length="256" multiline="true"
+                      scrollbar_mode="active">
+            <event_cb trigger="value_changed" callback="spoolman_edit_field_changed_cb"/>
+          </text_input>
+        </lv_obj>
+      </lv_obj>
+    </overlay_panel-overlay_content>
+    <overlay_panel-footer_actions>
+      <page_action name="btn_spool_reset"
+                   text="Reset" variant="secondary" solid="false" callback="spoolman_edit_reset_cb">
+        <bind_state_if_eq subject="$dirty_subject" state="disabled" ref_value="0"/>
+      </page_action>
+      <page_action name="btn_spool_save" text="Save" callback="spoolman_edit_save_cb">
+        <bind_state_if_eq subject="$dirty_subject" state="disabled" ref_value="0"/>
+      </page_action>
+    </overlay_panel-footer_actions>
+  </view>
+</component>

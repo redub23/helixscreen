@@ -97,8 +97,8 @@ instead.
 | Host | Shape | Palette, strip | Commits |
 |------|-------|----------------|---------|
 | Slot editor (`AmsEditOverlay`) | `ColorPickerPage`, an overlay page: back arrow, readout and switch in the header, the picker filling the body | Filament, filament recents led by the printer's lane colors | The page edits the editor's draft live and shows a header **Confirm** (`ColorPickerConfig::confirm`): Confirm saves the pick at once, Back drops it |
-| LED control (`ui_led_control_overlay.cpp`) | `ColorPickerModal`: Cancel, readout, switch and Done over the body | Led, LED recents | Done (`set_remember_on_done(true)`) |
-| Spoolman edit modal, spool wizard | `ColorPickerModal` | Filament, filament recents | The host's save, or the wizard's new filament |
+| LED control (`ui_led_control_overlay.cpp`) | `ColorPickerPanel`: the color page with Confirm; Back puts the previewed color back | Led, LED recents | Confirm (`set_remember_on_confirm(true)`) |
+| Spool editor, new filament panel, toolhead and unit colors | `ColorPickerPanel` | Filament, filament recents | The host's save, or the wizard's new filament |
 | Theme editor (`ThemeEditorOverlay`) | Inline beside (or, at micro, below) the role bars, `compact_strip` | Theme, `Custom` strip of the theme's own colors | The header's Save |
 
 | Part | What it is |
@@ -152,7 +152,7 @@ contiguous grid.
 
 The shared token ladders (`swatch_grid_*` for rows of small swatches such as the wizard's
 catalog rows, and the LED preset rows' `led_swatch_*`) hold a 44px pitch and the abutting gap
-at every size class, and `tests/unit/test_color_swatch_grid.cpp` checks them per class. A row
+at every size class, and `tests/unit/test_color_picker.cpp` checks them per class. A row
 that needs more room widens its container, never shrinks the target. A host that places its
 own row of `color_swatch`es pads its container by the reach, so the outer swatches are
 hit-testable: LVGL only hit-tests a child inside its parent's box.

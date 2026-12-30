@@ -65,6 +65,12 @@ constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
      Tier::OnRequest, 10, false, true, true, false, kPrereqBedClear | kPrereqAccelerometer},
     {StepKind::TipForming, "tip_forming", TR_NOOP("Tip forming"), Tier::OnRequest, 10,
      true, false, true, true, kPrereqNone},
+    {StepKind::RotationDistance, "rotation_distance", TR_NOOP("Rotation distance"),
+     Tier::OnRequest, 10, true, false, false, true, kPrereqNone},
+    {StepKind::SkewRing, "skew_ring", TR_NOOP("Skew and shrinkage"), Tier::Optional, 90,
+     true, false, true, true, kPrereqBedClear | kPrereqBuildPlate | kPrereqFilamentLoaded},
+    {StepKind::TestCube, "test_cube", TR_NOOP("Test cube"), Tier::OnRequest, 15,
+     true, false, true, false, kPrereqBedClear | kPrereqBuildPlate | kPrereqFilamentLoaded},
 }};
 // clang-format on
 
@@ -86,26 +92,31 @@ const std::array<StepRow, kStepCount>& steps_table() {
     return rows;
 }
 
+bool offers_routine(const CatalogInputs& in, std::string_view id) {
+    return std::find(in.routines.begin(), in.routines.end(), id) != in.routines.end();
+}
+
 /// Mirrors the Calibration rows' capability conditions.
 bool applies(const StepRow& row, const CatalogInputs& in) {
     switch (row.kind) {
     case StepKind::Firmware:
-        return std::find(in.routines.begin(), in.routines.end(), row.id) != in.routines.end();
+        return offers_routine(in, row.id);
     case StepKind::ZOffset:
         // A probe, or a Z endstop whose Z_ENDSTOP_CALIBRATE the strategy resolver chose.
         return (in.has_probe || in.z_strategy == ZOffsetCalibrationStrategy::ENDSTOP) &&
-               !(in.z_offset_reapplied_per_head &&
-                 in.z_strategy == ZOffsetCalibrationStrategy::FIRMWARE_MANAGED) &&
-               !in.probe_sets_nozzle_height &&
+               !in.z_offset_cal_refused && !in.probe_sets_nozzle_height &&
+               !in.z_offset_console_only &&
                !(in.has_tool_offset_cal && in.hide_manual_z_calibration);
     case StepKind::Heaters:
+        return in.nozzle_tunable || (in.has_heated_bed && in.bed_tunable);
     case StepKind::PressureAdvanceTuning:
     case StepKind::FirstLayerCoach:
         return true;
     case StepKind::BedMesh:
         return in.has_bed_mesh;
     case StepKind::InputShaper:
-        return in.has_accelerometer;
+        return in.has_accelerometer &&
+               (!in.firmware_measures_shapers || offers_routine(in, row.id));
     case StepKind::PressureAdvance:
         return in.has_pa_cal;
     case StepKind::BeltCompare:
@@ -120,6 +131,12 @@ bool applies(const StepRow& row, const CatalogInputs& in) {
         return in.supports_ripple_check;
     case StepKind::TipForming:
         return in.has_tip_forming_tuning;
+    case StepKind::RotationDistance:
+        return in.has_extruder_drive;
+    case StepKind::SkewRing:
+        return in.skew_ring_fits;
+    case StepKind::TestCube:
+        return in.test_cube_fits;
     }
     return false;
 }
@@ -131,12 +148,17 @@ bool z_offset_is_paper_test(const CatalogInputs& in) {
 }
 
 bool heaters_all_tuned(const CatalogInputs& in) {
-    return in.nozzle_tuned && (!in.has_heated_bed || in.bed_tuned);
+    return (in.nozzle_tuned || !in.nozzle_tunable) &&
+           (!in.has_heated_bed || !in.bed_tunable || in.bed_tuned);
 }
 
 BedTuning heaters_bed_tuning(const CatalogInputs& in) {
-    if (!in.has_heated_bed) {
+    if (!in.has_heated_bed || !in.bed_tunable) {
         return BedTuning::None;
+    }
+    // With the nozzle locked, the bed is all the step has to tune.
+    if (!in.nozzle_tunable) {
+        return BedTuning::Required;
     }
     return in.bed_tuned ? BedTuning::Optional : BedTuning::Required;
 }
@@ -202,6 +224,10 @@ std::vector<StepInfo> applicable_steps(const CatalogInputs& in) {
         }
         StepInfo s;
         s.kind = row.kind;
+        if (row.kind == StepKind::InputShaper && in.firmware_measures_shapers) {
+            // The same step on the routine screen, which a guided run leaves out.
+            s.kind = StepKind::Firmware;
+        }
         s.id = row.id;
         s.name = row.name;
         s.tier = row.default_tier;
@@ -231,6 +257,10 @@ std::vector<StepInfo> applicable_steps(const CatalogInputs& in) {
             s.minutes = t.total_minutes();
             s.hands_minutes = t.hands_minutes;
         }
+        if (row.kind == StepKind::SkewRing) {
+            // The ring prints on its own; the owner starts it and measures it.
+            s.hands_minutes = 10;
+        }
         if (row.kind == StepKind::ZOffset && z_offset_is_paper_test(in)) {
             s.needs_hands = true;
             s.prereqs |= kPrereqPaper;
@@ -251,6 +281,17 @@ std::vector<StepInfo> applicable_steps(const CatalogInputs& in) {
         out.push_back(s);
     }
     return out;
+}
+
+PaEntry pressure_advance_entry(const std::vector<StepInfo>& steps) {
+    const auto has = [&](StepKind kind) {
+        return std::any_of(steps.begin(), steps.end(),
+                           [&](const StepInfo& s) { return s.kind == kind; });
+    };
+    if (has(StepKind::PressureAdvance)) {
+        return PaEntry::Measured;
+    }
+    return has(StepKind::PressureAdvanceTuning) ? PaEntry::PrintedTest : PaEntry::None;
 }
 
 PrereqSet prerequisites_for(const std::vector<StepInfo>& steps) {

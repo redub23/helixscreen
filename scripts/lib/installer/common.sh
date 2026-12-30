@@ -10,6 +10,22 @@
 [ -n "${_HELIX_COMMON_SOURCED:-}" ] && return 0
 _HELIX_COMMON_SOURCED=1
 
+# Whether this is a Centauri Carbon 2, from its device tree. One cc1 package serves
+# both Centauri Carbons. HELIX_DT_MODEL redirects the probe in tests.
+is_centauri_carbon_2() {
+    grep -q "Centauri Carbon 2" "${HELIX_DT_MODEL:-/proc/device-tree/model}" 2>/dev/null
+}
+
+# The name to print for a platform key: cc2 for the Centauri Carbon 2, whose package
+# and platform key stay cc1. Messages only, never a file name or a comparison.
+platform_label() {
+    if [ "$1" = cc1 ] && is_centauri_carbon_2; then
+        echo "cc2"
+    else
+        echo "$1"
+    fi
+}
+
 # Default configuration (can be overridden before sourcing)
 : "${GITHUB_REPO:=prestonbrown/helixscreen}"
 : "${INSTALL_DIR:=/opt/helixscreen}"
@@ -135,7 +151,7 @@ image_ships_helixscreen_units() {
 # Returns true when install.sh was spawned by helix-screen's in-app update.
 # Used by multiple modules (service.sh, competing_uis.sh) to skip operations
 # that are unnecessary or destructive during self-update.
-# Set by update_checker.cpp before execv().
+# Set by update_checker_install.cpp before execv().
 _is_self_update() {
     [ "${HELIX_SELF_UPDATE:-}" = "1" ]
 }
@@ -1040,7 +1056,7 @@ tmp_dir_is_ours() {
 }
 
 # Accept only scratch directories the installer created, or the staging dir the
-# in-app updater hands over via TMP_DIR (update_checker.cpp kStagingName).
+# in-app updater hands over via TMP_DIR (update_checker_install.cpp kStagingName).
 # Mod-owned refusal is NOT here: common.sh is the bundle's first module and
 # must not call into later ones, so that guard rides detect_tmp_dir's user
 # override branch in platform.sh.

@@ -21,7 +21,7 @@ Tap anywhere else on the widget to open the [Job Queue Manager](#job-queue-manag
 
 ## Job Queue Manager
 
-Tap the **Job Queue** widget to open the queue manager, a full-screen modal for managing your print queue.
+Tap the **Job Queue** widget to open the queue manager, a full-screen page for managing your print queue.
 
 ### Queue State
 
@@ -30,7 +30,7 @@ At the top, you'll see the current queue state:
 - **Queue: Ready** - the queue is active. It starts jobs in order by itself only if Moonraker's `automatic_transition` is enabled in `moonraker.conf`; otherwise you start each one (see [Printing - Queueing a Print](printing.md#queueing-a-print))
 - **Queue: Paused** - the queue is paused; queued jobs won't start automatically
 
-Tap the **Start** or **Pause** button to toggle the queue state.
+Tap **Pause Queue** or **Start Queue** at the bottom to change it. This holds or releases the queue; it does not start a job.
 
 ### Job List
 
@@ -47,9 +47,9 @@ Jobs queued from HelixScreen's file view carry their saved options; jobs queued 
 
 **Delete a job:** Tap the **trash icon** on the right side of any job row. The job is immediately removed from the queue.
 
-**Close:** Tap the **X** button in the top-right corner to close the modal.
+**Close:** Tap the **back arrow** in the top-left corner to return to Home.
 
-![Job Queue modal, queue state, Start button, job list](../../images/user/home-job-queue.png)
+![Job Queue page: queue state, job list, Pause Queue button](../../images/user/home-job-queue.png)
 
 ### Sync with Other Interfaces
 
@@ -59,7 +59,7 @@ The job queue is managed by Moonraker, so jobs added from Mainsail, Fluidd, or t
 
 ## Speed / Flow Widget
 
-The Speed / Flow widget shows the speed and flow overrides you set in the [Print Tune overlay](printing.md#print-tune-overlay), so you can see at a glance whether a print is running faster or slower than sliced. A reading turns the warning color whenever it is not 100%.
+The Speed / Flow widget shows the speed and flow overrides you set in the [Print Tune overlay](printing.md#print-tune-overlay), so you can see at a glance whether a print is running faster or slower than sliced. A reading is highlighted whenever it is not 100%.
 
 ![Speed / Flow at 2x2 during a print: both overrides, the live readings and the step buttons](../../images/user/home-widget-speed-flow.png)
 
@@ -73,7 +73,7 @@ The Speed / Flow widget shows the speed and flow overrides you set in the [Print
 
 If you chose mm/s in the Print Tune overlay, the live readings take the percentages' place on the sizes below 1x1, where there is room for only one number.
 
-**Tap** anywhere except the buttons to open the Print Tune overlay. **Long-press** a value on the largest size to set it back to 100%. The buttons and the long press only work while a print is running.
+**Tap** anywhere except the buttons to open the Print Tune overlay. **Long-press** a value on the largest size to set it back to what the print was using before you changed it. The buttons and the long press only work while a print is running.
 
 ---
 
@@ -92,12 +92,12 @@ The Z-Offset widget shows the live Z-offset, the same number as the Z-Offset row
 | 2x2 and larger | A large offset beside the same ruler, a row of up and down arrows with a step button between them, and a full-width **Save** button. On a tool changer the active tool's name appears too |
 
 - The **arrow buttons** raise or lower the offset by the chosen step. The **step button** between them cycles 0.05, 0.025, 0.01 and 0.005 mm, and the Print Tune overlay uses the same remembered step. On the 2x1 and larger tiles the ruler zooms to the step you pick, here or in Print Tune, so a finer step shows a finer scale.
-- The caption reads "mm Z-offset" until you change it. After that it shows how far you have moved since the last save, for example "+0.020 unsaved", and the number turns the warning color.
+- The caption reads "mm Z-offset" until you change it. After that it shows how far you have moved since the last save, for example "+0.020 unsaved", and the number is highlighted.
 - **Save** writes the offset to your printer's config. Klipper restarts when it does, and you are asked to confirm first. It is grayed out while a print is running.
 - On a tool changer the number is the active tool's own offset. Printers whose firmware keeps the offset itself, such as the FlashForge AD5M and AD5X on ZMOD, have nothing to save, so **Save** never appears.
 - **Save** also stays hidden when **Save Z-Offset Buttons** is off in the [Motion settings](motion.md#motion-settings), which it is by default on tool changers.
 
-**Tap** anywhere except the buttons to open the Print Tune overlay.
+**Tap** anywhere except the buttons to open the Z-Offset screen.
 
 ---
 
@@ -136,7 +136,7 @@ The Camera widget shows a live view from your webcam. It works with any MJPEG st
 4. Add the **Camera** widget
 5. Resize to your preferred size (up to 4x3)
 
-Tap the camera feed to open a **fullscreen view**. Tap again or press back to return.
+Tap the camera feed to open a **fullscreen view** on the same camera. Tap **X** or press back to return. A camera switched there is not kept by the widget: see [Switching cameras](camera.md#switching-cameras).
 
 ### Rotation & Flip
 
@@ -144,16 +144,17 @@ If your camera is mounted at an angle or its image comes in mirrored, you can co
 
 1. Enter **Edit Mode** (long-press the grid)
 2. **Tap** the Camera widget to select it, then tap it again to open its menu
-3. Tap **Configure** to open the Camera configuration modal
-4. Adjust the settings and tap **Save** (or **Cancel** to discard)
+3. Tap **Configure** to open the Camera panel, which shows the live picture next to its settings
+4. Adjust the settings. Each change shows in the picture and is saved right away
+5. Tap the back arrow to return to arranging the home screen
 
-The modal offers:
+The panel offers:
 
 - **Source** - which webcam the widget shows: **Automatic** (the printer's preferred camera), or one of your printer's named webcams. The choice is saved per widget, so two Camera widgets can show two different feeds. If the named camera disappears from Moonraker, the widget falls back to the automatic choice until it returns. See [Camera](camera.md) for details.
-- **Rotation**: rotate the feed by **0°, 90°, 180°, or 270°**. The current rotation is highlighted.
+- **Rotation**: rotate the camera by **0°, 90°, 180°, or 270°**. The current rotation is highlighted.
 - **Flip**: toggle **Horizontal** and/or **Vertical** mirroring. Each can be on or off independently.
 
-Your rotation and flip choices are applied on top of (combined with) any flip Moonraker is already doing, so if Moonraker already mirrors the image, toggling the matching flip here cancels it back out.
+Rotation and flip belong to the camera the panel names, and apply everywhere HelixScreen shows it. Your flips are combined with any flip Moonraker already does, so toggling the matching flip cancels it out. A rotation chosen here replaces Moonraker's.
 
 ### Stream Status
 

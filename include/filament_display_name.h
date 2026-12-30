@@ -18,7 +18,7 @@ struct SlotInfo;
  *
  * No LVGL, no I/O, no singletons. Everything the resolver needs is passed in,
  * which is what makes the precedence and deduplication rules testable in
- * isolation (`tests/unit/test_filament_display_name.cpp`).
+ * isolation (`tests/unit/test_filament_types.cpp`).
  *
  * The algorithmic color name (`helix::get_color_name_from_hex()`) is the last
  * naming layer, but it is **not** called from here, so this header stays free of
@@ -59,6 +59,10 @@ struct SpoolIdentity {
         return !vendor.empty() || !filament_name.empty() || !material.empty();
     }
 };
+
+/// Case-insensitive search for @p needle in @p haystack delimited by word
+/// boundaries on both sides. An empty needle never matches.
+bool label_has_words(const std::string& haystack, const std::string& needle);
 
 /**
  * @brief Join a brand, a name and a material into one label without repeating

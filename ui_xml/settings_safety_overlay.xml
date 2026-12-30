@@ -47,6 +47,17 @@
                             description="Show a confirmation dialog when tapping a macro"
                             subject="settings_macro_confirm" callback="on_macro_confirm_changed"/>
         <!-- ================================================================== -->
+        <!-- TEST PRINT CONFIRMATION (cube, skew ring, towers) -->
+        <!-- ================================================================== -->
+        <lv_obj name="container_test_print_confirm" width="100%" style_pad_all="0" scrollable="false">
+          <!-- The firmware prints no test prints: platform_extras_available is 0 there -->
+          <bind_flag_if_eq subject="platform_extras_available" flag="hidden" ref_value="0"/>
+          <setting_toggle_row name="row_test_print_confirm"
+                              label="Confirm test prints" icon="printer_3d"
+                              description="Say whose macros a test print follows, and ask before it starts"
+                              subject="settings_test_print_confirm" callback="on_test_print_confirm_changed"/>
+        </lv_obj>
+        <!-- ================================================================== -->
         <!-- DISABLE MOTORS CONFIRMATION -->
         <!-- ================================================================== -->
         <setting_toggle_row name="row_motors_off_confirm"
@@ -85,6 +96,14 @@
                               label="Spaghetti Detection" icon="eye"
                               description="Watch the camera during a print for failed prints"
                               subject="detection_enabled" callback="on_detection_enabled_changed"/>
+          <!-- The printer's own level, shown only while it reports one. -->
+          <lv_obj name="container_detection_level" width="100%" style_pad_all="0" scrollable="false" flex_flow="column">
+            <bind_flag_if_eq subject="detection_spaghetti_level_available" flag="hidden" ref_value="0"/>
+            <setting_dropdown_row name="row_detection_level"
+                                  label="Spaghetti sensitivity" icon="eye" description="High flags a problem sooner"
+                                  options="High&#10;Low" options_tag="High&#10;Low"
+                                  bind_selected="detection_spaghetti_level" callback="on_detection_level_changed"/>
+          </lv_obj>
           <!-- Firmware-pausing sources ignore this setting (the pause already
                happened), so the row only shows when HelixScreen does the pausing. -->
           <lv_obj name="container_detection_pause" width="100%" style_pad_all="0" scrollable="false" flex_flow="column">
@@ -106,6 +125,15 @@
                               description="Camera checks the bed is empty before each print"
                               subject="detection_bed_check_enabled" callback="on_bed_check_changed"
                               disabled="detection_bed_check_switchable" disabled_ref_value="0"/>
+          <lv_obj name="container_bed_level" width="100%" style_pad_all="0" scrollable="false" flex_flow="column">
+            <bind_flag_if_eq subject="detection_bed_level_available" flag="hidden" ref_value="0"/>
+            <setting_dropdown_row name="row_bed_check_level"
+                                  label="Bed check sensitivity" icon="train_flatbed"
+                                  description="High flags objects on the bed sooner" options="High&#10;Low"
+                                  options_tag="High&#10;Low" bind_selected="detection_bed_level"
+                                  callback="on_bed_check_level_changed" disabled="detection_bed_check_switchable"
+                                  disabled_ref_value="0"/>
+          </lv_obj>
         </lv_obj>
         <!-- ================================================================== -->
         <!-- SLICER PRINTS THAT DO NOT FIT: the plugin's fit_check_blocks_autostart -->

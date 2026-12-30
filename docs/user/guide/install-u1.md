@@ -2,7 +2,7 @@
 
 The Snapmaker U1 is a four-toolhead printer with a built-in touchscreen. HelixScreen replaces the stock screen and starts automatically at boot. This page covers installing, updating, firmware upgrades with HelixScreen installed, recovery from a blank screen, and going back to the stock screen.
 
-> **Easy installer:** the [HelixScreen easy installer](https://helixscreen.org/installer/) does not handle this printer yet. See [what works today](easy-installer-unsupported.md#snapmaker-u1).
+> **Easy installer:** the [HelixScreen easy installer](https://helixscreen.org/installer/) does not set up the Snapmaker U1. See [what works today](easy-installer-unsupported.md#snapmaker-u1).
 
 ## Getting started
 
@@ -178,6 +178,7 @@ Versions of HelixScreen before 1.0.4 switched off the stock screen on stock firm
 - **Seeing the screen in Mainsail or Fluidd.** On PAXX firmware, the built-in "gui" webcam shows the live HelixScreen screen, and you can tap it to control the printer. Turn on **Remote Screen** in the firmware settings web page at `http://<printer-ip>/firmware-config/`. Editing the config file by hand is not enough. Setup and troubleshooting: [Supported Printers: Snapmaker U1](supported-printers.md#snapmaker-u1-snapswap).
 - **Two Moonraker warnings you may see.** Mainsail and Fluidd can show "Unable to find DBus PolKit Interface" and "Unable to initialize System Update Provider for distribution: buildroot". Both come from Moonraker looking for an operating-system package manager, which the U1's firmware does not have. PAXX firmware already turns that check off (`enable_system_updates: False` in the `[update_manager]` section of `moonraker.conf`), so they do not appear there. Stock firmware's Moonraker has no `[update_manager]` section at all, and the installer adds one containing only `enable_system_updates: False`, so the warnings should not appear there either. The installer does not add a `[update_manager helixscreen]` section on the U1, because its Moonraker is too old to update HelixScreen safely; update from the screen instead (**Settings > Updates**). If the warnings still appear, they are harmless: they do not affect HelixScreen or printing.
 - **Flow calibration** (Snapmaker's "dynamic flow calibration") is a pre-print option on the screen. To run it for prints started from the slicer, see [Snapmaker U1: flow calibration](printing.md#snapmaker-u1-flow-calibration).
+- **Timelapse** uses the printer's own recorder, and your slicer has to call it. See [Timelapse: Snapmaker U1](timelapse.md#snapmaker-u1).
 
 ## See also
 

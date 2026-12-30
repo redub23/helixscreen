@@ -178,7 +178,7 @@ A Moonraker with `force_logins` refuses every request without a credential, trus
 
 **The key goes only to the host and port saved with it.** Moonraker refuses a wrong key even from a trusted address, so a key sent to a different printer (the connection wizard testing a typed address, a CLI override) would break a connection that works without one. Change Host moves a printer entry to a new address and keeps its key, since it is still that printer. A synchronous redirect re-runs the hook, so the key comes off at another host; libhv's async client follows redirects without the hook, and nothing in the app sends HTTP through it. An `X-Api-Key` another caller set for its own service (telemetry) is left alone. The WebSocket upgrade request is created once per `MoonrakerClient` and reused by every connect, so `connect()` erases the previous key before it sets the current one.
 
-**Entering the key.** The Change Host dialog (`src/ui/printers/ui_change_host_modal.cpp`) carries a masked key field beside the host and port, reached from Settings > Connection's Host and API Key rows; Save writes the key with `set_active_printer_api_key()` and reconnects through `connect_printer`. The connection wizard shows the same field when its test answers 401, and records the typed key for the address under test only (`WizardConnectionStep::connect_confirmed`). Test Connection sends the key in its `/server/info` probe, so it tells "needs a key" from "rejected this key" (`MoonrakerConnectionTest::Result::login_required`, `key_sent`). A key that is not 32 hex digits is refused before any request (`moonraker_auth::is_plausible_api_key`).
+**Entering the key.** The Change Host page (`src/ui/printers/ui_change_host_overlay.cpp`) carries a masked key field beside the host and port, reached from Settings > Connection's Host and API Key rows; Save writes the key with `set_active_printer_api_key()` and reconnects through `connect_printer`. The connection wizard shows the same field when its test answers 401, and records the typed key for the address under test only (`WizardConnectionStep::connect_confirmed`). Test Connection sends the key in its `/server/info` probe, so it tells "needs a key" from "rejected this key" (`MoonrakerConnectionTest::Result::login_required`, `key_sent`). A key that is not 32 hex digits is refused before any request (`moonraker_auth::is_plausible_api_key`).
 
 **A refused login.** When `server.connection.identify` fails with Unauthorized, `MoonrakerDiscoverySequence::stop_for_refused_login` stops discovery, marks `moonraker_auth::unauthorized()` and emits one `LOGIN_REFUSED` event per credential (`set_credential()` clears the mark). The manager shows it as a Login Required prompt whose button opens the key field; the request tracker's generic toast and the file-list and PRINT_START-analysis toasts stay quiet while the mark is set, so that message is not buried.
 
@@ -199,7 +199,7 @@ enum class MoonrakerEventType {
     KLIPPY_DISCONNECTED,  // Klipper firmware disconnected
     KLIPPY_SHUTDOWN,      // Klipper firmware entered shutdown state (M112, thermal, error)
     KLIPPY_READY,         // Klipper firmware ready
-    DISCOVERY_FAILED,     // Printer discovery failed (non-retryable)
+    DISCOVERY_FAILED,     // Printer discovery failed; shown once, then retried
     DISCOVERY_DEFERRED,   // Discovery waiting on Klippy (retries on state change)
     REQUEST_TIMEOUT,      // JSON-RPC request timed out
     LOGIN_REFUSED         // Moonraker refused this client's login (once per credential)
@@ -245,7 +245,10 @@ arrives on success; a startup error (a `printer.cfg` mistake, an MCU that will n
 `key298`) produces no notification at all, and without help the app would read `SHUTDOWN` forever.
 So after `notify_klippy_disconnected` the client polls `printer.info` from its health tick until
 Klippy answers `ready`, `shutdown` or `error`, `notify_klippy_ready` arrives, the socket closes, or
-two minutes pass (`include/moonraker_client.h#KlippyStatePoll`). `startup` and Moonraker's own
+two minutes pass (`include/moonraker_client.h#KlippyStatePoll`). A discovery that the Klippy gate
+deferred starts the same poll and is rerun when it settles; that poll drops to once a minute after
+two minutes instead of ending, and the waits between reruns grow while `server.info` keeps saying
+`startup`. `startup` and Moonraker's own
 `disconnected` keep it polling. The answer goes through the same webhooks mapping as a status frame
 (`PrinterState::apply_klippy_status()`), so `KlippyState::ERROR` and Klipper's message reach the
 recovery dialog like any other state change, and an answer from before the socket last closed is
@@ -260,6 +263,16 @@ again with its own callbacks (`src/api/moonraker_discovery_sequence.cpp#restart_
 prestonbrown/helixscreen#2273). Each restart doubles the wait before the next, and a pass still
 stuck after three fails as `DISCOVERY_FAILED`; a pass started from outside (connect,
 `notify_klippy_*`, the wizard) begins the count again.
+
+**A failed pass is retried.** Moonraker can answer a request discovery needs (`server.info`,
+`printer.objects.list`, `printer.info`) with an error, or leave it or the subscribe unanswered, while
+the socket stays up. No reconnect or `notify_klippy_ready` has to follow, so the health tick runs
+the pass again (`src/api/moonraker_discovery_sequence.cpp#retry_if_due`,
+prestonbrown/helixscreen#2384): 5 seconds after the first failure, doubling to a minute, for as long
+as the socket is up. Only the first failure is shown. A close, a new connection, a completed pass or
+a pass started from outside cancels the retry. A caller that passed its own `on_error` (the wizard)
+is told and not retried. The ESP32 client has its own chain: a timed-out request there reconnects,
+and an error answer waits for `notify_klippy_ready` or a reconnect.
 
 `PrinterRecoveryService` (`include/printer_recovery_service.h`) uses the same
 `printer.info` answer to verify a restart instead of trusting that Moonraker accepted it:
@@ -356,9 +369,8 @@ client.gcode_script("EXCLUDE_OBJECT NAME=Part_1", ...);
 | Test File | Focus |
 |-----------|-------|
 | `test_moonraker_events.cpp` | Event emission, handler registration |
-| `test_moonraker_api_domain.cpp` | Domain method parity (API vs Client) |
+| `test_moonraker_api_guards.cpp` | Domain method parity (API vs Client) |
 | `test_moonraker_mock_behavior.cpp` | Mock client behavior |
-| `test_mock_shared_state.cpp` | MockPrinterState thread safety |
 | `test_moonraker_full_stack.cpp` | Integration across all layers |
 
 ## File Reference
@@ -394,7 +406,6 @@ client.gcode_script("EXCLUDE_OBJECT NAME=Part_1", ...);
 |------|---------|
 | `tests/mocks/mock_printer_state.h` | Shared mock state |
 | `tests/unit/test_moonraker_*.cpp` | Unit tests |
-| `tests/unit/test_mock_shared_state.cpp` | Shared state tests |
 | `tests/unit/test_moonraker_full_stack.cpp` | Integration tests |
 
 ## Capability-Driven Subscriptions
@@ -522,9 +533,9 @@ directory named two ways.
 
 **Code:** `include/moonraker_config_manager.h`, `include/system/moonraker_local_probe.h`,
 `src/ui/filament/ui_spoolman_overlay.cpp`.
-**Tests:** `tests/unit/test_config_path_candidates.cpp`,
-`test_moonraker_local_include_plan.cpp`, `test_local_config_append.cpp`,
-`test_moonraker_file_roots.cpp`.
+**Tests:** `tests/unit/test_config_storage.cpp`,
+`test_moonraker_local_probe.cpp`, `test_local_config_append.cpp`,
+`test_moonraker_api_wire_json.cpp`.
 
 ---
 

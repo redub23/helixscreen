@@ -163,7 +163,7 @@ namespace fs = std::filesystem;
 // `make test-run` DELETED and rewrote the developer's real
 // $HOME/.helixscreen/settings.json.backup and helixscreen.env.backup on every
 // run. Mechanism: test_external_spool.cpp and
-// test_filament_consumption_tracker.cpp remove the fallback backups to stop
+// test_consumption_sink.cpp remove the fallback backups to stop
 // Config::init() restoring stale data over their temp config, then init() —
 // which unconditionally writes a rolling backup — recreates them from test
 // defaults. The rolling-backup tiers (/var/lib/helixscreen, $HOME/.helixscreen)
@@ -334,11 +334,13 @@ bool same_theme(const helix::ThemeData& a, const helix::ThemeData& b) {
            std::tie(pa.border_radius_size, pa.border_width, pa.border_opacity, pa.shadow_intensity,
                     pa.shadow_opa, pa.shadow_offset_y, pa.handle_style, pa.handle_color,
                     pa.widget_spacing, pa.card_style, pa.button_style, pa.progress_style,
-                    pa.button_radius_size) ==
+                    pa.background_style, pa.card_corners, pa.small_text, pa.button_radius_size,
+                    a.dark.temps, a.light.temps) ==
                std::tie(pb.border_radius_size, pb.border_width, pb.border_opacity,
                         pb.shadow_intensity, pb.shadow_opa, pb.shadow_offset_y, pb.handle_style,
                         pb.handle_color, pb.widget_spacing, pb.card_style, pb.button_style,
-                        pb.progress_style, pb.button_radius_size);
+                        pb.progress_style, pb.background_style, pb.card_corners, pb.small_text,
+                        pb.button_radius_size, b.dark.temps, b.light.temps);
 }
 
 // Every field a theme sets. glass and dark are the manager's own flags,
@@ -358,10 +360,10 @@ bool same_palette(const ThemePalette& a, const ThemePalette& b) {
     }
     return std::tie(a.border_radius, a.button_radius, a.border_width, a.border_opacity,
                     a.shadow_width, a.shadow_opa, a.shadow_offset_y, a.button_style,
-                    a.progress_style) == std::tie(b.border_radius, b.button_radius, b.border_width,
-                                                  b.border_opacity, b.shadow_width, b.shadow_opa,
-                                                  b.shadow_offset_y, b.button_style,
-                                                  b.progress_style);
+                    a.progress_style, a.background_style, a.card_corners) ==
+           std::tie(b.border_radius, b.button_radius, b.border_width, b.border_opacity,
+                    b.shadow_width, b.shadow_opa, b.shadow_offset_y, b.button_style,
+                    b.progress_style, b.background_style, b.card_corners);
 }
 
 } // namespace
@@ -473,7 +475,7 @@ void HelixTestFixture::reset_printer_state() {
     // actually trips is usually in some third test that looks unrelated. A test
     // author cannot be expected to know which of thirteen components they just
     // dirtied, so the fixture that every test already inherits does it for them.
-    // (test_exclude_object_long_press_gate.cpp had grown a hand-rolled version of
+    // (test_exclude_object_interaction.cpp had grown a hand-rolled version of
     // exactly this in its harness destructor; that is the pattern this replaces.)
     //
     // Deliberately clear_data() and not PrinterStateTestAccess::reset(): reset()
@@ -699,7 +701,7 @@ void HelixTestFixture::reset_all(bool case_start) {
 
     // Global RuntimeConfig's --real-*/--no-ams/--disconnected opt-out flags back
     // to their off-by-default state. Every test that exercises RuntimeConfig
-    // today constructs its own local `RuntimeConfig config;` (test_runtime_config.cpp,
+    // today constructs its own local `RuntimeConfig config;` (test_app_session.cpp,
     // test_subject_initializer.cpp) rather than touching this global, so nothing
     // currently relies on these persisting across tests — but the global is what
     // MoonrakerClientMock::connect() reads to gate its --real-ams "mmu" status seed
@@ -755,10 +757,9 @@ void HelixTestFixture::reset_all(bool case_start) {
     helix::screen_start_ledger().claim("", helix::ScreenStartLedger::Clock::time_point::max());
     helix::screen_start_ledger().set_announce(false);
 
-    // PrintStatusWidget's DetailedFormatter used to be torn down here for the
-    // reason described below, and no longer needs to be: its PrinterState
-    // observers now carry that state's SubjectLifetime, so their guards learn the
-    // subjects were deinited rather than walking freed observer nodes.
+    // PrintStatusWidget's DetailedFormatter needs no teardown here: its
+    // PrinterState observers carry that state's SubjectLifetime, so their guards
+    // learn the subjects were deinited rather than walking freed observer nodes.
 
     // AmsState is a process singleton whose `ams_slot_count` gate subject is
     // registered in the global XML scope and driven >0 when an AMS test runs
@@ -833,7 +834,7 @@ void HelixTestFixture::reset_all(bool case_start) {
     //
     // The name is re-pointed at the manager's own subject rather than looked up:
     // a fixture that publishes its own subject under this global name and
-    // withdraws it on teardown (test_label_scroll_motion.cpp does) leaves the
+    // withdraws it on teardown (test_label_text_layout.cpp does) leaves the
     // name unregistered, and init_subjects() is a no-op for a manager that is
     // already up, so nothing else would ever publish it again. Every later
     // animations_pref_subject() then reads null.
@@ -872,7 +873,7 @@ void HelixTestFixture::reset_all(bool case_start) {
     // from a test that ran twenty test cases earlier.
     //
     // Teardown happens both inside test bodies (test_audio_settings_manager.cpp,
-    // test_safety_settings_manager.cpp) and inside derived fixtures'
+    // test_settings_managers.cpp) and inside derived fixtures'
     // destructors (AbortManagerTestFixture in test_abort_manager.cpp). The base
     // destructor runs after the derived one, so restoring here covers both.
     //
@@ -959,7 +960,8 @@ void HelixTestFixture::reset_all(bool case_start) {
     // process-wide executors. Waiting here, bounded, keeps that worker from
     // counting against the next test's inflight() reads.
     for (auto [name, exec] : {std::pair{"fast", &helix::http::HttpExecutor::fast()},
-                              std::pair{"slow", &helix::http::HttpExecutor::slow()}}) {
+                              std::pair{"slow", &helix::http::HttpExecutor::slow()},
+                              std::pair{"kernel", &helix::http::HttpExecutor::kernel()}}) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (exec->inflight() != 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));

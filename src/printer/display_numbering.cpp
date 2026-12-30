@@ -8,6 +8,7 @@
 #include "ams_own_tool_numbers.h"
 #include "ams_shared_spool_lanes.h"
 #include "ams_state.h"
+#include "external_spool_slot.h"
 #include "klipper_extruder_naming.h"
 #include "lvgl.h"
 #include "settings_manager.h"
@@ -47,6 +48,36 @@ std::string tool_label(int gcode_tool) {
     if (gcode_tool < 0)
         return {};
     return "T" + std::to_string(gcode_tool);
+}
+
+std::vector<int> lane_tools_active_first(int active, const std::vector<int>& lane_tools) {
+    std::vector<int> ordered;
+    if (active >= 0)
+        ordered.push_back(active);
+    for (const int tool : lane_tools) {
+        if (tool >= 0 && tool != active)
+            ordered.push_back(tool);
+    }
+    return ordered;
+}
+
+std::string lane_tools_text(int active, const std::vector<int>& lane_tools) {
+    const std::vector<int> ordered = lane_tools_active_first(active, lane_tools);
+    if (ordered.size() < 2)
+        return {};
+    std::string text;
+    for (const int tool : ordered)
+        text += (text.empty() ? "" : ", ") + tool_label(tool);
+    return text;
+}
+
+std::string lane_tool_badge_text(int active, const std::vector<int>& lane_tools, bool compact) {
+    const std::vector<int> ordered = lane_tools_active_first(active, lane_tools);
+    if (ordered.size() < 2)
+        return tool_label(active);
+    if (compact)
+        return tool_label(ordered.front()) + " +";
+    return tool_label(ordered.front()) + " +" + std::to_string(ordered.size() - 1);
 }
 
 std::string extruder_label(int index) {
@@ -376,6 +407,15 @@ int active_lane_own_tool_number(int index) {
 std::string active_tool_lane_label(LaneNoun noun, int index) {
     return tool_lane_label(noun, active_tool_number_style(), index,
                            active_lane_own_tool_number(index));
+}
+
+std::string active_place_label(int slot) {
+    if (slot == kExternalSpoolSlot) {
+        return lv_tr("External Spool");
+    }
+    const AmsBackend* backend = AmsState::instance().get_backend();
+    return active_tool_lane_label(
+        backend ? helix::lane_noun_for(*backend, slot) : active_lane_noun(), slot);
 }
 
 std::string active_tool_lane_label(LaneNoun noun, std::string_view unit_display_name, int index) {

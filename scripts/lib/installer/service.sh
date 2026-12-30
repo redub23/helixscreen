@@ -112,7 +112,7 @@ remove_first_boot_unit() {
 # When helix-screen self-updates, it spawns install.sh as a child process.  The
 # helixscreen.service unit has NoNewPrivileges=true, so ALL sudo calls in install.sh
 # will fail.  Callers use this to skip operations that require root (service file
-# copy, daemon-reload, systemctl start) and instead let update_checker.cpp restart
+# copy, daemon-reload, systemctl start) and instead let update_checker_install.cpp restart
 # the process via exit(0), which the watchdog treats as "restart silently".
 _has_no_new_privs() {
     # Primary: check /proc/self/status (kernel 4.10+)
@@ -633,7 +633,7 @@ install_service_systemd() {
     # Under NoNewPrivileges (self-update spawned by helix-screen), sudo is blocked and
     # /etc/systemd/system/ is read-only in the service's mount namespace.  The service
     # is already installed and correct — skip reinstall.  The process restart is handled
-    # by update_checker.cpp calling exit(0) after install.sh succeeds.
+    # by update_checker_install.cpp calling exit(0) after install.sh succeeds.
     if _has_no_new_privs; then
         if [ -f "$service_dest" ]; then
             log_info "Skipping service reinstall (NoNewPrivileges; already installed)"
@@ -990,7 +990,7 @@ start_service_systemd() {
     log_info "Enabling and starting HelixScreen (systemd)..."
 
     # Under NoNewPrivileges, systemctl is blocked.  The restart is handled by
-    # update_checker.cpp: it calls exit(0) after we return, which the watchdog
+    # update_checker_install.cpp: it calls exit(0) after we return, which the watchdog
     # treats as "normal exit — restart silently".
     if _has_no_new_privs; then
         log_info "Skipping service start (NoNewPrivileges; restart via watchdog)"
@@ -1087,7 +1087,7 @@ deploy_platform_hooks() {
     local hooks_src="${install_dir}/assets/config/platform/hooks-${platform}.sh"
 
     if [ ! -f "$hooks_src" ]; then
-        log_warn "No platform hooks for: $platform"
+        log_warn "No platform hooks for: $(platform_label "$platform")"
         return 0
     fi
 
@@ -1110,7 +1110,7 @@ deploy_platform_hooks() {
     # assumed. A missing hooks.sh leaves each platform_* function the no-op stub
     # the init script declares, and nothing else reports that.
     if [ -s "${install_dir}/platform/hooks.sh" ]; then
-        log_info "Deployed platform hooks: $platform"
+        log_info "Deployed platform hooks: $(platform_label "$platform")"
     else
         log_warn "Platform hooks NOT deployed: ${install_dir}/platform/hooks.sh is missing or empty"
     fi

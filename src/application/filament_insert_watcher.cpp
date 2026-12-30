@@ -14,8 +14,10 @@
 #include "ams_state.h"
 #include "app_globals.h"
 #include "connection_state.h"
+#include "core/timer_guard.h"
 #include "filament_insert_policy.h"
 #include "filament_sensor_manager.h"
+#include "print_lifecycle_state.h"
 #include "printer_network_state.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
@@ -51,9 +53,48 @@ bool editor_open() {
     return root && (nav::is_in_stack(root) || nav::is_push_pending(root));
 }
 
+/// The slot the open editor edits.
+bool editor_open_on(int slot_index) {
+    return editor_open() && ui::get_ams_edit_overlay().place_slot() == slot_index;
+}
+
+constexpr uint32_t kRecheckMs = 250;
+
 } // namespace
 
 FilamentInsertWatcher::FilamentInsertWatcher(IMoonrakerAPI* api) : api_(api) {}
+
+FilamentInsertWatcher::~FilamentInsertWatcher() {
+    ui::lv_timer_cancel_safe(recheck_timer_);
+}
+
+bool FilamentInsertWatcher::has_held_insert() const {
+    return sensor_held_ ||
+           std::find(lane_held_.begin(), lane_held_.end(), true) != lane_held_.end();
+}
+
+void FilamentInsertWatcher::sync_recheck_timer() {
+    if (has_held_insert()) {
+        if (!recheck_timer_) {
+            recheck_timer_ = lv_timer_create(
+                [](lv_timer_t* t) {
+                    static_cast<FilamentInsertWatcher*>(lv_timer_get_user_data(t))->recheck_held();
+                },
+                kRecheckMs, this);
+        }
+    } else if (recheck_timer_) {
+        ui::lv_timer_cancel_safe(recheck_timer_);
+        recheck_timer_ = nullptr;
+    }
+}
+
+void FilamentInsertWatcher::recheck_held() {
+    on_ams_changed();
+    if (sensor_held_) {
+        on_sensor_changed();
+    }
+    sync_recheck_timer();
+}
 
 void FilamentInsertWatcher::start() {
     auto& ams = AmsState::instance();
@@ -79,10 +120,15 @@ void FilamentInsertWatcher::start() {
                                         sensors.subjects_lifetime());
 }
 
-bool FilamentInsertWatcher::operation_busy() const {
+void FilamentInsertWatcher::fill_guards(FilamentInsertContext& ctx) const {
     const auto action =
         static_cast<AmsAction>(lv_subject_get_int(AmsState::instance().get_ams_action_subject()));
-    return ams_action_is_busy(action) || get_printer_state().app_macro_activity().recently_active();
+    const auto& macro = get_printer_state().app_macro_activity();
+    ctx.print_active = job_holds_machine(get_printer_state().print_state().get_print_lifecycle());
+    ctx.operation_busy = ams_action_is_busy(action) || macro.recently_active();
+    ctx.unload_busy = ams_action_is_unload(action) || macro.unload_active();
+    ctx.setting_enabled = SettingsManager::instance().get_filament_auto_open_editor();
+    ctx.editor_open = editor_open();
 }
 
 void FilamentInsertWatcher::reseed() {
@@ -90,7 +136,10 @@ void FilamentInsertWatcher::reseed() {
     // without anyone inserting filament; whatever arrives next is a snapshot.
     lane_prev_.assign(lane_prev_.size(), std::nullopt);
     lane_waiting_.assign(lane_waiting_.size(), false);
+    lane_held_.assign(lane_held_.size(), false);
     sensor_prev_.reset();
+    sensor_held_ = false;
+    sync_recheck_timer();
     ui::release_all_insert_prompts();
 }
 
@@ -98,19 +147,18 @@ void FilamentInsertWatcher::on_ams_changed() {
     auto* backend = AmsState::instance().get_backend();
     if (!backend) {
         lane_prev_.clear();
+        lane_held_.clear();
+        sync_recheck_timer();
         return;
     }
     FilamentInsertContext ctx;
-    ctx.print_active =
-        lv_subject_get_int(get_printer_state().print_state().get_print_active_subject()) != 0;
-    ctx.operation_busy = operation_busy();
-    ctx.setting_enabled = SettingsManager::instance().get_filament_auto_open_editor();
-    ctx.editor_open = editor_open();
+    fill_guards(ctx);
 
     const int open_slot = judge_lanes(*backend, ctx);
     if (open_slot >= 0) {
         open_lane(open_slot);
     }
+    sync_recheck_timer();
 }
 
 int FilamentInsertWatcher::judge_lanes(const AmsBackend& backend, FilamentInsertContext ctx) {
@@ -118,15 +166,27 @@ int FilamentInsertWatcher::judge_lanes(const AmsBackend& backend, FilamentInsert
     const int count = std::max(0, backend.get_system_info().total_slots);
     lane_prev_.resize(count);
     lane_waiting_.resize(count, false);
+    lane_held_.resize(count, false);
     int open_slot = -1;
     for (int i = 0; i < count; ++i) {
         ctx.is_present =
             signals ? signals->slot_insert_presence(i) : presence_from_slot_status(backend, i);
         // An insert held for the lane's tag reader is judged as the edge it was.
         const bool waiting = lane_waiting_[i];
-        ctx.was_present = waiting ? std::optional<bool>(false) : lane_prev_[i];
+        const bool held = lane_held_[i];
+        ctx.editor_on_holder = ctx.editor_open && editor_open_on(i);
+        ctx.was_present = (waiting || held) ? std::optional<bool>(false) : lane_prev_[i];
         lane_prev_[i] = ctx.is_present;
         lane_waiting_[i] = false;
+        lane_held_[i] = false;
+        if (insert_held(ctx)) {
+            lane_held_[i] = true;
+            // The editor prompts only once the guard clears and claims then.
+            if (waiting) {
+                ui::release_insert_prompt(i);
+            }
+            continue;
+        }
         if (!should_open_editor_on_insert(ctx)) {
             // A held insert a guard now blocks gets no prompt from the editor,
             // so it gives the claim back.
@@ -159,26 +219,32 @@ int FilamentInsertWatcher::judge_lanes(const AmsBackend& backend, FilamentInsert
     return open_slot;
 }
 
+bool FilamentInsertWatcher::judge_sensor(FilamentInsertContext ctx) {
+    // An insert held for a guard is judged as the edge it was.
+    ctx.was_present = sensor_held_ ? std::optional<bool>(false) : sensor_prev_;
+    sensor_prev_ = ctx.is_present;
+    sensor_held_ = insert_held(ctx);
+    return !sensor_held_ && should_open_editor_on_insert(ctx);
+}
+
 void FilamentInsertWatcher::on_sensor_changed() {
     FilamentInsertContext ctx;
-    ctx.was_present = sensor_prev_;
     ctx.is_present = sensed_presence();
-    sensor_prev_ = ctx.is_present;
 
     // With an AMS in charge its lanes (or an operation) own the filament; only a
     // printer without one, or with bypass engaged, is hand-fed.
     auto& ams = AmsState::instance();
     if (ams.get_backend() && !ams.any_bypass_active()) {
+        sensor_prev_ = ctx.is_present;
+        sensor_held_ = false;
         return;
     }
-    ctx.print_active =
-        lv_subject_get_int(get_printer_state().print_state().get_print_active_subject()) != 0;
-    ctx.operation_busy = operation_busy();
-    ctx.setting_enabled = SettingsManager::instance().get_filament_auto_open_editor();
-    ctx.editor_open = editor_open();
-    if (should_open_editor_on_insert(ctx)) {
+    fill_guards(ctx);
+    ctx.editor_on_holder = ctx.editor_open && editor_open_on(ui::kExternalSpoolSlot);
+    if (judge_sensor(ctx)) {
         open_external();
     }
+    sync_recheck_timer();
 }
 
 void FilamentInsertWatcher::open_lane(int slot_index) {

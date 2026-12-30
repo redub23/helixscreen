@@ -140,6 +140,10 @@ APP_INPUTS = (
 STAGE_TRIGGERS = {
     # tests/ui boots the built app and drives it with ctl.
     'ui': APP_INPUTS + ('tests/ui/', 'scripts/screenshot-recipes.sh'),
+    # The app's cost on the mock printer, driven through tests/ui's own client.
+    'runtime-cost': APP_INPUTS + ('scripts/runtime_cost.py', 'scripts/growth_gate.py',
+                                  'tests/perf/cost_probe.c', 'tests/perf/runtime_cost_limits.tsv',
+                                  'tests/ui/helix/'),
     # The plugin suite imports moonraker-plugin/ alone, plus the two repo files
     # its tests read.
     'plugin': ('moonraker-plugin/', 'tests/fixtures/journal/',
@@ -147,6 +151,16 @@ STAGE_TRIGGERS = {
     # check_no_mocks.py compiles the branch's packaged units with mocks off.
     'no-mocks': ('src/', 'include/', 'Makefile', 'mk/', 'lv_conf.h',
                  'scripts/check_no_mocks.py'),
+    # What a package carries besides the program, and the rules that put it there.
+    'package-size': (
+        'assets/', 'ui_xml/', 'config/', 'moonraker-plugin/', 'mk/cross.mk',
+        'mk/images.mk', 'scripts/lib/', 'scripts/kiauh/', 'scripts/helix-*.sh',
+        'scripts/bundle-*.sh', 'scripts/regen_*_images.sh', 'scripts/regen_images.sh',
+        'scripts/k1-creality-services.sh', 'scripts/snapmaker-u1-setup-autostart.sh',
+        'scripts/gen_splash_3d.py', 'scripts/LVGLImage.py', 'scripts/gen-packaging-manifest.sh',
+        'scripts/platform_manifest.py', 'scripts/minify_xml_tree.py',
+        'scripts/compact_translation_pack.py', 'scripts/translation_packs.py',
+        'scripts/third_party_notices.py', 'scripts/package_size*', 'scripts/growth_gate.py'),
     # The release link drops src/remote/ and the mocks, so any source or build change can break it.
     'packaging-link': ('src/', 'include/', 'Makefile', 'mk/', 'lv_conf.h', 'lib/', 'patches/'),
 }
@@ -167,9 +181,9 @@ PYTHON_CXX_READERS = (
 )
 
 # Stages each step of the gate has, in the gate's order.
-STAGES = ('app-build', 'ci-shards', 'slow', 'bats', 'ui', 'plugin', 'python',
+STAGES = ('app-build', 'ci-shards', 'slow', 'runtime-cost', 'bats', 'ui', 'plugin', 'python',
           'theme-tokens', 'xml-schema', 'lint-xml', 'lvgl-event-codes', 'no-mocks',
-          'splash-link', 'packaging-link', 'quality')
+          'package-size', 'splash-link', 'packaging-link', 'quality')
 
 # helix-splash and helix-watchdog: the makefiles naming their sources, the
 # dependency-file directories the app build leaves those sources' .d in, and
@@ -561,7 +575,6 @@ def list_cases(test_bin, spec):
 # than UI_BLOCK_USERS other components use (icon, header_bar, ui_button), and a
 # selection of more than UI_SELECTED_FRACTION of the files.
 
-UI_EXCLUDED = ('tests/ui/test_screens.py',)  # the goldens: never in CI's slice
 UI_SMOKE = (
     'tests/ui/test_navigation.py',
     'tests/ui/test_xml_expressions_boot.py',
@@ -584,16 +597,13 @@ UI_FULL = (
 )
 # The screens each file drives beyond the smoke set: their components, the
 # sources that build them and the data they show. The harness files (reset,
-# wait_idle, freeze, screenshot, diagnostics, goldens) drive the ctl server and
+# wait_idle, freeze, screenshot, diagnostics) drive the ctl server and
 # tests/ui/helix/, which UI_FULL already names.
 UI_TRIGGERS = {
     'tests/ui/test_active_spool_geometry.py': (
         'ui_xml/panel_widget_active_spool.xml', 'ui_xml/ams_loaded_card.xml',
         'src/ui/panel_widgets/active_spool_widget.*', 'src/ui/home/', 'src/printer/spoolman*',
         'include/spoolman*', 'ui_xml/home_panel.xml'),
-    'tests/ui/test_callouts_recipe.py': (
-        'scripts/screenshot-recipes.sh', 'ui_xml/home_panel.xml', 'src/ui/home/',
-        'src/ui/panel_widgets/'),
     'tests/ui/test_filament_grade_warning.py': (
         'ui_xml/print_select*', 'src/ui/print/ui_panel_print_select*', 'src/ui/print/print_select*',
         'src/printer/print_start_checks.cpp', 'src/printer/filament_variants.cpp',
@@ -603,7 +613,7 @@ UI_TRIGGERS = {
         'ui_xml/history_*', 'src/ui/print/ui_panel_history*', 'src/ui/print/ui_history*',
         'include/*history*', 'src/ui/settings/ui_panel_advanced*', 'ui_xml/advanced_panel.xml'),
     'tests/ui/test_modal_geometry.py': (
-        'ui_xml/ams_*', 'ui_xml/klipper_recovery_dialog.xml', 'ui_xml/recovery_fault_modal.xml',
+        'ui_xml/ams_*', 'ui_xml/klipper_recovery_dialog.xml', 'ui_xml/recovery_fault_*',
         'ui_xml/fault_path*', 'src/ui/filament/', 'src/ui/modals/', 'src/ui/ui_emergency_stop.cpp',
         'include/ams_*'),
     'tests/ui/test_motion_small_screen_geometry.py': (
@@ -643,8 +653,7 @@ def ui_blocks(root):
 
 
 def ui_files(root):
-    return sorted(str(f.relative_to(root)) for f in (root / 'tests/ui').glob('test_*.py')
-                  if str(f.relative_to(root)) not in UI_EXCLUDED)
+    return sorted(str(f.relative_to(root)) for f in (root / 'tests/ui').glob('test_*.py'))
 
 
 def select_ui(root, changed):

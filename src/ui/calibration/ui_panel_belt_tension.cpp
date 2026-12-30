@@ -30,6 +30,7 @@
 #include "i_moonraker_client.h"
 #include "memory_utils.h"
 #include "observe_language.h"
+#include "print_lifecycle_state.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
 #include "printer_network_state.h"
@@ -155,7 +156,7 @@ BeltTensionPanel::~BeltTensionPanel() {
     preview_.stop();
 
     accel_observer_.reset();
-    print_active_observer_.reset();
+    lifecycle_observer_.reset();
     connected_observer_.reset();
     klippy_observer_.reset();
     max_velocity_observer_.reset();
@@ -299,7 +300,6 @@ void ui_panel_belt_tension_register_callbacks() {
          }},
     });
     helix::ui::BeltRetestMenu::register_callbacks();
-    helix::ui::BeltNamesModal::register_callbacks();
     helix::ui::BeltSettleModal::register_callbacks();
 
     // Initialize subjects BEFORE XML creation
@@ -443,7 +443,7 @@ void BeltTensionPanel::deinit_subjects() {
     // Drop the gate observers before the subjects they watch can go: they are
     // re-attached on the next create()/on_activate().
     accel_observer_.reset();
-    print_active_observer_.reset();
+    lifecycle_observer_.reset();
     connected_observer_.reset();
     klippy_observer_.reset();
     max_velocity_observer_.reset();
@@ -642,8 +642,6 @@ void BeltTensionPanel::on_deactivating(DeactivateReason reason) {
     // The dialog's answer is owned by lifetime_, which leaving the panel
     // expires: left up, Continue would close it and start nothing.
     hide_low_ram_dialog();
-    // Left up, Identify would buzz a motor with no belt UI on screen.
-    hide_names_dialog();
     hide_settle_options();
 
     // An idle screen is not a walk-away. A sweep means nobody is touching the
@@ -693,7 +691,7 @@ void BeltTensionPanel::cleanup() {
 
     // ObserverGuard::reset(), never release() (#579)
     accel_observer_.reset();
-    print_active_observer_.reset();
+    lifecycle_observer_.reset();
     connected_observer_.reset();
     klippy_observer_.reset();
     max_velocity_observer_.reset();
@@ -704,7 +702,7 @@ void BeltTensionPanel::cleanup() {
     front_clearance_observer_.reset();
     language_observer_.reset();
     gate_observers_wired_ = false;
-    hide_names_dialog();
+    close_names_page();
     hide_settle_options();
 
     destroy_chart();
@@ -1023,16 +1021,16 @@ void BeltTensionPanel::handle_pluck_exit() {
 }
 
 void BeltTensionPanel::handle_names_clicked() {
-    if (names_modal_.is_visible()) {
+    if (helix::ui::get_belt_names_overlay().is_visible()) {
         return;
     }
     set_identify_status(0, "");
-    names_modal_.show(lv_screen_active());
+    helix::ui::get_belt_names_overlay().show(lv_screen_active());
 }
 
-void BeltTensionPanel::hide_names_dialog() {
-    if (names_modal_.is_visible()) {
-        names_modal_.hide();
+void BeltTensionPanel::close_names_page() {
+    if (helix::ui::get_belt_names_overlay().is_visible()) {
+        helix::ui::get_belt_names_overlay().close();
     }
 }
 
@@ -2498,7 +2496,7 @@ void BeltTensionPanel::refresh_gate() {
     in.detecting = detection_pending_ &&
                    detected_hw_.kinematics == helix::calibration::KinematicsType::UNKNOWN;
     in.klippy_socket_reachable = klippy_socket_reachable_;
-    in.print_active = lv_subject_get_int(ps.print_state().get_print_active_subject()) != 0;
+    in.print_active = job_holds_machine(ps.print_state().get_print_lifecycle());
 
     const auto gate = helix::calibration::evaluate_belt_gate(in);
     const bool calibrator_idle =
@@ -2557,8 +2555,8 @@ void BeltTensionPanel::ensure_gate_observers() {
     accel_observer_ = helix::ui::observe<int>(
         accel_subj, this, [](BeltTensionPanel* self, int) { self->refresh_gate(); },
         ps.get_subjects_lifetime());
-    print_active_observer_ = helix::ui::observe<int>(
-        ps.print_state().get_print_active_subject(), this,
+    lifecycle_observer_ = helix::ui::observe<int>(
+        ps.print_state().get_print_lifecycle_subject(), this,
         [](BeltTensionPanel* self, int) { self->refresh_gate(); }, ps.get_subjects_lifetime());
     connected_observer_ = helix::ui::observe<int>(
         ps.network_state().get_nav_buttons_enabled_subject(), this,

@@ -16,7 +16,7 @@ Highlights:
 - A 3D G-code preview and a 3D bed mesh view
 - Multi-filament support for AFC, Happy Hare, OpenAMS, Anycubic ACE, the FlashForge AD5X IFS, Creality CFS, the Snapmaker U1, QIDI Box, Bondtech INDX (early support), any system that publishes Lane Status, and tool changers, with Spoolman integration
 - A first-run wizard that recognizes more than 100 printer models
-- 18 color themes in dark and light, and 9 languages
+- Color themes with dark and light modes, and a translated interface
 - Sound, timelapse, label printing, exclude objects and input shaper calibration
 - A layout that adapts to screens from 480x320 up to ultrawide and portrait panels
 - A small memory footprint: about 15MB of RAM once it is running on printers like the Creality K1, FlashForge AD5M and Elegoo Centauri Carbon, so the hardware you already own is enough
@@ -37,12 +37,13 @@ HelixScreen works with any Klipper printer that runs Moonraker. This table gives
 | Creality Sonic Pad | **Supported** | Dedicated 32-bit build. Tested only on [SonicPad-Debian](https://github.com/Jpe230/SonicPad-Debian); stock Creality firmware is untested |
 | Creality Hi | **Preliminary** | Recognized automatically as a bed-slinger with an optional CFS. Not yet checked on hardware |
 | Elegoo Centauri Carbon | **Tested** | Needs [OpenCentauri COSMOS](https://docs.opencentauri.cc/klipper-conversion/cosmos/cosmos/) firmware 26.07.0 or newer |
-| Elegoo Centauri Carbon 2 | **Preliminary** | Recognized on OpenCentauri COSMOS, CANVAS included; not yet tested on the printer. See [Installing on the Centauri Carbon 2](guide/install-cc2.md) |
+| Elegoo Centauri Carbon 2 | **Community** | Needs OpenCentauri COSMOS 26.10.1 or newer. A user confirmed setup, CANVAS and printing on the built-in screen. See [Installing on the Centauri Carbon 2](guide/install-cc2.md) |
 | Snapmaker U1 (SnapSwap) | **Tested** | Needs SSH: stock firmware 1.2 or newer with its **Root access** option, or PAXX Extended Firmware. Tested on PAXX 1.2.x to 1.4.x; the stock-firmware path has not been checked on a real stock printer. Reinstall after a firmware update |
 | WonderMaker ZR Ultra-S | **Community** | Four-head tool changer. Works on stock firmware from HelixScreen 1.2; Load and Unload per head need changed printer macros. See [Installing on the ZR Ultra-S](guide/install-zr-ultra-s.md) |
 | QIDI Q2 / Plus 5 / Max 4 | **Supported** | Stock firmware works, as do FreeDi and FreeQIDI. The Plus 4 and the 3-series models (X-Smart 3, X-Plus 3, X-Max 3, Q1 Pro) have a serial display, so on those HelixScreen can only run as a remote screen |
 | Anycubic Kobra 2 Pro / Kobra 3 / 3 V2 / 3 Max / S1 / S1 Max, Sovol SV06 ACE | **Community** | Needs community firmware such as [Rinkhals](https://github.com/jbatonnet/Rinkhals). The ACE Pro is supported. Not yet tested on the team's hardware |
 | Sovol SV06 / SV08 | **Tested** | |
+| Sovol M1D Essential and Advanced | **Preliminary** | A fixed head plus six swappable nozzles. Its screen, touch and tool changes work on a real one; the rest is tested in simulation only so far. Pressure advance can't be tuned for the six nozzles that share one extruder motor |
 | Artillery M1 Pro | **Tested** | |
 | Zero G Mercury / Nebula / Hydra | **Tested** | Several variants supported |
 | Other Klipper printers | **Should work** | Any printer HelixScreen can reach through Moonraker |
@@ -51,7 +52,7 @@ HelixScreen works with any Klipper printer that runs Moonraker. This table gives
 
 HelixScreen also runs on a few things that are not printers:
 
-- **BigTreeTech K-Touch** (ESP32 screen): beta firmware that you flash from your browser, or from the easy installer once it is released with HelixScreen 1.2. See [K-Touch Install](guide/install-esp32.md).
+- **BigTreeTech K-Touch** (ESP32 screen): beta firmware that you flash from your browser or with the [easy installer](INSTALL.md#easy-installer-desktop-app). See [K-Touch Install](guide/install-esp32.md).
 - **Android phones and tablets**: available on [Google Play](https://play.google.com/store/apps/details?id=org.helixscreen.app). See [Can I use HelixScreen on my phone or tablet?](#can-i-use-helixscreen-on-my-phone-or-tablet).
 - **A Linux desktop**: runs in a window. See [Run HelixScreen in a Window on a Linux Desktop](guide/install-linux-desktop.md).
 
@@ -124,7 +125,7 @@ The HelixScreen and GrumpyScreen memory figures were measured on the same Elegoo
 
 GrumpyScreen is an actively developed fork of GuppyScreen, built specifically for Simple AF and OpenCentauri COSMOS. Like its parent it uses LVGL 8, and it supports Spoolman and the AFC and Happy Hare multi-material systems. It uses about half the memory HelixScreen does and has fewer features.
 
-HelixScreen's layouts are XML files, so the look of the interface can change without recompiling. It also has a home screen you design yourself, a database of more than 100 printers for automatic setup, support for the filament systems listed above, and 9 languages (English, German, Spanish, French, Italian, Japanese, Portuguese, Russian and Chinese), with English in both US and UK spelling.
+HelixScreen's layouts are XML files, so the look of the interface can change without recompiling. It also has a home screen you design yourself, a database of more than 100 printers for automatic setup, support for the filament systems listed above, and an interface translated into German, Spanish, French, Italian, Portuguese, Russian, Polish, Turkish, Dutch, Chinese, Japanese and Korean, with English in both US and UK spelling.
 
 ---
 
@@ -224,6 +225,7 @@ Yes. HelixScreen prints spool labels to thermal label printers:
 
 - **Brother QL**, over the network or Bluetooth
 - **Phomemo**, over USB or Bluetooth
+- **Polono PM240**, over USB or Bluetooth
 - **Niimbot**, over Bluetooth
 - **MakeID**, over Bluetooth
 
@@ -237,9 +239,9 @@ Yes:
 - **Happy Hare**: MMU2, ERCF, 3MS, Tradrack and others
 - **AFC-Klipper**: Box Turtle, OpenAMS and ViViD, with full lane data, a live step bar during tool changes, and device settings and actions
 - **OpenAMS** without AFC, through klipper_openams' own interface. Load and Unload work once its updated `OPENAMS_LOAD` and `OPENAMS_UNLOAD` macros are in your macro file. Until then Unload is hidden and Load says the macro is missing
-- **Anycubic ACE Pro**, on native Anycubic firmware (such as a Kobra on Rinkhals) and on the community ValgACE, BunnyACE and DuckACE drivers
+- **Anycubic ACE Pro**, on native Anycubic firmware (such as a Kobra on Rinkhals) and on the community ValgACE, BunnyACE, DuckACE and ACEPRO drivers
 - **FlashForge AD5X IFS**, **Creality CFS**, **Snapmaker U1** and **QIDI Box**, with model-specific integration
-- **Tool changers**
+- **Tool changers**, including Bondtech INDX
 
 The multi-filament panel shows each slot with its color and material, Endless Spool arrows, Filament Mapping, a tap-to-edit popup, and checks that a material suits its slot. See [Filament](guide/filament.md) and [Supported Printers](guide/supported-printers.md#multi-material-systems-on-any-printer).
 
@@ -261,14 +263,24 @@ Yes. Besides the Advanced screen's **Shutdown** and **Reboot** rows, you can put
 
 ### Can I customize the colors or layout?
 
-Yes. HelixScreen has a theme editor with 20 presets:
+Yes. HelixScreen has a theme editor with built-in presets:
 
 1. Go to **Settings > Appearance**.
 2. Tap **Theme Colors** to open the theme editor.
-3. Pick a preset: Ayu, Bamboo, Catppuccin, ChatGPT, Cupertino, Dracula, Everforest, Gruvbox, Hazard, HelixScreen (the default), Kanagawa, Material Design, Midnight, Nord, One Dark, Petrol, Rose Pine, Solarized, Tokyo Night or Yami.
+3. Pick a preset: Ayu, Bamboo, Blueprint, Catppuccin, ChatGPT, Cupertino, Dracula, Ember, Everforest, Gruvbox, Hazard, HelixScreen (the default), Kanagawa, Material Design, Midnight, Nord, One Dark, Petrol, Rose Pine, Solarized, Tokyo Night or Yami.
 4. Switch between dark and light mode, and change individual colors if you like.
 
 For layout, use Edit Mode on the Home screen. **Settings > Display** also has a **UI Scale** choice, and each scale keeps its own home layout. See [Appearance](guide/settings/appearance.md).
+
+### Can I make the text bigger?
+
+Yes. Use **Settings > Display > UI Scale**. It makes text, icons and buttons bigger together, and it applies after HelixScreen restarts.
+
+- It offers only the sizes that fit your screen. An 800x480 screen gets 125% and 150%.
+- A bigger size fits less on each screen, so some screens use a more compact layout.
+- The smallest screens, such as 480x272, have no room for a bigger size.
+
+See [Display](guide/settings/display.md#ui-scale).
 
 ### Does it support multiple printers?
 
@@ -297,7 +309,7 @@ Yes, if an accelerometer is configured in Klipper. **Advanced > Calibration > In
 
 ### Does it support pressure advance tuning?
 
-Yes. **Advanced > Calibration > Pressure advance tuning** prints a small test tower that raises pressure advance with height. You pick the height band that looked best, and HelixScreen applies the result. See [Calibration & Tuning](guide/calibration.md#pressure-advance-tuning-test-tower).
+Yes. **Advanced > Calibration > Pressure advance** prints a small test tower that raises pressure advance with height (on a printer that measures it, tap **Print a test tower instead** on that screen). You pick the height band that looked best, and HelixScreen applies the result. See [Calibration & Tuning](guide/calibration.md#pressure-advance-tuning-test-tower).
 
 ### Does it support exclude objects?
 
@@ -316,7 +328,7 @@ Yes. Go to **Settings > Printing > Macro Buttons** and scroll to **Standard Macr
 
 That is deliberate. A load or unload heats the nozzle to the material's temperature, and HelixScreen turns the heater back off two minutes later so it does not stay hot. The delay lets you run several operations back to back, and a running print is never touched.
 
-If your filament system does its own cooldown (AFC does), turn ours off at **Settings > Printing > Cool nozzle after filament ops** so the two do not both drive the heater. It is a per-printer setting. See [Printing settings](guide/settings/printing.md#cool-nozzle-after-filament-ops).
+To keep the nozzle hot, turn off **Settings > Printing > Cool nozzle after filament ops**. It is a per-printer setting. Setting a new temperature within the two minutes also keeps it. A load that failed leaves the nozzle hot. See [What happens to the nozzle afterward](guide/filament.md#what-happens-to-the-nozzle-afterward).
 
 <a id="can-i-customize-the-printer-image-on-the-home-screen"></a>
 ### Can I change the printer picture on the home screen?
@@ -335,7 +347,7 @@ Yes. Tap the printer picture on the Home screen to open the Printer Manager, the
 
 ### What languages are supported?
 
-Thirteen: English, German, Spanish, French, Italian, Portuguese, Russian, Polish, Turkish, Dutch, Chinese, Japanese and Korean. English comes in US and UK (British) spelling. Change it in **Settings > Language & Time > Language**. The BTT K-Touch has no room for Chinese, Japanese, Korean or Turkish.
+English, German, Spanish, French, Italian, Portuguese, Russian, Polish, Turkish, Dutch, Chinese, Japanese and Korean. English comes in US and UK (British) spelling. Ukrainian can be chosen too, and reads in English until its translation arrives. Change it in **Settings > Language & Time > Language**. The BTT K-Touch has no room for Chinese, Japanese, Korean or Turkish.
 
 ### Does HelixScreen collect any data?
 
@@ -362,10 +374,12 @@ Go to **Settings > Appearance > Theme Colors**, browse the presets with a live p
 
 Tap **Tune** on the print status screen. It has:
 
-- **Print Speed**, from 50 to 200%
-- **Flow Rate**, from 75 to 125%
 - **Z-Offset**, with baby-step buttons for the first layer
-- **PA**, a live pressure advance row
+- **Speed**, from 50 to 200%
+- **Flow**, from 75 to 125%
+- **Pressure advance**: tap it to change it
+
+**Reset** puts back what the print was using before you changed anything.
 
 Fan speed is not on the Tune screen: tap a fan chip on the print status screen for the fan controls. See [Print Tune Overlay](guide/printing.md#print-tune-overlay).
 

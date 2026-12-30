@@ -114,6 +114,9 @@ class EspMoonrakerClient final : public IMoonrakerClient {
     void parse_objects(const json& objects) override;
     void clear_discovery_cache() override;
     void set_non_tool_extruders(std::vector<std::string> names) override;
+    [[nodiscard]] bool discovery_completed() const override {
+        return discovery_completed_.load();
+    }
     void
     set_on_hardware_discovered(std::function<void(const helix::PrinterDiscovery&)> cb) override;
     void set_on_discovery_complete(helix::DiscoveryCompleteCallback cb) override;
@@ -121,6 +124,8 @@ class EspMoonrakerClient final : public IMoonrakerClient {
 
     // --- Subscriptions & method callbacks ---
     SubscriptionId register_notify_update(helix::SharedCallback<void(const json&)> cb) override;
+    SubscriptionId
+    register_notify_frame(helix::SharedCallback<void(const NotificationPtr&)> cb) override;
     bool unsubscribe_notify_update(SubscriptionId id) override;
     void register_method_callback(const std::string& method, const std::string& handler_name,
                                   helix::SharedCallback<void(const json&)> cb) override;
@@ -233,7 +238,7 @@ class EspMoonrakerClient final : public IMoonrakerClient {
     // task spends that budget inside esp_transport_connect() when the address
     // is unreachable, and esp_websocket_client_stop() waits on STOPPED_BIT with
     // portMAX_DELAY for the task to come back — so a stop() issued from the
-    // LVGL thread inherits the connect budget as a freeze. ChangeHostModal is
+    // LVGL thread inherits the connect budget as a freeze. the Change Host page is
     // exactly that path: its connect() tears down the previous probe's client
     // while that one is still mid-connect to a bad address, which at the
     // configured 10s left the modal unresponsive for ten seconds.
@@ -310,7 +315,7 @@ class EspMoonrakerClient final : public IMoonrakerClient {
     // path and dispatch_status_update(). include_method_callbacks also fans out
     // to method_callbacks_ — true only for real inbound WS notifications; the
     // synthetic dispatch_status_update path is notify-only, matching desktop.
-    void dispatch_notification(const json& msg, bool include_method_callbacks);
+    void dispatch_notification(const NotificationPtr& frame, bool include_method_callbacks);
 
     // esp_timer trampoline → instance housekeeping (timeouts + FAILED).
     static void housekeeping_trampoline(void* arg);
@@ -463,7 +468,7 @@ class EspMoonrakerClient final : public IMoonrakerClient {
 
     // Callback maps.
     std::mutex callbacks_mutex_;
-    std::map<SubscriptionId, helix::SharedCallback<void(const json&)>> notify_callbacks_;
+    std::map<SubscriptionId, helix::SharedCallback<void(const NotificationPtr&)>> notify_callbacks_;
     std::atomic<uint64_t> next_subscription_id_{0};
     std::map<std::string, std::map<std::string, helix::SharedCallback<void(const json&)>>>
         method_callbacks_;

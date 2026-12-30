@@ -8,7 +8,6 @@
 
 #include "ui_ams_edit_overlay.h"
 #include "ui_nav_manager.h"
-#include "ui_obj_flags.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "ams_backend_mock.h"
@@ -19,18 +18,17 @@
 #include "moonraker_client_mock.h"
 #include "printer_capabilities_state.h"
 #include "printer_state.h"
-#include "spool_op_between.h"
 #include "spool_save_queue.h"
 #include "spoolman_manager.h"
 #include "spoolman_slot_saver.h"
 #include "spoolman_types.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
-#include "hv/json.hpp"
 
 using namespace helix;
 using namespace helix::ui;
@@ -43,34 +41,16 @@ class AmsEditOverlayViewTestAccess {
         return overlay_.find_widget(name);
     }
     void set_working_info(const SlotInfo& info) {
-        overlay_.working_info_ = info;
-    }
-    void call_update_ui() {
-        overlay_.update_ui();
-    }
-    int view() {
-        return lv_subject_get_int(&overlay_.view_mode_subject_);
-    }
-    void call_set_view(int v) {
-        overlay_.set_view(v);
+        overlay_.form_.working = info;
     }
     int spool_disagrees() {
         return lv_subject_get_int(&overlay_.spool_disagrees_subject_);
     }
-    int firmware_lacks_material() {
-        return lv_subject_get_int(&overlay_.firmware_lacks_material_subject_);
-    }
     std::string spool_disagreement_text() {
         return lv_subject_get_string(&overlay_.spool_disagreement_text_subject_);
     }
-    std::string selected_family() {
-        return overlay_.sel_.family;
-    }
     bool dirty() {
-        return overlay_.is_dirty();
-    }
-    int is_managed() {
-        return lv_subject_get_int(&overlay_.is_managed_subject_);
+        return overlay_.form_.is_dirty();
     }
     int clear_visible() {
         return lv_subject_get_int(&overlay_.clear_visible_subject_);
@@ -105,15 +85,11 @@ class AmsEditOverlayViewTestAccess {
     /// Confirm the form. A test that staged another link with set_working_info() stands for the
     /// control that names that operation.
     void call_handle_save() {
-        overlay_.handle_save(
-            helix::test::op_between(overlay_.original_info_, overlay_.working_info_));
+        overlay_.handle_save();
     }
     /// What a QR scan's result does to the open editor.
     void scan_spool(const SpoolInfo& spool) {
         overlay_.apply_scanned_spool(spool);
-    }
-    void tap_common_spool(size_t index) {
-        overlay_.handle_common_spool(index);
     }
     static int subject_int(const char* name) {
         return lv_subject_get_int(lv_xml_get_subject(nullptr, name));
@@ -126,9 +102,6 @@ class AmsEditOverlayViewTestAccess {
     }
     void call_product_chip(int i) {
         overlay_.handle_product_chip(i);
-    }
-    void call_confirm_panel() {
-        overlay_.confirm_brand_panel();
     }
     void show_save_problem(const char* message) {
         overlay_.show_save_problem(message);
@@ -143,9 +116,6 @@ class AmsEditOverlayViewTestAccess {
     int brand_selected() const {
         return lv_subject_get_int(const_cast<lv_subject_t*>(&overlay_.brand_selected_subject_));
     }
-    int product_selected() const {
-        return lv_subject_get_int(const_cast<lv_subject_t*>(&overlay_.product_selected_subject_));
-    }
     size_t panel_product_count() const {
         return overlay_.panel_products_.size();
     }
@@ -155,21 +125,18 @@ class AmsEditOverlayViewTestAccess {
     void call_switch_lane(int index) {
         overlay_.switch_lane(index);
     }
-    void call_handle_link_to_spoolman() {
-        overlay_.handle_link_to_spoolman();
-    }
     void call_assign_local() {
         overlay_.handle_assign_local();
     }
     void call_row_use(size_t row) {
         overlay_.handle_row_use(row);
     }
-    /// Clear Lane, confirmed.
-    void clear_lane() {
-        overlay_.send_clear(overlay_.clear_from_form());
-    }
+    /// New Spool, from the list over a holder that holds a spool, as the UI reaches it.
     void call_add_new_spool() {
-        overlay_.handle_add_new_spool();
+        if (helix::ui::screen(overlay_.editor_) != helix::ui::EditorScreen::Empty) {
+            overlay_.handle_new_spool();
+        }
+        overlay_.handle_start_new_spool();
     }
     /// The lane the spool on picker row @p row sits in, as the row says it.
     std::string picker_row_detail(size_t row) {
@@ -185,11 +152,8 @@ class AmsEditOverlayViewTestAccess {
     void call_populate_picker() {
         overlay_.populate_picker();
     }
-    void call_different_spool() {
-        overlay_.handle_different_spool();
-    }
-    int mode() {
-        return lv_subject_get_int(&overlay_.mode_subject_);
+    bool is_new() const {
+        return overlay_.editor_.state.is_new;
     }
     /// The page shown (AmsEditOverlay::kPage*).
     int page() {
@@ -197,7 +161,24 @@ class AmsEditOverlayViewTestAccess {
     }
     /// Show @p page the way its opening tap does.
     void open_page(int page) {
-        overlay_.set_page(page);
+        using helix::ui::SubScreen;
+        switch (page) {
+        case AmsEditOverlay::kPageList:
+            overlay_.handle_new_spool();
+            break;
+        case AmsEditOverlay::kPageFilament:
+            overlay_.open_sub(SubScreen::Filament);
+            break;
+        case AmsEditOverlay::kPageLane:
+            overlay_.open_sub(SubScreen::Lane);
+            break;
+        case AmsEditOverlay::kPageDetails:
+            overlay_.open_sub(SubScreen::Details);
+            break;
+        default:
+            overlay_.close_sub();
+            break;
+        }
     }
     int adding() {
         return lv_subject_get_int(&overlay_.adding_subject_);
@@ -226,7 +207,9 @@ class AmsEditOverlayViewTestAccess {
     static constexpr int kSaveWaiting = AmsEditOverlay::kSaveWaiting;
     static constexpr int kSaveFailed = AmsEditOverlay::kSaveFailed;
     void call_set_save_state(int state, const std::string& error) {
-        overlay_.set_save_state(state, error);
+        overlay_.editor_.state.saving = state == kSaveWaiting;
+        overlay_.editor_.state.error = state == kSaveFailed ? error : std::string();
+        overlay_.render();
     }
     std::vector<int> listed_ids() {
         std::vector<int> ids;
@@ -234,9 +217,6 @@ class AmsEditOverlayViewTestAccess {
             ids.push_back(overlay_.cached_spools_[r.index].id);
         }
         return ids;
-    }
-    void call_switch_to_editor() {
-        overlay_.set_view(AmsEditOverlay::kViewEditor);
     }
     /// Pick @p option in the named dropdown the way a touch does: set the
     /// widget's selection and send it value_changed, so the XML-registered
@@ -262,26 +242,28 @@ class AmsEditOverlayViewTestAccess {
         }
     }
     AmsEditOverlay::SpoolEditSelection sel() {
-        return overlay_.sel_;
+        return overlay_.form_.sel;
     }
     void set_sel(const AmsEditOverlay::SpoolEditSelection& sel) {
-        overlay_.sel_ = sel;
+        overlay_.form_.sel = sel;
         overlay_.rebuild_option_lists();
     }
     void stage_selection() {
-        overlay_.selection_moved_ = true;
-        overlay_.stage_selection_into_working();
+        overlay_.form_.selection_moved = true;
+        overlay_.form_.stage_selection(overlay_.loaded_catalog());
     }
     /// Stages the weight without saving it.
     void call_apply_weight(float grams) {
         overlay_.stage_weight(grams);
     }
-    /// What a confirmed weight does: stage it and save it.
-    void call_set_page(int page) {
-        overlay_.set_page(page);
+    /// Type a K into the Pressure advance row (nullopt is its clear button); the refusal, or "".
+    std::string stage_pressure_advance(std::optional<float> k) {
+        return overlay_.stage_pressure_advance(k);
     }
+    /// The keypad's weight, then Save.
     void confirm_weight(float grams) {
-        overlay_.apply_weight(grams);
+        overlay_.stage_weight(grams);
+        call_handle_save();
     }
     void set_tag(const helix::ams::TagReading& tag) {
         overlay_.tag_ = tag;
@@ -311,11 +293,8 @@ class AmsEditOverlayViewTestAccess {
         }
         return true;
     }
-    std::string detail_comment() const {
-        return overlay_.detail_working_.comment;
-    }
     int detail_id() const {
-        return overlay_.detail_working_.id;
+        return overlay_.form_.detail_working.id;
     }
     std::string dropdown_options(const char* name) {
         lv_obj_t* dd = overlay_.find_widget(name);
@@ -325,9 +304,13 @@ class AmsEditOverlayViewTestAccess {
     bool catalog_sheet_visible() const {
         return overlay_.catalog_sheet_ && overlay_.catalog_sheet_->is_visible();
     }
+    /// The sheet's root, or nullptr while it is not up.
+    lv_obj_t* catalog_sheet_root() const {
+        return catalog_sheet_visible() ? overlay_.catalog_sheet_->get_root() : nullptr;
+    }
     void hide_catalog_sheet() {
         if (catalog_sheet_visible()) {
-            overlay_.catalog_sheet_->hide();
+            overlay_.catalog_sheet_->close();
         }
     }
     std::string dropdown_selected(const char* name) {
@@ -340,42 +323,39 @@ class AmsEditOverlayViewTestAccess {
         return buf;
     }
     void set_details_color(uint32_t rgb) {
-        overlay_.details_color_ = rgb;
-        overlay_.details_color_set_ = true;
+        overlay_.form_.details_color = rgb;
+        overlay_.form_.details_color_set = true;
     }
     SlotInfo working_info() {
-        return overlay_.working_info_;
+        return overlay_.form_.working;
     }
     // Simulate the async Spoolman fetch in enter_spool_edit() that overwrites
-    // detail_original_/detail_working_ wholesale with the fetched record
+    // the form's detail_original/detail_working wholesale with the fetched record
     // (spool_weight_g = empty-spool CORE weight, not the filament total) and
     // repopulates the on-screen fields — exactly what the fetch callback does.
     void seed_detail_fetch(const SpoolInfo& spool) {
-        overlay_.detail_original_ = spool;
-        overlay_.detail_working_ = spool;
+        overlay_.form_.detail_original = spool;
+        overlay_.form_.detail_working = spool;
         overlay_.populate_detail_fields();
     }
     bool is_dirty() {
-        return overlay_.is_dirty();
+        return overlay_.form_.is_dirty();
     }
     /// The form confirmed with "Different filament?" already answered "update the spool".
     void save_to_record() {
         SpoolChange change = overlay_.change_from_form(SpoolOp::Edit);
         change.update_record = true;
-        send(std::move(change));
-    }
-    /// The form confirmed as a new Spoolman spool, whatever it is still missing.
-    void save_as_new_spool() {
-        send(overlay_.change_from_form(SpoolOp::CreateSpoolman));
-    }
-    void call_repopulate() {
-        overlay_.repopulate();
+        overlay_.save_change(std::move(change));
     }
     void call_open_color_page() {
         overlay_.open_color_page();
     }
-    void call_recent_color(int index) {
-        overlay_.handle_recent_color(index);
+    void call_color_chip(int index) {
+        overlay_.handle_color_chip(index);
+    }
+    /// The filament record Save would file the spool under, 0 for none.
+    int saved_filament_id() {
+        return overlay_.change_from_form(SpoolOp::Edit).chosen_filament_id;
     }
     /// The color row's shown swatches after the spool's dots, in order.
     std::vector<lv_obj_t*> row_swatches() {
@@ -409,22 +389,22 @@ class AmsEditOverlayViewTestAccess {
         overlay_.handle_color_mode(mode);
     }
     std::vector<uint32_t> draft_colors() {
-        return overlay_.draft_colors();
+        return overlay_.form_.draft_colors();
     }
     std::string draft_mode() {
-        return overlay_.draft_mode();
+        return overlay_.form_.draft_mode();
     }
     bool multi_set() {
-        return overlay_.multi_set_;
+        return overlay_.form_.multi_set;
     }
     void call_apply_color(uint32_t rgb) {
         overlay_.apply_color(rgb);
     }
     uint32_t details_color() {
-        return overlay_.details_color_;
+        return overlay_.form_.details_color;
     }
     bool details_color_set() {
-        return overlay_.details_color_set_;
+        return overlay_.form_.details_color_set;
     }
     void call_update_tag_badges() {
         overlay_.update_tag_badges();
@@ -437,11 +417,6 @@ class AmsEditOverlayViewTestAccess {
         lv_area_t a;
         lv_obj_get_click_area(w, &a);
         return a;
-    }
-    /// What NavigationManager's close callback runs when something other than
-    /// the editor closes it (a navbar tap).
-    void call_fire_completion(bool saved) {
-        overlay_.fire_completion(saved);
     }
     bool has_tag() const {
         return overlay_.tag_.has_value();
@@ -462,10 +437,10 @@ class AmsEditOverlayViewTestAccess {
         return lv_subject_get_string(&overlay_.save_wait_text_subject_);
     }
     bool closed() const {
-        return overlay_.completion_fired_;
+        return overlay_.closed_;
     }
     SlotInfo working_info() const {
-        return overlay_.working_info_;
+        return overlay_.form_.working;
     }
     /// The slot a Save would commit now.
     SlotInfo saving() const {
@@ -481,11 +456,6 @@ class AmsEditOverlayViewTestAccess {
         const char* t = lv_textarea_get_text(w);
         return t ? t : "";
     }
-    /// Forget the session's completion callback: it captures the test's
-    /// locals, which are gone by the time a fixture tears the editor down.
-    void drop_completion() {
-        overlay_.completion_callback_ = nullptr;
-    }
     void click(const char* name) {
         lv_obj_t* w = overlay_.find_widget(name);
         REQUIRE(w != nullptr);
@@ -497,13 +467,20 @@ class AmsEditOverlayViewTestAccess {
     }
 
   private:
-    void send(SpoolChange change) {
-        auto after = AmsEditOverlay::AfterSave::closing(!overlay_.keeps_editor_open());
-        after.session = overlay_.session_;
-        overlay_.send(std::move(change), after);
-    }
     AmsEditOverlay& overlay_;
 };
+
+/// Lane @p slot (or the external spool) as an opener passes it, each spool written there also
+/// handed to @p seen; a save holds whether or not a backend took it.
+inline SpoolPlace recording_place(int slot, std::function<void(const SlotInfo&)> seen) {
+    SpoolPlace place = slot == kExternalSpoolSlot ? external_place() : lane_place(slot);
+    place.commit = [lane = place.commit, seen = std::move(seen)](const SlotInfo& info) {
+        seen(info);
+        (void)lane(info);
+        return true;
+    };
+    return place;
+}
 
 inline void close_editor_overlay() {
     NavigationManager::instance().go_back();
@@ -518,7 +495,6 @@ struct EditorFixture : LVGLUITestFixture {
         auto& overlay = get_ams_edit_overlay();
         lv_obj_t* root = overlay.get_root();
         if (root && NavigationManager::instance().is_panel_in_stack(root)) {
-            AmsEditOverlayViewTestAccess(overlay).drop_completion();
             close_editor_overlay();
         }
     }
@@ -582,12 +558,5 @@ struct OverlayConsumerCommitFixture : EditorFixture {
         // The manager holds a raw pointer, and this fixture's api outlives it
         // by one member destruction at most.
         SpoolmanManager::instance().set_api(nullptr);
-    }
-
-    /// The production backend-slot completion-consumer body (AmsPanel /
-    /// AmsOverviewPanel): capture the pre-edit slot BEFORE the commit — its
-    /// unlink arm (clear the server active spool) needs the old link.
-    void commit_like_consumer(const AmsEditOverlay::EditResult& r) {
-        AmsEditOverlay::commit_result_to_lane(r);
     }
 };

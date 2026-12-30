@@ -41,7 +41,8 @@ bool publishes_last_query(ProbeSensorType type) {
 
 /// The status fields a probe is subscribed to; last_query first, for the types
 /// that publish it.
-constexpr const char* kProbeStatusFields[] = {"last_query", "last_z_result", "z_offset", "name"};
+constexpr const char* kProbeStatusFields[] = {"last_query", "last_probe_position", "last_z_result",
+                                              "z_offset", "name"};
 
 // One physical probe can register several objects: Klipper's probe modules,
 // Beacon and Cartographer all also register the generic probe object. Keep the
@@ -258,6 +259,25 @@ std::string probe_object_owner(const std::vector<SensorEntry>& entries,
     return candidates.size() == 1 ? candidates.front() : std::string();
 }
 
+// Eddy NG's nozzle alignment sensor is a probe_eddy_ng section too, but never
+// registers Klipper's probe object.
+bool is_nozzle_sensor(ProbeSensorType type, const std::string& name, const PrinterDiscovery& hw) {
+    const nlohmann::json* section = hw.section(name);
+    if (type != ProbeSensorType::EDDY_NG || section == nullptr || !section->is_object()) {
+        return false;
+    }
+    const auto it = section->find("bigfoot");
+    return it != section->end() && helix::json_util::as_bool(*it, false);
+}
+
+void drop_nozzle_sensors(std::vector<SensorEntry>& entries, const PrinterDiscovery& hw) {
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [&hw](const SensorEntry& e) {
+                                     return is_nozzle_sensor(type_of(e), e.klipper_name, hw);
+                                 }),
+                  entries.end());
+}
+
 void drop_alias_objects(std::vector<SensorEntry>& entries) {
     AliasRule rule;
     for (const auto& entry : entries) {
@@ -311,6 +331,7 @@ std::optional<float> seeded_z_offset(const std::string& name, const FoldedSectio
 
 void ProbeSensorManager::on_discovered(const PrinterDiscovery& hw) {
     auto& entries = entries_locked();
+    drop_nozzle_sensors(entries, hw);
     const FoldedSections folded = fold_config_sections(entries, hw);
     folded_probe_ = folded.probe;
     folded_z_offsets_.clear();
@@ -354,7 +375,14 @@ void ProbeSensorManager::on_discovered(const PrinterDiscovery& hw) {
 }
 
 nlohmann::json ProbeSensorManager::extra_subscriptions(const PrinterDiscovery& hw) const {
-    const auto names = hw.objects_of({hw::ObjectKind::Probe});
+    auto names = hw.objects_of({hw::ObjectKind::Probe});
+    names.erase(std::remove_if(names.begin(), names.end(),
+                               [&hw](const std::string& name) {
+                                   return is_nozzle_sensor(
+                                       static_cast<ProbeSensorType>(hw::classify_object(name).chip),
+                                       name, hw);
+                               }),
+                names.end());
     std::vector<ProbeSensorType> types;
     types.reserve(names.size());
     AliasRule rule;
@@ -412,9 +440,6 @@ bool ProbeSensorManager::parse_status(const nlohmann::json& status) {
         // z_offset survives on mainline, where no probe module publishes it.
         // The Creality K1/K2 and QIDI forks do, and K1's Z_OFFSET_APPLY_PROBE
         // changes it live.
-        if (const auto z = helix::json_util::read_field<float>(*sensor, "last_z_result")) {
-            state.last_z_result = *z;
-        }
         // A probe built from several folded sections (one inductance_coil per
         // U1 head) names the one in use; its configured offset applies until
         // the module publishes a live one.
@@ -429,6 +454,14 @@ bool ProbeSensorManager::parse_status(const nlohmann::json& status) {
         if (const auto offset = helix::json_util::read_field<float>(*sensor, "z_offset")) {
             state.z_offset = *offset;
             state.z_offset_known = true;
+        }
+        // Where last_z_result is gone, last_probe_position's Z is the same result
+        // with the probe's z_offset already taken off. Beacon's is XY only.
+        if (const auto z = helix::json_util::read_field<float>(*sensor, "last_z_result")) {
+            state.last_z_result = *z;
+        } else if (const auto* pos = helix::json_util::find_array(*sensor, "last_probe_position");
+                   pos != nullptr && pos->size() >= 3 && (*pos)[2].is_number()) {
+            state.last_z_result = (*pos)[2].get<float>() + state.z_offset;
         }
         // Klipper publishes a bool, Cartographer an int.
         const auto query = sensor->find("last_query");

@@ -51,7 +51,7 @@ struct AxisMax {
 struct PersonaHardware {
     std::array<std::string_view, 6> heaters;
     std::array<std::string_view, 8> sensors;
-    std::array<std::string_view, 10> fans;
+    std::array<std::string_view, 12> fans;
     std::array<std::string_view, 4> leds;
 };
 
@@ -169,6 +169,27 @@ inline constexpr PersonaHardware kMultiExtruderHardware = {
     {"heater_fan hotend_fan", "heater_fan hotend_fan1", "fan", "fan_generic exhaust_fan"},
     {"neopixel chamber_light"}};
 
+/// Sovol M1D, Essential and Advanced. The six docked nozzle heaters do not fit these
+/// lists: the mock adds them beside the toolchanger's (append_m1d_heaters()).
+inline constexpr PersonaHardware kSovolM1dHardware = {
+    {"heater_bed", "extruder"},
+    {"heater_bed", "extruder", "temperature_sensor Host_temp"},
+    {"fan_generic fan0", "fan_generic fan1", "fan_generic fan2", "fan_generic fan3",
+     "heater_fan extruder_fan", "heater_fan Nozzle_fan_1", "heater_fan Nozzle_fan_2",
+     "heater_fan Nozzle_fan_3", "heater_fan Nozzle_fan_4", "heater_fan Nozzle_fan_5",
+     "heater_fan Nozzle_fan_6"},
+    {"output_pin main_led", "neopixel feed_neopixel"}};
+
+inline constexpr PersonaHardware kSovolM1dAdvancedHardware = {
+    {"heater_bed", "extruder", "heater_generic chamber_temp"},
+    {"heater_bed", "extruder", "heater_generic chamber_temp",
+     "temperature_sensor chamber_outlet_temp", "temperature_sensor Host_temp"},
+    {"fan_generic fan0", "fan_generic fan1", "fan_generic fan2", "fan_generic fan3",
+     "heater_fan extruder_fan", "heater_fan Nozzle_fan_1", "heater_fan Nozzle_fan_2",
+     "heater_fan Nozzle_fan_3", "heater_fan Nozzle_fan_4", "heater_fan Nozzle_fan_5",
+     "heater_fan Nozzle_fan_6"},
+    {"output_pin main_led", "neopixel feed_neopixel"}};
+
 /// What a PrinterType presents to HelixScreen.
 struct PersonaDescriptor {
     std::string_view hostname; // printer.info hostname
@@ -274,6 +295,19 @@ struct PersonaDescriptor {
                 &kCreator5Hardware,
                 {},
                 {-5.0, -5.0, -10.0}};
+    case PrinterType::SOVOL_M1D:
+    case PrinterType::SOVOL_M1D_ADVANCED:
+        // The production tool changer backend drives it. The travel is T0's carriage.
+        return {"mock-printer",
+                {304.0, 305.0, 355.0},
+                "cartesian",
+                kHappyHareMmu | CARTOGRAPHER | kBme280Chamber | kHtu21dDryer | kEbbCanMcu |
+                    CHAMBER_SENSOR | kWidthSensor | kRunoutSensor | kLedEffects,
+                "",
+                true,
+                type == PrinterType::SOVOL_M1D ? &kSovolM1dHardware : &kSovolM1dAdvancedHardware,
+                {},
+                {-13.0, -1.0, -5.0}};
     case PrinterType::VORON_24:
         return {"mock-printer",
                 {175.0, 175.0, 300.0},
@@ -324,7 +358,7 @@ struct PersonaEntry {
 /// Every HELIX_MOCK_PRINTER value. Row 0 is the default persona. One row per
 /// line: scripts/screenshot.sh extracts the ids with sed.
 // clang-format off
-inline constexpr std::array<PersonaEntry, 17> kPersonas = {{
+inline constexpr std::array<PersonaEntry, 19> kPersonas = {{
     {"voron_24", PrinterType::VORON_24, "Voron 2.4", ""},
     {"voron_trident", PrinterType::VORON_TRIDENT, "Voron Trident", ""},
     {"k1", PrinterType::CREALITY_K1, "Creality K1", "Creality K1C"},
@@ -342,6 +376,8 @@ inline constexpr std::array<PersonaEntry, 17> kPersonas = {{
     {"cc2", PrinterType::ELEGOO_CC2, "Elegoo Centauri Carbon 2 Combo", ""},
     {"ad5x", PrinterType::FLASHFORGE_AD5X, "Flashforge AD5X (Z-Mod IFS)", ""},
     {"k2", PrinterType::CREALITY_K2_PLUS, "Creality K2 Plus", ""},
+    {"m1d", PrinterType::SOVOL_M1D, "Sovol M1D Essential", ""},
+    {"m1d_advanced", PrinterType::SOVOL_M1D_ADVANCED, "Sovol M1D Advanced", ""},
 }};
 // clang-format on
 

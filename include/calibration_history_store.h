@@ -14,6 +14,7 @@
 #include <ctime>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -82,7 +83,10 @@ class CalibrationHistory {
     /// database has no entry. A result recorded before a load succeeds is kept
     /// and written back with it; after a failed or unreadable load it waits for
     /// the next load() rather than overwriting what is stored.
-    void load(IMoonrakerAPI& api);
+    /// @p printer_id names the configured printer (Config::get_active_printer_id()).
+    /// A load for another one starts from nothing; a reload of the same one keeps
+    /// what is not yet written.
+    void load(IMoonrakerAPI& api, const std::string& printer_id = {});
     /// Cache and store @p step_id's result, dated today.
     void record(IMoonrakerAPI& api, const std::string& step_id, const std::string& summary,
                 const nlohmann::json& values);
@@ -96,8 +100,19 @@ class CalibrationHistory {
         return resume_;
     }
 
+    /// @p step_id succeeded on this printer since the app switched to it: what
+    /// the firmware's configuration says only after its next restart.
+    [[nodiscard]] bool recorded_this_session(const std::string& step_id) const {
+        return recorded_this_session_.count(step_id) > 0;
+    }
+
     /// @p step_id's last result, or nullptr when it never ran.
     [[nodiscard]] const HistoryEntry* entry(const std::string& step_id) const;
+    /// The step id the latest record() of this session wrote; empty before any. Dates
+    /// carry no time, so this is the only order between two same-day results.
+    [[nodiscard]] const std::string& last_recorded() const {
+        return last_recorded_;
+    }
     [[nodiscard]] const History& entries() const {
         return history_;
     }
@@ -118,18 +133,28 @@ class CalibrationHistory {
 
   private:
     void bump();
+    /// Read the stored document, then write what pending_ and resume_pending_ name.
     void save(IMoonrakerAPI& api);
+    void write_pending(IMoonrakerAPI& api, const nlohmann::json& stored);
     void merge_loaded(IMoonrakerAPI& api, History loaded, std::optional<ResumePoint> resume);
 
     History history_;
-    /// Recorded while no load has succeeded, not yet merged with its answer.
+    /// Recorded and not yet written.
     History pending_;
     std::optional<ResumePoint> resume_;
-    /// set_resume() ran while no load had succeeded: its point replaces the loaded one.
+    /// Step ids record() has seen since the last clear().
+    std::set<std::string> recorded_this_session_;
+    /// resume_ is not yet written: a load answering meanwhile does not replace it.
     bool resume_pending_ = false;
     /// A load() has answered with the stored history, or that there is none.
     bool loaded_ = false;
+    /// Bumped by every load() and clear(): an older load's answer is dropped.
     uint64_t generation_ = 0;
+    /// Bumped by clear() alone: what a save in flight belongs to.
+    uint64_t epoch_ = 0;
+    /// The printer the cache belongs to, once a load has named one.
+    std::optional<std::string> printer_id_;
+    std::string last_recorded_;
     helix::Subject version_;
     SubjectManager subjects_;
     helix::AsyncLifetimeGuard lifetime_;

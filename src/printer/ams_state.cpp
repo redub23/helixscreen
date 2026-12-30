@@ -13,10 +13,12 @@
 
 #include "ams_state.h"
 
+#include "ams_active_spool_switcher.h"
 #include "ams_backend_registry.h"
 #include "ams_bypass_policy.h"
 #include "ams_dryer.h"
 #include "ams_feeder_control.h"
+#include "ams_firmware_spool_link.h"
 #include "ams_gate_selector.h"
 #include "ams_lane_empty_settle.h"
 #include "ams_lane_faults.h"
@@ -46,6 +48,7 @@
 #include "filament_database.h"
 #include "filament_display_name.h"
 #include "filament_sensor_manager.h"
+#include "format_utils.h"
 #include "helix_lvgl_anomaly.h"
 #include "helix_psram_attr.h"
 #include "i_moonraker_api.h"
@@ -307,8 +310,24 @@ AmsState::~AmsState() {
     registry_.release_all();
 }
 
+void AmsState::drop_unstated_switchers(const nlohmann::json& whole_status) {
+    for (const auto& backend : registry_.backends()) {
+        if (auto* report = backend ? backend->as<IActiveSpoolSwitcherReport>() : nullptr) {
+            report->drop_unstated_switchers(whole_status);
+        }
+    }
+}
+
 void AmsState::init_backend_from_hardware(const helix::PrinterDiscovery& hardware,
                                           IMoonrakerAPI* api, IMoonrakerClient* client) {
+    // A backend outlives a Klipper restart, which can remove the object that said it
+    // switches the active spool.
+    for (const auto& backend : registry_.backends()) {
+        if (auto* report = backend ? backend->as<IActiveSpoolSwitcherReport>() : nullptr) {
+            report->retain_switchers(hardware.printer_objects());
+        }
+    }
+
     const auto& systems = hardware.detected_ams_systems();
     if (systems.empty()) {
         spdlog::debug("[AMS State] No AMS systems detected, skipping");
@@ -466,7 +485,10 @@ void AmsState::clear_backends() {
     runout_grace_.reset();
     // What each lane's tag last named belongs to the departing backend's lanes.
     tag_link_tracker_.clear();
+    firmware_link_tracker_.clear();
     tag_pairing_tracker_.clear();
+    tag_moves_.clear();
+    tag_undos_.clear();
     // A hold describes an operation on the departing backend.
     optimistic_action_until_.reset();
     // Every trace describes the departing backend's buffers.
@@ -556,7 +578,7 @@ void AmsState::reset_backend_subjects() {
         lv_subject_set_int(&env_ind_drying_active_[i], 0);
         lv_subject_set_string(&env_ind_drying_text_[i], "");
     }
-    mirror_detail_env_subjects(nullptr, nullptr);
+    mirror_detail_env_subjects({});
 
     // Lanes, the loaded card, dryer, clog meter and endless spool, through the same
     // empty-state paths the sync uses.
@@ -603,6 +625,14 @@ bool AmsState::active_spool_describes_bypass() const {
 
 AmsBackend* AmsState::get_backend() const {
     return registry_.get(0);
+}
+
+bool AmsState::lane_seated() const {
+    const AmsBackend* backend = get_backend();
+    if (!backend || backend->is_bypass_active()) {
+        return false;
+    }
+    return backend->get_system_info().current_slot >= 0 && backend->is_filament_loaded();
 }
 
 int AmsState::lane_holding_spool(const LinkedSpool& link, int except) const {
@@ -715,10 +745,13 @@ void AmsState::sync_from_backend() {
         // a removal: the spool in them never left.
         if (const SlotInfo* slot = info.get_slot_global(i); slot && !info.slot_absent(i)) {
             sync_tag_spool_link(*backend, i, *slot);
+            sync_firmware_spool_link(*backend, i);
         }
     }
 
-    sync_tool_routing(backend, info);
+    if (sync_tool_routing(backend, info)) {
+        any_slot_changed = true;
+    }
 
     sync_lanes_emptied(backend, info);
     report_dropped_local_links(*backend);
@@ -1143,7 +1176,7 @@ void AmsState::sync_bypass(AmsBackend* backend, const AmsSystemInfo& info) {
                           ext_spool.has_value() ? ext_spool->material.c_str() : "");
 }
 
-void AmsState::sync_tool_routing(AmsBackend* backend, const AmsSystemInfo& info) {
+bool AmsState::sync_tool_routing(AmsBackend* backend, const AmsSystemInfo& info) {
     // Detect routing changes and bump tool_map_version_ so the gcode renderer
     // refreshes tool colors.
     //
@@ -1159,7 +1192,9 @@ void AmsState::sync_tool_routing(AmsBackend* backend, const AmsSystemInfo& info)
         int v = lv_subject_get_int(&tool_map_version_);
         lv_subject_set_int(&tool_map_version_, v + 1);
         spdlog::debug("[AmsState] tool routing changed, version now {}", v + 1);
+        return true;
     }
+    return false;
 }
 
 namespace {
@@ -1174,6 +1209,11 @@ bool klippy_reads_ready(int klippy_state) {
 void AmsState::set_lane_edit_listener(LaneEditListener listener) {
     assert_main_thread();
     lane_edit_listener_ = std::move(listener);
+}
+
+void AmsState::set_tag_move_listener(TagMoveListener listener) {
+    assert_main_thread();
+    tag_move_listener_ = std::move(listener);
 }
 
 void AmsState::report_dropped_local_links(AmsBackend& backend) {
@@ -1332,8 +1372,20 @@ std::optional<AmsState::ToolLane> AmsState::lane_feeding_tool(int tool) const {
             }
         }
     }
+    return lane_mapped_to_tool(tool);
+}
+
+std::optional<AmsState::ToolLane> AmsState::lane_feeding_gcode_tool(int tool_number) const {
+    const AmsBackend* backend = get_backend();
+    if (backend && backend->owns_tool_mapping_table() && !backend->tool_numbers_name_lanes()) {
+        return lane_mapped_to_tool(tool_number);
+    }
+    return lane_feeding_tool(tool_number);
+}
+
+std::optional<AmsState::ToolLane> AmsState::lane_mapped_to_tool(int tool) const {
     AmsBackend* backend = get_backend();
-    if (!backend) {
+    if (!backend || tool < 0) {
         return std::nullopt;
     }
     const AmsSystemInfo info = backend->get_system_info();
@@ -1484,7 +1536,16 @@ void AmsState::sync_unit_environment(AmsBackend* backend, const AmsSystemInfo& i
         lv_subject_set_int(&env_ind_drying_active_[i], 0);
     }
 
-    mirror_detail_env_subjects(backend, &info);
+    // The detail mirror takes its unit's value whatever that unit's index, so one past
+    // the per-unit subject cap shows its own readings.
+    UnitEnvIndicator detail;
+    for (size_t k = 0; k < info.units.size(); ++k) {
+        if (info.units[k].unit_index == detail_env_unit_) {
+            detail = indicators[k];
+            break;
+        }
+    }
+    mirror_detail_env_subjects(detail);
 }
 
 AmsState::UnitEnvIndicator AmsState::compute_unit_env_indicator(AmsBackend* backend,
@@ -1540,12 +1601,8 @@ AmsState::UnitEnvIndicator AmsState::compute_unit_env_indicator(AmsBackend* back
         // Compact countdown for the small indicator; none for a time left nobody reports.
         const int left = dryer.known_remaining_min();
         if (left >= 0) {
-            char drying_buf[kEnvIndDryingBufSize];
-            if (left >= 60)
-                snprintf(drying_buf, sizeof(drying_buf), "%d:%02d", left / 60, left % 60);
-            else
-                snprintf(drying_buf, sizeof(drying_buf), "%d min", left);
-            out.drying_text = drying_buf;
+            out.drying_text =
+                left >= 60 ? helix::format::hours_minutes(left) : fmt::format("{} min", left);
         }
     }
     return out;
@@ -1618,6 +1675,7 @@ bool AmsState::clear_unused_slot_subjects(int total_slots) {
         if (lv_subject_get_int(&slot_drying_[i]) != idle) {
             lv_subject_set_int(&slot_drying_[i], idle);
         }
+        slot_tool_keys_[i].clear();
         // Clear material for unused slots — bump so the label clears (#1065)
         if (strcmp(lv_subject_get_string(&slot_materials_[i]), "") != 0) {
             lv_subject_set_string(&slot_materials_[i], "");
@@ -1727,10 +1785,13 @@ bool AmsState::write_slot_subjects(AmsBackend& backend, int slot_index, const Sl
         changed = true;
     }
 
-    // Measured remaining length, "" when the backend publishes none. The slot
-    // shows it under its material; weight has its own surfaces.
-    std::string remaining = slot.remaining_length_display();
+    // What is left on the spool, for the line under the slot's material.
+    const std::string remaining = slot.remaining_lane_text();
     if (strcmp(lv_subject_get_string(&slot_remaining_[slot_index]), remaining.c_str()) != 0) {
+        // The first line in a unit, or its last gone, lays the unit's labels out again.
+        if (remaining.empty() || lv_subject_get_string(&slot_remaining_[slot_index])[0] == '\0') {
+            changed = true;
+        }
         lv_subject_set_string(&slot_remaining_[slot_index], remaining.c_str());
     }
 
@@ -1746,6 +1807,13 @@ bool AmsState::write_slot_subjects(AmsBackend& backend, int slot_index, const Sl
     // material delta still bumps the version (#1065).
     if (strcmp(lv_subject_get_string(&slot_materials_[slot_index]), slot.material.c_str()) != 0) {
         lv_subject_set_string(&slot_materials_[slot_index], slot.material.c_str());
+        changed = true;
+    }
+    // The tools the lane feeds: the slot's badge reads them.
+    std::vector<int> tool_key{slot.mapped_tool};
+    tool_key.insert(tool_key.end(), slot.lane_tools.begin(), slot.lane_tools.end());
+    if (slot_tool_keys_[slot_index] != tool_key) {
+        slot_tool_keys_[slot_index] = std::move(tool_key);
         changed = true;
     }
     // The name the card shows above the material. A different spool of the
@@ -1800,6 +1868,7 @@ void AmsState::update_slot(int slot_index) {
 
         if (const auto info = read_system_info(); info && !info->slot_absent(slot_index)) {
             sync_tag_spool_link(*backend, slot_index, slot);
+            sync_firmware_spool_link(*backend, slot_index);
         }
 
         spdlog::trace("[AMS State] Updated slot {} - color=0x{:06X}, status={}", slot_index,
@@ -1872,22 +1941,6 @@ void AmsState::on_backend_event(const std::string& event, const std::string& dat
         // so an optimistic action held over the backend's silence ends with it.
         queue_sync(true, -1, /*ends_operation=*/true);
         spdlog::warn("[AMS State] Backend error - {}", data);
-    } else if (event == AmsBackend::kEventOperationIgnored) {
-        spdlog::warn("[AMS State] Firmware answered without starting: {}", data);
-        helix::ui::queue_update("AmsState::operation_ignored", []() {
-            if (ams_state_detail::shutting_down()) {
-                return;
-            }
-            auto& ams = AmsState::instance();
-            ams.release_optimistic_action();
-            ams.sync_from_backend();
-            ams.bump_data_revision();
-            lv_subject_set_int(&ams.ams_operation_ignored_,
-                               lv_subject_get_int(&ams.ams_operation_ignored_) + 1);
-        });
-    } else if (event == AmsBackend::kEventAttentionRequired) {
-        queue_sync(true, -1);
-        spdlog::warn("[AMS State] Attention required - {}", data);
     } else if (event == AmsBackend::kEventEndlessSpoolRefused) {
         // The switch flipped itself on the tap; the backend's state never moved,
         // so an unchanged set would not notify. Re-announce it.
@@ -1995,26 +2048,19 @@ std::shared_ptr<const AmsSystemInfo> AmsState::system_info() const {
 void AmsState::set_detail_env_unit(int unit) {
     assert_main_thread();
     detail_env_unit_ = unit;
-    if (auto* backend = get_backend()) {
-        const AmsSystemInfo info = backend->get_system_info();
-        mirror_detail_env_subjects(backend, &info);
-    } else {
-        mirror_detail_env_subjects(nullptr, nullptr);
-    }
-}
-
-void AmsState::mirror_detail_env_subjects(AmsBackend* backend, const AmsSystemInfo* info) {
-    // Computed straight from the detail unit's data, so any unit index shows its own
-    // readings regardless of the per-unit subject cap.
     UnitEnvIndicator e;
-    if (backend && info) {
-        for (const auto& unit : info->units) {
-            if (unit.unit_index == detail_env_unit_) {
-                e = compute_unit_env_indicator(backend, unit);
+    if (auto* backend = get_backend()) {
+        for (const auto& u : backend->get_system_info().units) {
+            if (u.unit_index == detail_env_unit_) {
+                e = compute_unit_env_indicator(backend, u);
                 break;
             }
         }
     }
+    mirror_detail_env_subjects(e);
+}
+
+void AmsState::mirror_detail_env_subjects(const UnitEnvIndicator& e) {
     set_string_if_changed(&env_ind_detail_temp_text_, e.temp_text);
     set_string_if_changed(&env_ind_detail_humidity_text_, e.humidity_text);
     lv_subject_set_int(&env_ind_detail_humidity_, e.humidity_x10);
@@ -2131,6 +2177,33 @@ std::optional<ErrorEvent> AmsState::standing_fault() const {
         keep_lane_actions_named(fault->recovery_actions, backend->lane_named_in(fault_cause_));
     }
     return fault;
+}
+
+std::optional<std::string> AmsState::standing_fault_summary(const std::set<int>& tools_used) const {
+    constexpr size_t kMaxChars = 90;
+    std::string text;
+    if (const auto fault = standing_fault()) {
+        text = !fault->detail.empty() ? fault->detail : fault->title;
+    } else if (const AmsBackend* backend = get_backend()) {
+        // The ERROR action is no live report: it can outlast the fault.
+        const auto live = backend->live_fault_text(tools_used);
+        if (!live) {
+            return std::nullopt;
+        }
+        text = *live;
+    } else {
+        return std::nullopt;
+    }
+    if (const auto eol = text.find('\n'); eol != std::string::npos) {
+        text.resize(eol);
+    }
+    while (!text.empty() && (text.back() == '.' || text.back() == ' ')) {
+        text.pop_back();
+    }
+    if (text.size() > kMaxChars) {
+        text = std::string(helix::text_io::utf8_prefix(text, kMaxChars)) + "...";
+    }
+    return text.empty() ? std::string(lv_tr("Filament System Error")) : text;
 }
 
 void AmsState::recompute_action_detail() {
@@ -2541,6 +2614,10 @@ void AmsState::set_current_slot_header(AmsBackend& backend, const AmsSystemInfo&
             text = slot_label;
         }
     }
+    // A lane that carries several tools says so, as its badge does: the tool in use and a
+    // count of the rest. The lane's menu names them all.
+    if (const SlotInfo* slot = sys.get_slot_global(slot_index); slot && slot->lane_tools.size() > 1)
+        text += " · " + helix::ui::lane_tool_badge_text(slot->mapped_tool, slot->lane_tools);
     if (text != lv_subject_get_string(&current_slot_text_)) {
         lv_subject_set_string(&current_slot_text_, text.c_str());
     }
@@ -2593,7 +2670,8 @@ void AmsState::sync_current_loaded_from_backend(const AmsSystemInfo& primary_inf
     last_synced_filament_loaded_ = filament_loaded;
     // Each load re-asserts its spool: the server's active spool may have been
     // cleared since this lane last loaded (a print's end, another client).
-    if (loaded_identity_changed) {
+    // Whatever else switches the spool moves it, so the load is asserted again once it stops.
+    if (loaded_identity_changed || helix::printer_switches_active_spool_now()) {
         last_synced_spoolman_id_ = 0;
     }
 
@@ -2742,7 +2820,8 @@ void AmsState::sync_current_loaded_from_backend(const AmsSystemInfo& primary_inf
 // Slot edit commit (single authority for spool assignment changes)
 
 void AmsState::clear_active_spool_if(int spool_id) {
-    if (api_ == nullptr || spool_id <= 0) {
+    // A component that reports it switches the active spool clears it itself (SPEC.md §6.3).
+    if (api_ == nullptr || spool_id <= 0 || helix::component_switches_active_spool_now()) {
         return;
     }
     api_->spoolman().get_spoolman_status(
@@ -2782,6 +2861,13 @@ bool AmsState::external_spool_feeds() const {
 
 AmsError AmsState::commit_slot_edit(int slot_index, const SlotInfo& original, const SlotInfo& info,
                                     SlotEditOrigin origin) {
+    if (origin == SlotEditOrigin::User) {
+        tag_moves_.erase(slot_index);
+        // A record belongs to the pick that wrote it; another edit of the lane's spool ends it.
+        if (undoing_slot_ != slot_index && info.spoolman_id != original.spoolman_id) {
+            tag_undos_.erase(slot_index);
+        }
+    }
     AmsError err = commit_slot_edit_unrecorded(slot_index, original, info);
     // Before the result is kept: the listener may take the spool off another lane, which
     // commits an edit of its own.
@@ -2789,14 +2875,51 @@ AmsError AmsState::commit_slot_edit(int slot_index, const SlotInfo& original, co
         lane_edit_listener_(slot_index, original, info, origin);
     }
     last_slot_edit_ = std::make_pair(slot_index, err);
+    if (origin == SlotEditOrigin::User && tag_pairings_ && undoing_slot_ == slot_index) {
+        if (err.success() || err.partially_applied) {
+            restore_tag_pairing(slot_index, original.spoolman_id);
+        }
+        return err;
+    }
     // A spool the user links while a tag is seated says which spool carries it.
     if (origin == SlotEditOrigin::User && tag_pairings_ && info.spoolman_id > 0 &&
         info.spoolman_id != original.spoolman_id && (err.success() || err.partially_applied)) {
         const std::string uid = tag_pairing_tracker_.lane_uid(slot_index);
         if (const auto pick = tag_pairing_tracker_.user_picked(slot_index, info.spoolman_id)) {
-            store_tag_pairing(slot_index, uid, *pick);
+            if (!hold_tag_move(slot_index, uid, *pick)) {
+                store_tag_pairing(slot_index, uid, *pick);
+            }
         }
     }
+    return err;
+}
+
+AmsError AmsState::drop_slot_record(int slot_index) {
+    assert_main_thread();
+    AmsBackend* backend = get_backend();
+    if (!backend || connection_lost_ || !backend->lane_records_ready()) {
+        return AmsErrorHelper::not_connected();
+    }
+    const int spool = backend->get_slot_info(slot_index).spoolman_id;
+    if (backend->slot_is_actively_loaded(slot_index)) {
+        clear_active_spool_if(spool);
+    }
+    if (spool > 0) {
+        SpoolmanManager::invalidate_identity(spool);
+    }
+    backend->clear_slot_override(slot_index);
+    backend->on_spool_replaced(slot_index);
+    sync_from_backend();
+    return AmsErrorHelper::success();
+}
+
+AmsError AmsState::undo_slot_edit(int slot_index, const SlotInfo& after, const SlotInfo& before) {
+    undoing_slot_ = slot_index;
+    // The filament goes back; the tool the lane serves is not the edit's to restore.
+    SlotInfo restored = before;
+    restored.mapped_tool = after.mapped_tool;
+    const AmsError err = commit_slot_edit(slot_index, after, restored, SlotEditOrigin::User);
+    undoing_slot_ = -1;
     return err;
 }
 
@@ -2830,23 +2953,8 @@ AmsError AmsState::commit_slot_edit_unrecorded(int slot_index, const SlotInfo& o
                         lv_tr("Loading lane details. Try again in a moment."));
     }
 
-    // S1 — server-side active spool (fire-and-forget, warn on failure). The
-    // active spool is the one feeding the toolhead, so only an edit on the
-    // loaded lane sets or clears it. It sets one unless the printer takes the
-    // link itself (helix_sets_active_spool_on_edit). An unlink clears the
-    // spool it unlinked whoever switches spools, since no firmware drops a
-    // link Moonraker holds.
-    if (api_ && backend->slot_is_actively_loaded(slot_index)) {
-        if (info.spoolman_id > 0 && helix_sets_active_spool_on_edit(backend)) {
-            api_->spoolman().set_active_spool(
-                info.spoolman_id, []() {},
-                [](const MoonrakerError& err) {
-                    spdlog::warn("[AmsState] Failed to set active spool: {}", err.message);
-                });
-        } else if (info.spoolman_id == 0) {
-            clear_active_spool_if(original.spoolman_id);
-        }
-    }
+    // Read before the write below, which may move what the lane reports.
+    const bool on_loaded_lane = backend->slot_is_actively_loaded(slot_index);
 
     // S6 — stale identity otherwise survives until a server 404
     if (original.spoolman_id > 0 && original.spoolman_id != info.spoolman_id) {
@@ -2861,6 +2969,25 @@ AmsError AmsState::commit_slot_edit_unrecorded(int slot_index, const SlotInfo& o
     // error still returns below, so the caller's toast still shows.
     if (!err.success() && !err.partially_applied) {
         return err;
+    }
+
+    // S1 — server-side active spool (fire-and-forget, warn on failure). The
+    // active spool is the one feeding the toolhead, so only an edit on the
+    // loaded lane sets or clears it, and only once the backend takes the edit: a
+    // refused one changes nothing. It sets one unless the printer takes the
+    // link itself (helix_sets_active_spool_on_edit). An unlink clears the
+    // spool it unlinked whoever switches spools, since no firmware drops a
+    // link Moonraker holds.
+    if (api_ && on_loaded_lane) {
+        if (info.spoolman_id > 0 && helix_sets_active_spool_on_edit(backend)) {
+            api_->spoolman().set_active_spool(
+                info.spoolman_id, []() {},
+                [](const MoonrakerError& err) {
+                    spdlog::warn("[AmsState] Failed to set active spool: {}", err.message);
+                });
+        } else if (info.spoolman_id == 0) {
+            clear_active_spool_if(original.spoolman_id);
+        }
     }
 
     // S4 + S7
@@ -2914,26 +3041,78 @@ void AmsState::sync_tag_spool_link(AmsBackend& backend, int slot_index, const Sl
     if (!api_ || !get_printer_state().is_spoolman_available()) {
         return;
     }
-    tag_link_tracker_.begin_lookup(slot_index, spool_id, slot.spoolman_id);
-    spdlog::info("[AMS State] Slot {} tag names Spoolman spool {}; looking it up", slot_index,
-                 spool_id);
+    look_up_wanted_spool(&AmsState::tag_link_tracker_, slot_index, spool_id, slot.spoolman_id,
+                         "tag", &AmsState::finish_tag_spool_link);
+}
+
+void AmsState::look_up_wanted_spool(helix::ams::TagSpoolLinkTracker AmsState::*tracker,
+                                    int slot_index, int spool_id, int lane_spoolman_id,
+                                    const char* source,
+                                    void (AmsState::*finish)(int, int,
+                                                             const std::optional<SpoolInfo>&)) {
+    (this->*tracker).begin_lookup(slot_index, spool_id, lane_spoolman_id);
+    spdlog::info("[AMS State] Slot {} {} names Spoolman spool {}; looking it up", slot_index,
+                 source, spool_id);
     auto tok = async_lifetime_.token();
     api_->spoolman().get_spoolman_spool(
         spool_id,
-        [tok, slot_index, spool_id](const std::optional<SpoolInfo>& spool) {
-            tok.defer("AmsState::tag_spool_link", [slot_index, spool_id, spool]() {
-                AmsState::instance().finish_tag_spool_link(slot_index, spool_id, spool);
+        [tok, slot_index, spool_id, finish](const std::optional<SpoolInfo>& spool) {
+            tok.defer("AmsState::wanted_spool", [slot_index, spool_id, spool, finish]() {
+                (AmsState::instance().*finish)(slot_index, spool_id, spool);
             });
         },
-        [tok, slot_index, spool_id](const MoonrakerError& err) {
-            spdlog::warn("[AMS State] Slot {} tag names Spoolman spool {}, and the lookup "
+        [tok, slot_index, spool_id, source, tracker](const MoonrakerError& err) {
+            spdlog::warn("[AMS State] Slot {} {} names Spoolman spool {}, and the lookup "
                          "failed: {}",
-                         slot_index, spool_id, err.message);
-            tok.defer("AmsState::tag_spool_link_failed", [slot_index, spool_id]() {
-                AmsState::instance().tag_link_tracker_.lookup_failed(slot_index, spool_id);
+                         slot_index, source, spool_id, err.message);
+            tok.defer("AmsState::wanted_spool_failed", [slot_index, spool_id, tracker]() {
+                (AmsState::instance().*tracker).lookup_failed(slot_index, spool_id);
             });
         },
         /*silent=*/true);
+}
+
+void AmsState::sync_firmware_spool_link(AmsBackend& backend, int slot_index) {
+    const auto* links = backend.as<helix::IFirmwareSpoolLink>();
+    if (links == nullptr) {
+        return;
+    }
+    // Shown to the tracker as a lane linked to nothing: the backend already
+    // judged that the firmware's spool replaces the lane's.
+    helix::ams::TagSpoolSighting sighting;
+    sighting.tag_spool_id = links->firmware_spool_to_link(slot_index);
+    sighting.occupied = sighting.tag_spool_id.has_value();
+    const std::optional<int> want = firmware_link_tracker_.observe(slot_index, sighting);
+    if (!want || !api_ || !get_printer_state().is_spoolman_available()) {
+        return;
+    }
+    look_up_wanted_spool(&AmsState::firmware_link_tracker_, slot_index, *want,
+                         sighting.lane_spoolman_id, "firmware",
+                         &AmsState::finish_firmware_spool_link);
+}
+
+void AmsState::finish_firmware_spool_link(int slot_index, int spool_id,
+                                          const std::optional<SpoolInfo>& spool) {
+    assert_main_thread();
+    AmsBackend* backend = get_backend();
+    const auto* links = backend ? backend->as<helix::IFirmwareSpoolLink>() : nullptr;
+    // The firmware moved on, or the user linked the lane, while the lookup ran.
+    if (!links || links->firmware_spool_to_link(slot_index) != spool_id) {
+        firmware_link_tracker_.settle(slot_index, spool_id);
+        return;
+    }
+    if (!spool) {
+        spdlog::warn("[AMS State] Slot {} firmware names Spoolman spool {}, which doesn't exist",
+                     slot_index, spool_id);
+        firmware_link_tracker_.settle(slot_index, spool_id);
+        return;
+    }
+    const SpoolLink link = link_spool_to_slot(slot_index, *spool);
+    if (!link.error.success() && !link.error.partially_applied) {
+        spdlog::warn("[AMS State] Slot {} could not follow the firmware to Spoolman spool {}: {}",
+                     slot_index, spool_id, link.error.technical_msg);
+        firmware_link_tracker_.lookup_failed(slot_index, spool_id);
+    }
 }
 
 void AmsState::set_spool_tag_pairings(std::shared_ptr<helix::ams::ISpoolTagPairings> pairings) {
@@ -2941,6 +3120,8 @@ void AmsState::set_spool_tag_pairings(std::shared_ptr<helix::ams::ISpoolTagPairi
     tag_pairings_ = std::move(pairings);
     ++tag_pairings_generation_;
     tag_pairing_tracker_.clear();
+    tag_moves_.clear();
+    tag_undos_.clear();
 }
 
 std::optional<int> AmsState::sync_tag_pairing(AmsBackend& backend, int slot_index, bool reads_uid) {
@@ -2980,12 +3161,111 @@ std::optional<int> AmsState::sync_tag_pairing(AmsBackend& backend, int slot_inde
             });
     }
     if (const std::optional<int> pick = tag_pairing_tracker_.observe(slot_index, uid)) {
-        store_tag_pairing(slot_index, uid, *pick);
+        if (hold_tag_move(slot_index, uid, *pick)) {
+            // The pick was the user's, made before the pairing answer came.
+            if (tag_move_listener_) {
+                tag_move_listener_(slot_index, backend.get_slot_info(slot_index));
+            }
+        } else {
+            store_tag_pairing(slot_index, uid, *pick);
+        }
     }
     return tag_pairing_tracker_.lane_spool(slot_index);
 }
 
+bool AmsState::hold_tag_move(int slot_index, const std::string& uid, int spool_id) {
+    const std::optional<int> from = tag_pairing_tracker_.paired_spool(uid);
+    if (!from || *from == spool_id) {
+        return false;
+    }
+    tag_moves_[slot_index] = TagMove{uid, *from, spool_id, false};
+    return true;
+}
+
+std::optional<int> AmsState::tag_move_question(int slot_index, int spool_id) {
+    const auto it = tag_moves_.find(slot_index);
+    if (it == tag_moves_.end() || it->second.asked || it->second.to != spool_id) {
+        return std::nullopt;
+    }
+    it->second.asked = true;
+    return it->second.from;
+}
+
+bool AmsState::confirm_tag_move(int slot_index, int spool_id) {
+    const auto it = tag_moves_.find(slot_index);
+    if (it == tag_moves_.end() || it->second.to != spool_id) {
+        return false;
+    }
+    const TagMove move = it->second;
+    tag_moves_.erase(it);
+    const AmsBackend* backend = get_backend();
+    if (!tag_pairings_ || backend == nullptr ||
+        tag_pairing_tracker_.lane_uid(slot_index) != move.uid ||
+        backend->get_slot_info(slot_index).spoolman_id != spool_id ||
+        tag_pairing_tracker_.paired_spool(move.uid) == spool_id) {
+        return false;
+    }
+    store_tag_pairing(slot_index, move.uid, spool_id);
+    return true;
+}
+
+void AmsState::restore_tag_pairing(int slot_index, int undone_spool) {
+    const auto it = tag_undos_.find(slot_index);
+    if (it == tag_undos_.end()) {
+        return;
+    }
+    const TagUndo undo = it->second;
+    tag_undos_.erase(it);
+    if (undo.pick != undone_spool || tag_pairing_tracker_.lane_uid(slot_index) != undo.uid ||
+        tag_pairing_tracker_.paired_spool(undo.uid) != undo.pick) {
+        return;
+    }
+    if (undo.prior > 0) {
+        write_tag_pairing(slot_index, undo.uid, undo.prior);
+        return;
+    }
+    // The store is asked first: a pairing someone else moved since is not this pick's to remove.
+    auto tok = async_lifetime_.token();
+    const unsigned generation = tag_pairings_generation_;
+    const std::string uid = undo.uid;
+    const int pick = undo.pick;
+    tag_pairings_->lookup(
+        uid, [tok, uid, pick, generation, slot_index](const helix::ams::TagPairingLookup& lookup) {
+            tok.defer("AmsState::tag_unpair", [uid, pick, generation, slot_index, lookup]() {
+                auto& ams = AmsState::instance();
+                if (generation != ams.tag_pairings_generation_ || !lookup.answered) {
+                    return;
+                }
+                if (lookup.spool_id != pick) {
+                    ams.tag_pairing_tracker_.finish_lookup(uid, lookup);
+                    return;
+                }
+                ams.tag_pairing_tracker_.paired(uid, 0);
+                spdlog::info("[AMS State] Slot {} tag {} unpaired", slot_index, uid);
+                ams.tag_pairings_->unpair(
+                    uid, [tok = ams.async_lifetime_.token(), uid,
+                          generation](helix::ams::PairResult result, const std::string& err) {
+                        if (result == helix::ams::PairResult::Done) {
+                            return;
+                        }
+                        spdlog::warn("[AMS State] Tag {} not unpaired: {}", uid, err);
+                        tok.defer("AmsState::tag_unpair_failed", [uid, generation]() {
+                            if (generation == AmsState::instance().tag_pairings_generation_) {
+                                AmsState::instance().tag_pairing_tracker_.pair_failed(uid);
+                            }
+                        });
+                    });
+            });
+        });
+}
+
 void AmsState::store_tag_pairing(int slot_index, const std::string& uid, int spool_id) {
+    tag_undos_[slot_index] =
+        TagUndo{uid, tag_pairing_tracker_.paired_spool(uid).value_or(0), spool_id};
+    write_tag_pairing(slot_index, uid, spool_id);
+}
+
+void AmsState::write_tag_pairing(int slot_index, const std::string& uid, int spool_id) {
     helix::usage::count(helix::usage::Action::SpoolTagPaired);
     tag_pairing_tracker_.paired(uid, spool_id);
     spdlog::info("[AMS State] Slot {} tag {} paired with Spoolman spool {}", slot_index, uid,

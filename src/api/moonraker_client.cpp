@@ -144,9 +144,10 @@ void MoonrakerClient::on_health_tick(std::chrono::steady_clock::time_point now) 
     process_timeouts();
 
     poll_klippy_state();
-    rediscover_after_settle();
+    rediscover_after_settle(now);
 
     discovery_.restart_if_stalled(now, discovery_stall_limit());
+    discovery_.retry_if_due(now);
 
     // Check for stalled reconnection
     ConnectionState state = connection_state_.load();
@@ -186,21 +187,61 @@ void MoonrakerClient::start_klippy_state_poll() {
     klippy_state_poll_->generation.fetch_add(1);
     klippy_state_poll_->in_flight.store(false);
     klippy_state_poll_->for_discovery.store(false);
+    klippy_state_poll_->server_reports_error.store(false);
     klippy_state_poll_->rediscover.store(false);
+    klippy_state_poll_->overdue.store(false);
     klippy_state_poll_->started_at.store(steady_ticks_now());
     spdlog::debug("[Moonraker Client] Polling printer.info until Klippy's state settles");
 }
 
-void MoonrakerClient::poll_klippy_state_until_settled() {
+namespace {
+/// Hand a Klippy state learned outside the subscription to PrinterState, on the
+/// main thread. Any thread.
+void queue_klippy_status(json webhooks) {
+    const uint64_t epoch = get_printer_state().network_state().klippy_epoch();
+    helix::ui::queue_update("MoonrakerClient::klippy_status", [webhooks = std::move(webhooks),
+                                                               epoch]() {
+        // A state from before the socket last closed describes a
+        // session that is gone.
+        if (get_printer_state().network_state().klippy_epoch() != epoch) {
+            return;
+        }
+        json status = webhooks;
+        if (!status.contains("state_message") &&
+            lv_subject_get_int(get_printer_state().network_state().get_klippy_state_subject()) !=
+                static_cast<int>(KlippyState::ERROR)) {
+            // The message still held describes an earlier fault, not this one.
+            status["state_message"] = "";
+        }
+        get_printer_state().apply_klippy_status(status, 0.0, false, epoch);
+    });
+}
+} // namespace
+
+void MoonrakerClient::poll_klippy_state_until_settled(bool server_reports_error) {
     start_klippy_state_poll();
     klippy_state_poll_->for_discovery.store(true);
+    if (server_reports_error) {
+        klippy_state_poll_->server_reports_error.store(true);
+        // No state_message: only printer.info knows the reason.
+        queue_klippy_status(json{{"state", "error"}});
+    }
     poll_klippy_state();
 }
 
-void MoonrakerClient::rediscover_after_settle() {
-    if (!klippy_state_poll_->rediscover.exchange(false)) {
+void MoonrakerClient::rediscover_after_settle(std::chrono::steady_clock::time_point now) {
+    KlippyStatePoll& poll = *klippy_state_poll_;
+    if (!poll.rediscover.load() || now.time_since_epoch().count() < poll.rerun_not_before.load()) {
         return;
     }
+    if (!poll.rediscover.exchange(false)) {
+        return;
+    }
+    const auto delay = MoonrakerDiscoverySequence::retry_delay(poll.reruns.fetch_add(1));
+    poll.rerun_not_before.store(
+        (now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(delay))
+            .time_since_epoch()
+            .count());
     helix::SharedCallback<void()> on_connected;
     {
         std::lock_guard<std::mutex> lk(reconnect_mutex_);
@@ -212,6 +253,8 @@ void MoonrakerClient::rediscover_after_settle() {
 
 void MoonrakerClient::stop_klippy_state_poll(const char* why) {
     klippy_state_poll_->rediscover.store(false);
+    klippy_state_poll_->reruns.store(0);
+    klippy_state_poll_->rerun_not_before.store(0);
     if (klippy_state_poll_->started_at.exchange(0) == 0) {
         return;
     }
@@ -226,16 +269,28 @@ void MoonrakerClient::poll_klippy_state() {
         return;
     }
     if (const long long elapsed = steady_ms_since(started); elapsed > kKlippyStatePollMaxMs) {
-        spdlog::warn("[Moonraker Client] Klippy state still unsettled {}ms after polling began — "
-                     "no longer polling printer.info",
-                     elapsed);
-        stop_klippy_state_poll("unsettled");
-        emit_event(moonraker_event::klippy_never_ready());
-        return;
+        // A deferred discovery has nothing else that is sure to run it, so its poll goes on,
+        // slowly, for as long as the socket is up.
+        const bool keep_asking = poll->for_discovery.load();
+        if (!poll->overdue.exchange(true)) {
+            spdlog::warn("[Moonraker Client] Klippy state still unsettled {}ms after polling "
+                         "began — {} polling printer.info",
+                         elapsed, keep_asking ? "slowing down" : "no longer");
+            if (!keep_asking) {
+                stop_klippy_state_poll("unsettled");
+            }
+            if (!poll->server_reports_error.load()) {
+                emit_event(moonraker_event::klippy_never_ready());
+            }
+        }
+        if (!keep_asking || steady_ms_since(poll->asked_at.load()) < kKlippyStateSlowPollMs) {
+            return;
+        }
     }
     if (poll->in_flight.exchange(true)) {
         return;
     }
+    poll->asked_at.store(steady_ticks_now());
 
     const uint64_t generation = poll->generation.load();
     send_jsonrpc(
@@ -265,16 +320,7 @@ void MoonrakerClient::poll_klippy_state() {
                 (*parsed == KlippyState::READY || *parsed == KlippyState::SHUTDOWN));
 
             spdlog::info("[Moonraker Client] Klippy state settled: '{}' ({})", state, message);
-            json webhooks = {{"state", state}, {"state_message", message}};
-            const uint64_t epoch = get_printer_state().network_state().klippy_epoch();
-            helix::ui::queue_update("MoonrakerClient::klippy_state_poll", [webhooks, epoch]() {
-                // A frame from before the socket last closed describes a session
-                // that is gone.
-                if (get_printer_state().network_state().klippy_epoch() != epoch) {
-                    return;
-                }
-                get_printer_state().apply_klippy_status(webhooks, 0.0, false, epoch);
-            });
+            queue_klippy_status(json{{"state", state}, {"state_message", message}});
         },
         [poll](const MoonrakerError& err) {
             poll->in_flight.store(false);
@@ -313,10 +359,10 @@ MoonrakerClient::~MoonrakerClient() {
 
     // NOTE: We intentionally do NOT reassign onopen/onmessage/onclose to no-ops here.
     // Reassigning the inherited std::function members while the libhv event-loop thread
-    // may be mid-invoke frees the running lambda's storage → UAF (the very bug this fix
-    // addresses). The install-once trampolines self-cancel safely: destruction_guard_ was
-    // reset above (before the base hv::WebSocketClient destructor runs), so any callback
-    // firing during teardown sees dg.expired() and bails before touching `this`.
+    // may be mid-invoke frees the running lambda's storage → UAF. The install-once trampolines
+    // self-cancel safely: destruction_guard_ was reset above (before the base hv::WebSocketClient
+    // destructor runs), so any callback firing during teardown sees dg.expired() and bails before
+    // touching `this`.
 
     // Under state_callback_mutex_ like every other write. Being in the destructor
     // is not an excuse to skip it: set_connection_state() copies this member on
@@ -433,9 +479,9 @@ void MoonrakerClient::disconnect() {
     // It is also the backstop for re-entry. A caller that already holds this
     // mutex shared and then reaches disconnect() self-deadlocks outright, since
     // std::shared_mutex is neither recursive nor upgradeable. on_ws_message()
-    // used to do exactly that on an oversized frame and now defers instead, but
-    // the bound is what keeps the next such caller to a logged stall rather than
-    // a dead event loop.
+    // defers its disconnect on an oversized frame for that reason; the bound
+    // keeps any caller that does not to a logged stall rather than a dead event
+    // loop.
     //
     // A callback still running after this long is wedged, not slow, and blocking
     // on it forever is the worse failure either way.
@@ -751,8 +797,10 @@ void MoonrakerClient::on_ws_message(const std::string& msg) {
             spdlog::debug("[Moonraker Client] Received large message: {} bytes", msg.size());
         }
 
-        // Parse JSON message
-        json j;
+        // Parse JSON message, into the block the frame consumers share. Nothing writes to it
+        // once the callbacks below have run: another thread may be reading it.
+        const auto message = std::make_shared<json>();
+        json& j = *message;
         try {
             j = json::parse(msg);
         } catch (const json::parse_error& e) {
@@ -792,6 +840,7 @@ void MoonrakerClient::on_ws_message(const std::string& msg) {
             std::string method = j["method"].get<std::string>();
 
             // Copy callbacks to invoke (to avoid holding lock during callback execution)
+            std::vector<helix::SharedCallback<void(const NotificationPtr&)>> frame_callbacks;
             std::vector<helix::SharedCallback<void(const json&)>> callbacks_to_invoke;
 
             {
@@ -800,9 +849,9 @@ void MoonrakerClient::on_ws_message(const std::string& msg) {
                 // Printer status updates (most common)
                 if (method == "notify_status_update" || method == "notify_filelist_changed") {
                     // Copy all notify callbacks from map
-                    callbacks_to_invoke.reserve(notify_callbacks_.size());
+                    frame_callbacks.reserve(notify_callbacks_.size());
                     for (const auto& [id, cb] : notify_callbacks_) {
-                        callbacks_to_invoke.push_back(cb);
+                        frame_callbacks.push_back(cb);
                     }
                 }
 
@@ -828,13 +877,13 @@ void MoonrakerClient::on_ws_message(const std::string& msg) {
             }
 
             // Invoke callbacks outside lock to prevent deadlock
-            for (auto& cb : callbacks_to_invoke) {
+            const auto invoke = [&method](const auto& cb, const auto& arg) {
                 // Defense-in-depth: a moved-from or empty std::function in the
                 // registration map would SIGSEGV on invocation (#765 class).
                 if (!cb)
-                    continue;
+                    return;
                 try {
-                    cb(j);
+                    cb(arg);
                 } catch (const std::exception& e) {
                     LOG_ERROR_INTERNAL("[Moonraker Client] Callback for {} threw exception: {}",
                                        method, e.what());
@@ -842,6 +891,13 @@ void MoonrakerClient::on_ws_message(const std::string& msg) {
                     LOG_ERROR_INTERNAL("[Moonraker Client] Callback for {} threw unknown exception",
                                        method);
                 }
+            };
+            const NotificationPtr frame = message;
+            for (const auto& cb : frame_callbacks) {
+                invoke(cb, frame);
+            }
+            for (const auto& cb : callbacks_to_invoke) {
+                invoke(cb, *frame);
             }
 
             handle_klippy_notification(method, on_connected, on_disconnected);
@@ -934,11 +990,16 @@ void MoonrakerClient::on_ws_close() {
         // own lock, no LVGL: safe from this event-loop thread.
         if (!watch_only_.load(std::memory_order_acquire)) {
             get_printer_state().network_state().reset_klippy_state_freshness();
+            // A close the app asked for (a reconnect) reaches no on_disconnected, yet
+            // whatever the next session reports is what proves the printer idle.
+            get_printer_state().mark_status_unproven();
         }
         // A replay this connection has not run yet is dropped; recording for it
         // would only cost every later frame until the next subscription.
         snapshot_freshness_.stop();
+        // After cleanup_all(): the requests it failed can have scheduled a retry.
         discovery_.end_pass();
+        discovery_.cancel_retry();
 
         if (was_connected_) {
             spdlog::warn("[Moonraker Client] WebSocket connection closed");
@@ -1074,11 +1135,21 @@ MoonrakerClient::register_notify_update(helix::SharedCallback<void(const json&)>
         spdlog::warn("[Moonraker Client] register_notify_update called with null callback");
         return kInvalidSubscriptionId;
     }
+    return register_notify_frame(
+        [cb = std::move(cb)](const NotificationPtr& notification) { cb(*notification); });
+}
+
+SubscriptionId
+MoonrakerClient::register_notify_frame(helix::SharedCallback<void(const NotificationPtr&)> cb) {
+    if (!cb) {
+        spdlog::warn("[Moonraker Client] register_notify_frame called with null callback");
+        return kInvalidSubscriptionId;
+    }
 
     SubscriptionId id = next_subscription_id_.fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
-        notify_callbacks_.emplace(id, cb);
+        notify_callbacks_.emplace(id, std::move(cb));
     }
     spdlog::trace("[Moonraker Client] Registered notify callback with ID {}", id);
     return id;
@@ -1187,11 +1258,12 @@ void MoonrakerClient::deliver_status(const json& status, bool from_cached_snapsh
         }
     }
 
-    const json notification = make_status_notification(status, from_cached_snapshot, whole_objects);
+    const NotificationPtr notification = std::make_shared<const json>(
+        make_status_notification(status, from_cached_snapshot, whole_objects));
 
     // Dispatch to all registered callbacks
     // Two-phase: copy under lock, invoke outside to avoid deadlock
-    std::vector<helix::SharedCallback<void(const json&)>> callbacks_copy;
+    std::vector<helix::SharedCallback<void(const NotificationPtr&)>> callbacks_copy;
     {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
         callbacks_copy.reserve(notify_callbacks_.size());
@@ -1223,7 +1295,7 @@ void MoonrakerClient::deliver_status(const json& status, bool from_cached_snapsh
         }
     }
 
-    on_status_delivered(notification);
+    on_status_delivered(*notification);
 
     spdlog::trace(
         "[Moonraker Client] Dispatched status update to {} callbacks (has print_stats: {})",
@@ -1336,7 +1408,7 @@ RequestId MoonrakerClient::send_jsonrpc(const std::string& method, const json& p
         // request that never times out (#909).
         if (error_cb) {
             try {
-                error_cb(MoonrakerError::connection_lost(method));
+                error_cb(MoonrakerError::connection_lost_unsent(method));
             } catch (const std::exception& e) {
                 spdlog::error("[Moonraker Client] Pre-send error cb for '{}' threw: {}", method,
                               e.what());

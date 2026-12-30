@@ -58,8 +58,13 @@ struct ToolInfo {
     /// Physical label, 1-based ("Tool 1"). What is on the machine. Empty for a
     /// lane where tools are lanes: label its head through head_identity().
     std::string display_label;
+    /// The nozzle this tool prints through, by the name its temperature is kept under:
+    /// its extruder, or its own heater where tools share one (helix::tool_heaters).
     std::optional<std::string> extruder_name = "extruder";
     std::optional<std::string> heater_name;
+    /// The Klipper extruder this tool shares with others (helix::tool_heaters); nullopt
+    /// where the nozzle's own extruder pushes its filament. Read it through motor().
+    std::optional<std::string> shared_motor;
     std::optional<std::string> fan_name;
     /// The tool's own X/Y/Z offsets, indexed by axis_index(). Read and written
     /// only through helix::tool_offsets — which store is authoritative is a
@@ -89,6 +94,12 @@ struct ToolInfo {
         if (extruder_name)
             return *extruder_name;
         return "extruder";
+    }
+
+    /// The Klipper extruder that pushes filament for this tool: what a command that
+    /// takes EXTRUDER= names. Equal to extruder_name unless tools share a motor.
+    [[nodiscard]] const std::optional<std::string>& motor() const {
+        return shared_motor ? shared_motor : extruder_name;
     }
 };
 
@@ -174,6 +185,11 @@ struct ToolTopology {
     /// parked, indexed like tool_to_slot. Empty where the backend does not
     /// say, which leaves no lane seated.
     std::vector<bool> tool_seated;
+    /// The G-code number each tool's head owns, indexed like tool_to_slot, -1
+    /// where unknown. Filled only where tools are heads: a head's number does
+    /// not follow its position when numbers skip (T0, T2). Empty where the
+    /// backend does not say, which names tool i by its position.
+    std::vector<int> tool_numbers;
     /// Every tool is its own nozzle, all driven and heated through one extruder
     /// (AmsBackend::heads_share_heater()).
     bool heads_share_heater = false;
@@ -323,6 +339,20 @@ class ToolState {
         return ams_topology_active_ && tools_are_lanes_;
     }
 
+    /// Whether a macro parameter that picks a tool picks one of several heads. False
+    /// where the tools are lanes: `T<n>` loads a lane there, while the tool changer
+    /// under it numbers heads, so nothing says which of the two a macro's `T` means.
+    [[nodiscard]] bool tool_numbers_pick_heads() const {
+        return has_multiple_toolheads() && !tools_are_lanes();
+    }
+
+    /// The number that picks the head @p tool_index is in a macro parameter: the one
+    /// `T<n>` mounts it by now, or its position where the printer numbers no tool.
+    /// nullopt where there is nothing to pick or no sure answer: one toolhead, tools
+    /// that are lanes, no such tool (an empty carriage), or a tool left without a number
+    /// beside others that have one.
+    [[nodiscard]] std::optional<int> gcode_tool_number(int tool_index) const;
+
     /// Request a tool change, delegating to AMS backend or falling back to Tn gcode.
     /// Callbacks are invoked asynchronously from the API response.
     void request_tool_change(int tool_index, IMoonrakerAPI* api,
@@ -336,6 +366,20 @@ class ToolState {
     /// Returns the extruder name (e.g. "extruder1") tool @p tool_index heats, or
     /// empty when there is no such tool or it names no extruder.
     [[nodiscard]] std::string extruder_name_for_tool(int tool_index) const;
+
+    /// The number of the head that holds @p nozzle (a ToolInfo::extruder_name), which
+    /// selects the head and indexes its nozzle size and flow cap: N for "extruderN", the
+    /// tool's index for a nozzle known by its own heater. 0 for any name on a printer
+    /// with one nozzle. nullopt where no tool holds it: never stand in another head.
+    [[nodiscard]] std::optional<int> head_number_for_nozzle(const std::string& nozzle) const;
+
+    /// tool_heaters::Layout::min_extrude_c of the connected printer.
+    [[nodiscard]] int min_extrude_floor_c() const {
+        return min_extrude_floor_c_;
+    }
+
+    /// ToolInfo::motor() of the tool that holds @p nozzle, else @p nozzle itself.
+    [[nodiscard]] std::string motor_for_nozzle(const std::string& nozzle) const;
 
     /// Returns the tool's physical label (e.g. "Tool 1") for the given extruder
     /// name, or empty if not found. Where the tools share one heater it is the
@@ -380,6 +424,16 @@ class ToolState {
     /// multi-nozzle printer follows the hardware rather than its attach-time value.
     lv_subject_t* get_extruder_count_subject() {
         return &extruder_count_;
+    }
+
+    /// The most heads the narrow tool strip of the default home layouts draws a
+    /// touch-sized segment for.
+    static constexpr int kNarrowStripHeads = 4;
+    /// 1 while there are more physical heads than kNarrowStripHeads, published as
+    /// "tool_heads_many" and refreshed with the head list. The default home
+    /// layouts key their wide tool strip on it (assets/config/default_layout.json).
+    lv_subject_t* get_tool_heads_many_subject() {
+        return &tool_heads_many_;
     }
 
     // Per-tool offsets (helix::tool_offsets)
@@ -498,7 +552,7 @@ class ToolState {
     /// Recompute any_tool_offset_dirty from tools_.
     void refresh_any_tool_dirty();
     /// Drop heads_cache_ after anything it derives from changed, and republish
-    /// extruder_count_ from the rebuilt list.
+    /// extruder_count_ and tool_heads_many_ from the rebuilt list.
     void invalidate_heads();
 
     ToolState() = default;
@@ -528,6 +582,7 @@ class ToolState {
     helix::Subject show_tool_badge_{};
     helix::Subject names_mounted_nozzle_{};
     helix::Subject extruder_count_{};
+    helix::Subject tool_heads_many_{};
 
     // Per-tool offsets (helix::tool_offsets). Only a tool changer has any; on
     // every other printer the *_supported trio stays 0 and the aggregate is
@@ -561,6 +616,7 @@ class ToolState {
     int ams_topology_tool_count_ = 0;
     std::vector<int> ams_topology_tool_to_slot_;
     std::vector<std::string> ams_topology_tool_extruder_;
+    std::vector<int> ams_topology_tool_numbers_;
     bool heads_share_heater_ = false;
     bool tools_are_lanes_ = false;
 
@@ -571,6 +627,7 @@ class ToolState {
     // klipper-toolchanger reports the mounted tool as toolchanger.tool_number,
     // -1 for an empty carriage, while toolhead.extruder keeps naming the last
     // extruder used. Set by init_tools() for a printer with a [toolchanger].
+    int min_extrude_floor_c_ = 0; ///< See min_extrude_floor_c()
     bool toolchanger_reports_mount_ = false;
 
     // klipper-toolchanger's number for each tool, by index (-1: unnumbered).

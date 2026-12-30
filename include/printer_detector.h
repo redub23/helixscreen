@@ -22,6 +22,9 @@ class Config;
 namespace helix {
 class PrinterDiscovery;
 }
+namespace helix::tuning {
+struct TestPrintEntry;
+}
 namespace helix::printer_images {
 struct HardwareFacts;
 }
@@ -67,6 +70,16 @@ struct PrinterDetectionResult {
     /// follows, one name per machine. Only the winner when the detection
     /// separated; empty when nothing was identified.
     std::vector<std::string> contenders;
+
+    /// The best few machines, winner first, one name per machine, when the
+    /// winner scored below PrinterDetector::kAutosaveMinConfidence and the
+    /// result is not ambiguous. A guess that weak is offered as a choice, not
+    /// preselected. Empty when the winner clears the bar or nothing scored.
+    std::vector<std::string> shortlist;
+
+    /// The database's `pattern` of the winner's strongest matching hostname_match
+    /// rule, never the hostname itself. Empty when no hostname rule matched.
+    std::string hostname_rule;
 
     /**
      * @brief Check if detection succeeded
@@ -222,7 +235,10 @@ class PrinterDetector {
      * installer, so the home panel can resolve the correct printer image.
      * Several entries can share one preset; the one marked
      * `"preset_default": true` answers for the family, and a family without a
-     * marked entry answers with its first entry in database order.
+     * marked entry answers with its first entry in database order. A default
+     * that also sets `"preset_default_on_tie": true` names a preset install
+     * whose detection ties between the family's machines; without it such a tie
+     * saves no type.
      *
      * @param preset_name Platform preset name (e.g., "ad5x", "k1", "cc1")
      * @return Matching printer name, empty string if no entry matches
@@ -493,6 +509,14 @@ class PrinterDetector {
     static std::string get_print_start_profile(const std::string& printer_name);
 
     /**
+     * @brief How a printer runs its test prints, from its `test_print` object
+     *
+     * Empty when the entry has none. An entry whose commands hold an unknown placeholder
+     * is refused whole, with a log line, and reads as empty.
+     */
+    static helix::tuning::TestPrintEntry get_test_print(const std::string& printer_name);
+
+    /**
      * @brief First-print pre-print phase durations for a printer
      *
      * PreprintPredictor's generic defaults assume a fully-featured macro flow
@@ -595,6 +619,26 @@ class PrinterDetector {
                                      helix::Config* config);
 
     /**
+     * @brief Store the active printer's type and who chose it
+     *
+     * A change records @p source under wizard::kTypeSource and reports the old
+     * and new type to telemetry. Storing the type already saved changes neither.
+     *
+     * @param source "auto", "preset", "wizard", "printer_manager" or "mismatch_prompt"
+     */
+    static void save_type(helix::Config* config, const std::string& type_name, const char* source);
+
+    /// @p name as telemetry may send it: a model or former name of the shipped
+    /// database, "Custom/Other", "Unknown" or "". Any other name is the user's
+    /// own text and reads "user_defined". Not built on ESP32, which has no
+    /// telemetry.
+    static std::string telemetry_name(const std::string& name);
+
+    /// Whether the shipped database's entry @p name carries a hostname_match
+    /// rule with @p pattern, so the pattern is ours and not the user's text.
+    static bool is_shipped_hostname_rule(const std::string& name, const std::string& pattern);
+
+    /**
      * @brief Persist a printer type the USER chose, and merge its preset.
      *
      * The deliberate counterpart to auto_detect_and_save(): detection declines
@@ -613,7 +657,8 @@ class PrinterDetector {
      * @return Name of the preset applied, or empty if the type has none
      */
     static std::string apply_type_choice(helix::Config* config, const std::string& type_name,
-                                         const helix::PrinterDiscovery& discovery);
+                                         const helix::PrinterDiscovery& discovery,
+                                         const char* source = "wizard");
 
     /**
      * @brief Get the native toolhead style for a printer from the database
@@ -704,6 +749,9 @@ class PrinterDetector {
     /// Mirrors HELIX_DETECT_MIN_CONFIDENCE in scripts/lib/installer/printer_seed.sh.
     static constexpr int kAutosaveMinConfidence = 85;
 
+    /// Machines a result below the autosave bar lists for the user to pick from.
+    static constexpr size_t kShortlistSize = 3;
+
     /// Minimum detection confidence before the saved-vs-detected type warning
     /// may be offered. Telling a user the type they chose is wrong is a
     /// stronger claim than filling in a blank, so it is derived from the
@@ -751,7 +799,7 @@ class PrinterDetector {
         ConfidenceTooLow,     ///< Below kMismatchMinConfidence.
         Ambiguous,            ///< Scored well, but a rival outcome scored within kDetectMinMargin.
         MatchesSavedType,     ///< Detected type equals the saved one.
-        SavedTypeNotSpecific, ///< Saved type is empty, Custom/Other, or Unknown.
+        SavedTypeNotSpecific, ///< Saved type is empty: the wizard picks it, not this prompt.
         AlreadyDismissed      ///< The user already answered for this saved and detected pair.
     };
 
@@ -763,9 +811,10 @@ class PrinterDetector {
      *
      * Warn iff detection is high-confidence (>= kMismatchMinConfidence), leads
      * its nearest rival outcome by kDetectMinMargin, contradicts a meaningful
-     * saved type (not Custom/Other, Unknown, or empty), and @p answered is not
-     * this same saved and detected pair (changing either re-arms the warning
-     * once).
+     * saved type, and @p answered is not this same saved and detected pair
+     * (changing either re-arms the warning once). A saved Custom/Other or
+     * Unknown contradicts nothing but is offered the detected model the same
+     * way; only an empty saved type is left to the wizard.
      *
      * @param detected_margin PrinterDetectionResult::margin() for the detection
      *        being classified. Every caller states it: a margin left implicit

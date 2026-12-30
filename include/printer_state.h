@@ -189,6 +189,10 @@ class PrinterState {
      */
     void clear_printer_data();
 
+    /// Forget that the printer was reported idle until its next print_stats frame
+    /// (see PrinterPrintState::idle_proven_any_thread()). Any thread.
+    void mark_status_unproven();
+
     /**
      * @brief Update state from raw status data
      *
@@ -537,6 +541,10 @@ class PrinterState {
     [[nodiscard]] const helix::PrinterDiscovery& get_discovery() const {
         return *discovery_;
     }
+
+    /// The gcode that sets @p fan on this printer (tool_heaters::fan_command()). Main thread, as
+    /// get_discovery().
+    [[nodiscard]] std::string fan_command(const std::string& fan, double speed_percent) const;
 
     /**
      * @brief Check if Spoolman is available

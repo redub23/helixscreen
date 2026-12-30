@@ -95,6 +95,7 @@ class PrinterPrintState {
         slicer_progress_ = 0.0;
         slicer_progress_active_ = false;
         file_progress_fraction_ = -1.0;
+        reported_file_progress_ = -1.0;
         eta_estimator_.reset();
         eta_prep_end_ = {};
         sdcard_active_ = false;
@@ -696,6 +697,18 @@ class PrinterPrintState {
         return &job_holds_machine_;
     }
 
+    /// True only while the printer has reported print_stats with no job and
+    /// nothing holds the machine (no job, no spool latch, no firmware routine).
+    /// False when nothing proves it: before the first print_stats frame, after
+    /// a disconnect or a refused subscription, and after a printer switch.
+    /// Readable from any thread (a worker pacing its requests).
+    [[nodiscard]] bool idle_proven_any_thread() const {
+        return idle_proven_.load(std::memory_order_relaxed);
+    }
+
+    /// Forget that the printer was reported idle, until its next print_stats frame.
+    void mark_status_unproven();
+
     /**
      * @brief Whether anything may move the toolhead: a job holds the machine,
      *        spools lie on the bed (prestonbrown/helixscreen#1730), or the
@@ -706,6 +719,17 @@ class PrinterPrintState {
      */
     lv_subject_t* get_machine_motion_blocked_subject() {
         return &machine_motion_blocked_;
+    }
+    /**
+     * @brief Whether a jog the user asks for would ruin something: 1 while a print is
+     *        Preparing or Printing, spools lie on the bed, or a firmware routine moves
+     *        the head
+     *
+     * machine_motion_blocked without the pause: a paused print is when people jog the
+     * head away to clear a clog. helix::user_jog_allowed() is the C++ reader.
+     */
+    lv_subject_t* get_user_jog_blocked_subject() {
+        return &user_jog_blocked_;
     }
     /// True once a print_stats frame has been applied. Until then the job
     /// state subjects hold their STANDBY defaults, not what Klipper is doing.
@@ -720,6 +744,11 @@ class PrinterPrintState {
     /// (include/firmware_activity.h). @p label is untranslated; nullptr is idle.
     /// @p holds_motion joins machine_motion_blocked. Main thread.
     void set_firmware_activity(const char* label, bool holds_motion);
+    /// The untranslated name of the firmware activity that is moving the machine by
+    /// itself, or nullptr when none is. Main thread.
+    [[nodiscard]] const char* motion_holding_firmware_activity() const {
+        return firmware_activity_holds_ ? firmware_activity_label_ : nullptr;
+    }
     /// Re-renders the pre-translated banner text in the new language. Main thread.
     void on_language_changed();
     /// 1 while a firmware activity is shown: busy, and no job holds the
@@ -808,6 +837,12 @@ class PrinterPrintState {
     /// such text may have been set at any time before the screen connected.
     [[nodiscard]] bool display_message_from_snapshot() const {
         return display_message_from_snapshot_;
+    }
+
+    /// 1 when display_message is visible and is not the text already up when the
+    /// current print start began (for the print start step list).
+    lv_subject_t* get_preparing_message_visible_subject() {
+        return &preparing_message_visible_;
     }
 
     /// 1 when display_message is non-empty, 0 when empty (for XML visibility binding)
@@ -1388,6 +1423,7 @@ class PrinterPrintState {
     /// The remaining-time inputs as this print's subjects stand now.
     [[nodiscard]] PrintEtaInputs eta_inputs();
     void apply_display_status(const nlohmann::json& status, bool whole_objects);
+    void note_display_progress(double progress);
     void apply_extruder_filament_used(const nlohmann::json& status);
     void cache_gcode_z(const nlohmann::json& status);
     void apply_virtual_sdcard(const nlohmann::json& status, InfoLayerFields from_info);
@@ -1521,10 +1557,17 @@ class PrinterPrintState {
     void create_extruder_filament_entry(int extruder_idx);
 
     // Print start progress subjects
-    helix::Subject print_start_phase_{};       // Integer: PrintStartPhase enum
-    helix::Subject print_lifecycle_{};         // Integer: PrintState enum (derived)
-    helix::Subject print_lifecycle_prev_{};    // Integer: PrintState enum, value before the current
-    helix::Subject job_holds_machine_{};       // Integer 0/1: job_holds_machine(print_lifecycle)
+    helix::Subject print_start_phase_{};    // Integer: PrintStartPhase enum
+    helix::Subject print_lifecycle_{};      // Integer: PrintState enum (derived)
+    helix::Subject print_lifecycle_prev_{}; // Integer: PrintState enum, value before the current
+    helix::Subject job_holds_machine_{};    // Integer 0/1: job_holds_machine(print_lifecycle)
+    // print_stats has arrived since the last connect/switch; written with idle_proven_.
+    std::atomic<bool> status_proven_{false};
+    std::atomic<bool> idle_proven_{false};
+    bool job_holds_ = false;
+    bool job_blocks_jog_ = false; ///< the print's half of user_jog_blocked
+    void refresh_idle_proof(bool motion_blocked);
+    helix::Subject user_jog_blocked_{};        // Integer 0/1: see get_user_jog_blocked_subject()
     helix::Subject machine_motion_blocked_{};  // Integer 0/1: job_holds_machine_ || spool_latch_
                                                // || firmware_activity_holds_
     helix::Subject firmware_activity_shown_{}; // Integer 0/1
@@ -1586,12 +1629,16 @@ class PrinterPrintState {
     // Share of the job's work in excluded objects, fed to eta_estimator_.
     double excluded_work_share_ = 0.0;
 
-    // print_duration and the file's byte position where this job's preparation
-    // handed over to printing, fed to eta_estimator_. Unset until that edge is
-    // seen in this job, so a reconnect mid-print takes nothing out of the rate.
+    // print_duration and progress where this job's preparation handed over to
+    // printing, fed to eta_estimator_. Progress is the byte position until the
+    // first M73 percent after the edge moves both onto the slicer's scale. A job
+    // joined while it prints has no edge: with M73 its first percents start the
+    // rate, and without it the whole clock counts.
     struct EtaPrepEnd {
         int clock_s = 0;
-        double file_fraction = -1.0;
+        double fraction = -1.0;
+        bool on_slicer_scale = false;
+        bool mid_percent = false; ///< The percent began at an unknown time before clock_s
     };
     EtaPrepEnd eta_prep_end_;
 
@@ -1670,17 +1717,26 @@ class PrinterPrintState {
 
     // Slicer progress from display_status (M73 gcode command)
     // When active, preferred over virtual_sdcard file-position progress
-    double slicer_progress_ = 0.0;        // Raw 0.0-1.0 from display_status
-    bool slicer_progress_active_ = false; // True once non-zero value seen during print
+    double slicer_progress_ = 0.0;        // Last M73 value of this print, 0.0-1.0
+    bool slicer_progress_active_ = false; // True once M73 drives this print's progress
     // virtual_sdcard.progress at full resolution (0.0-1.0), -1 until one arrives
     // for this print. Feeds the ETA, which a whole percent makes jump.
     double file_progress_fraction_ = -1.0;
+    // virtual_sdcard.progress as last sent, -1 until one arrives. Kept through a
+    // pause and across prints, where file_progress_fraction_ is not: Moonraker
+    // does not resend a position that stood still.
+    double reported_file_progress_ = -1.0;
 
     // Display message from Klipper (M117 gcode / display_status.message)
     helix::Subject display_message_{};         // String subject for UI binding
     helix::Subject display_message_visible_{}; // Integer: 1 when non-empty, 0 when empty
     char display_message_buf_[128]{};          // Buffer for message storage
     bool display_message_from_snapshot_ = false;
+    /// display_message as it stood when the current print start began; empty
+    /// once the message changes. Klipper sends changes only, so an unchanged
+    /// text was set before this print.
+    std::string message_before_start_;
+    helix::Subject preparing_message_visible_{};
 
     // print_stats.message from Klipper (set by firmware on pause/error to describe reason)
     helix::Subject print_message_{}; // String: e.g. "Filament Sensor: Runout Detected"

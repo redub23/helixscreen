@@ -1,5 +1,43 @@
 locale: ko
 translations:
+  'Show a shell on this machine below. Anyone at the screen can then run commands on it.': '아래에 이 기기의 셸을 표시합니다. 화면을 조작하는 누구나 명령을 실행할 수 있게 됩니다.'
+  'Used for spools without a price in Spoolman. Set the same currency Spoolman uses.': 'Spoolman에 가격이 없는 스풀에 사용합니다. 통화는 Spoolman과 동일하게 설정하세요.'
+  'Applies to every price on this page': '이 페이지의 모든 가격에 적용됩니다'
+  Connection Type: '연결 방식'
+  Keyboard Layout: '키보드 레이아웃'
+  'Macro Devices': '매크로 장치'
+  'Lights switched by Klipper macros: on/off, toggle or presets. Add the macros to Klipper first.': 'Klipper 매크로로 제어하는 조명: 켜기/끄기, 토글 또는 프리셋. 먼저 Klipper에 매크로를 추가하세요.'
+  'Main Power Button': '주 전원 버튼'
+  'Selected scanner': '선택한 스캐너'
+  'Sleeps after this much idle time. A touch wakes it.': '이 시간 동안 사용하지 않으면 절전 모드로 들어갑니다. 터치하면 해제됩니다.'
+  No nozzle is mounted. Pick up a tool, then try again.: '장착된 노즐이 없습니다. 툴을 픽업한 후 다시 시도하세요.'
+  This nozzle shares its extruder motor with other nozzles. Pressure advance can't be tuned for one of them alone.: '이 노즐은 다른 노즐과 익스트루더 모터를 함께 사용합니다. 노즐 하나만 따로 프레셔 어드밴스를 튜닝할 수 없습니다.'
+  Ask if it's the same spool: '같은 스풀인지 확인'
+  'Uses the start commands this printer''s maker set.': '프린터 제조사의 시작 명령을 사용합니다.'
+  When filament goes into a lane and the printer can't tell which spool it is: '필라멘트가 레인에 들어갔는데 프린터가 어떤 스풀인지 알 수 없을 때'
+  'Your printer has no start macro, so HelixScreen homes and heats it.': '프린터에 시작 매크로가 없어 HelixScreen이 홈 이동과 가열을 합니다.'
+  'Uses your printer''s {} macro.': '프린터의 {} 매크로를 사용합니다.'
+  'Uses your printer''s {} and {} macros.': '프린터의 {} 및 {} 매크로를 사용합니다.'
+  'Clear the bed: this replaces the readings typed so far.': '베드를 비우세요. 지금까지 입력한 측정값이 대체됩니다.'
+  'Clear the bed, then clean the plate and the nozzle tip.': '베드를 비운 다음 플레이트와 노즐 끝을 청소하세요.'
+  'Clear the bed and load {}.': '베드를 비우고 {}을(를) 로드하세요.'
+  'Clear the bed, then stay and watch each strip.': '베드를 비운 다음 곁에서 각 줄을 확인하세요.'
+  'Say whose macros a test print follows, and ask before it starts': '테스트 출력이 사용하는 매크로를 알리고 시작 전에 확인합니다'
+  'Slice it yourself': '직접 슬라이스'
+  'Scan to get the cube''s STL file.': '스캔하여 블록의 STL 파일을 받으세요.'
+  '{} needs a value for {} that a test print does not have. Give it a default in the macro.': '{}에는 {} 값이 필요하지만 테스트 출력에는 없습니다. 매크로에서 기본값을 지정하세요.'
+  'Confirm test prints': '테스트 출력 확인'
+  'The cube does not fit this bed.': '블록이 이 베드에 맞지 않습니다.'
+  'The cube prints with 0.2, 0.4, 0.6 and 0.8 mm nozzles only.': '블록은 0.2, 0.4, 0.6, 0.8 mm 노즐로만 출력할 수 있습니다.'
+  'The cube is made for 1.75 mm filament.': '블록은 1.75 mm 필라멘트용입니다.'
+  'The cube needs filament in the toolhead. Load it first.': '블록을 출력하려면 툴헤드에 필라멘트가 있어야 합니다. 먼저 로드하세요.'
+  'Print the cube?': '블록을 출력할까요?'
+  'Print the cube': '블록 출력'
+  'Test cube': '테스트 블록'
+  'Reading the cube': '블록 확인 방법'
+  'A 25 mm cube that shows how your printer measures and prints.': '프린터의 치수와 출력 품질을 보여 주는 25 mm 블록입니다.'
+  '• X, Y and Z: 25.00 mm each. Measure with a caliper once it is cool.': '• X, Y, Z: 각각 25.00 mm. 식은 후 캘리퍼로 측정하세요.'
+  '• Marks on the Z side: 5, 10, 15 and 20 mm up, to place a flaw by height.': '• Z면의 표시: 높이 5, 10, 15, 20 mm. 결함의 높이를 알 수 있습니다.'
   '%d-%d': '%d-%d'
   ' (again, {} of {})': ' (재시도, {}/{})'
   ' (timed out)': ' (시간 초과)'
@@ -83,6 +121,7 @@ translations:
   'PRESETS: {}': '프리셋: {}'
   'Printing label on {}...': '{}에서 라벨 인쇄 중...'
   'Save LED macros from a browser?': '브라우저의 LED 매크로를 저장할까요?'
+  That job is no longer in the queue.: '해당 작업은 더 이상 대기열에 없습니다.'
   The printer did not say how to pick up this toolhead yet. Try again once its filament system has finished connecting.: 프린터에서 아직 이 툴헤드를 픽업하는 방법을 전달받지 못했습니다. 필라멘트 시스템 연결이 완료된 후 다시 시도하세요.
   'This address is not one the printer can use. Enter an IP address or a host name.': '프린터에서 사용할 수 없는 주소입니다. IP 주소 또는 호스트 이름을 입력하세요.'
   "X belt": "X 벨트"
@@ -118,7 +157,7 @@ translations:
   --°C: --°C
   '...': '...'
   /wk: '/주'
-  0 = computed: 0 = 자동 계산
+  0 = automatic: 0 = 자동
   0 events queued: 대기 중인 이벤트 0개
   0 slots: 슬롯 0개
   '0.4-2mm direct drive, 4-6mm bowden': '직결식(Direct drive) 0.4-2mm, 보우덴(Bowden) 4-6mm'
@@ -171,7 +210,11 @@ translations:
   2. Place paper between nozzle and bed: 2. 노즐과 베드 사이에 종이를 놓으세요
   2. Results show how much to turn each screw: 2. 각 나사를 얼마나 돌려야 하는지 결과가 표시됩니다
   2. Take the PEI sheet off the bed when asked: 2. 안내가 표시되면 베드에서 PEI 시트를 제거하세요
+  ? "2. Your printer's firmware replaces its PRINT_START macro at each update, so HelixScreen leaves it alone. In the slicer's start G-code, add this line right after the PRINT_START line:"
+  : "2. 프린터의 펌웨어는 업데이트할 때마다 PRINT_START 매크로를 교체하므로 HelixScreen은 이를 수정하지 않습니다. 슬라이서의 시작 G-code에서 PRINT_START 줄 바로 뒤에 다음 줄을 추가하세요:"
   20 minutes: 20분
+  20 mm is too short to be exact. Measure again over the full length.: '20 mm는 정확히 재기에 너무 짧습니다. 전체 길이로 다시 측정하세요.'
+  20 mm is too short to be exact. Run it again over the full length.: '20 mm는 정확히 재기에 너무 짧습니다. 전체 길이로 다시 실행하세요.'
   24 Hour: 24시간제
   24-hour: 24시간제
   24H: 24시간
@@ -199,6 +242,7 @@ translations:
   50W: 50W
   5V: 5V
   60 seconds: 60초
+  '8-bit chiptune: square waves, fast arpeggios and game-style chirps': '8비트 칩튠: 사각파, 빠른 아르페지오, 게임 효과음'
   90°: 90°
   90° Clockwise: 시계 방향 90°
   ": the rest prints at the original's temperature.": ": 나머지는 원본 온도로 출력됩니다."
@@ -235,6 +279,7 @@ translations:
   A few minutes, nearly all of it heating. You judge nothing by eye.: 몇 분 정도 소요되며 대부분 가열 시간입니다. 육안으로 판별할 필요가 없습니다.
   A first-layer offset and bed mesh for each material: 재질별 첫 레이어 오프셋 및 베드 메시
   A folder name in moonraker.conf is unsafe.: moonraker.conf의 폴더 이름이 안전하지 않습니다.
+  A gear ratio in the config is probably wrong, but no extruder we know fits. Measure again to be sure.: '설정의 기어비가 잘못된 것 같지만 맞는 익스트루더를 찾지 못했습니다. 확인을 위해 다시 측정하세요.'
   A grid marks a material with a stored bed mesh, loaded at print start for prints that do not mesh.: 격자 표시는 저장된 베드 메시가 있는 재질을 나타내며, 메시 측정을 건너뛰는 출력 시작 시 불러옵니다.
   ? "A guided series of towers the firmware prints itself, each sweeping one value of the nonlinear model while you judge the slow and fast sides. Three towers for direct drive, four for Bowden."
   : "펌웨어가 직접 출력하는 단계별 테스트 타워입니다. 각 타워는 비선형 모델의 값 하나를 변경하며 출력되며, 사용자는 저속 및 고속 면을 보고 판별합니다. 직결식은 타워 3개, 보우덴은 4개를 출력합니다."
@@ -249,10 +294,13 @@ translations:
   A height map of the bed that Klipper uses to make up for an uneven surface. View and calibrate it on the Bed Mesh screen.: Klipper가 고르지 않은 베드 표면을 보정하기 위해 사용하는 높이 맵입니다. 베드 메시 화면에서 확인하고 보정하세요.
   A home-origin calibration point failed or stayed unstable.: 원점 기준 보정 지점이 실패했거나 불안정합니다.
   A hot bed changes shape. Probe at the temperature you print at.: 가열된 베드는 형태가 변합니다. 실제 출력할 온도에서 프로빙하세요.
+  A large file can take a minute.: "큰 파일은 1분 정도 걸릴 수 있습니다."
   A left, B right: A 왼쪽, B 오른쪽
   A light knock with a knuckle teaches the toolhead's own ringing, so it is never read as a belt. Skip it if you like.: 손가락 마디로 가볍게 톡 두드리면 툴헤드 자체의 공진을 학습하여 벨트 진동으로 오인하지 않습니다. 원하면 건너뛸 수 있습니다.
   A load was asked for while the toolhead holds filament the Box has no record of.: Box에 기록이 없는 필라멘트가 툴헤드에 들어 있는 상태에서 로드가 요청되었습니다.
   A lower, B upper: A 아래쪽, B 위쪽
+  ? "A macro already sets a skew of its own. Remove that line, then try again.\n\n{}"
+  : "매크로가 이미 자체 틀어짐을 설정하고 있습니다. 해당 줄을 삭제한 후 다시 시도하세요.\n\n{}"
   "A macro printed stray template text '{}': check its Jinja tags": "매크로에서 처리되지 않은 템플릿 텍스트 '{}'이(가) 출력되었습니다: Jinja 태그를 확인하세요"
   A macro that wipes the nozzle. HelixScreen can run it before a print from the pre-print options.: 노즐을 닦아내는 매크로입니다. 출력 전 옵션에서 활성화하면 출력 시작 전에 실행할 수 있습니다.
   ? "A material preset sets the bed and chamber along with the nozzle; off, it heats only the nozzle. A preheat macro that handles heating sets whatever heaters it sets"
@@ -283,9 +331,13 @@ translations:
   A print is on the bed. {} may move the toolhead into it. Run it?: 베드 위에 출력물이 있습니다. {} 실행 시 툴헤드가 출력물과 충돌할 수 있습니다. 실행할까요?
   A print is running on this gate. HelixScreen cleared its own copy; clear it again once the print finishes.: 이 게이트에서 출력이 진행 중입니다. HelixScreen 자체 사본은 비웠으며, 출력이 끝나면 다시 비우세요.
   A print is running. Apply the result after it ends.: 출력이 진행 중입니다. 출력이 끝난 후 결과를 적용하세요.
+  A print is running. Restart Klipper after it ends.: "출력 중입니다. 끝난 후에 Klipper를 다시 시작하세요."
+  A print is running. Try again when it ends.: '출력 중입니다. 끝난 후 다시 시도하세요.'
   A print started: 출력이 시작되었습니다
   A print started while spools are marked as on the bed. If they are still there, stop the printer now with the E-stop.: 베드 위에 스풀이 올려진 상태로 표시된 채 출력이 시작되었습니다. 아직 베드에 있다면 지금 비상 정지(E-stop)로 프린터를 멈추세요.
   A print started, so the calibration did not start.: 출력이 시작되어 보정을 시작하지 않았습니다.
+  A print started.: '출력이 시작되었습니다.'
+  A print that reaches such a corner stops with an error.: '그런 모서리에 닿는 출력은 오류로 중단됩니다.'
   A print took the printer.: 다른 출력 작업이 프린터를 사용 중입니다.
   A required setting is missing: 필수 설정이 누락되었습니다
   A restart is already in progress: 이미 재시작이 진행 중입니다
@@ -301,7 +353,6 @@ translations:
   A spool may be tangled or the drive gear is jammed: 스풀이 엉켰거나 드라이브 기어가 걸렸을 수 있습니다
   "A spool needs a color.": "스풀에는 색상이 필요합니다."
   "A spool needs a material.": "스풀에는 소재가 필요합니다."
-  A spool's own price in Spoolman is used when it has one. These prices cover every other spool.: Spoolman에 자체 가격이 등록된 스풀은 해당 가격을 사용합니다. 이 가격은 그 외 모든 스풀에 적용됩니다.
   A steady hum at {:.0f} Hz sits on the belts' note (a fan?). Turn fans off for the clearest reading.: 벨트 진동수 대역에 {:.0f} Hz의 일정한 윙윙거리는 소음(팬 소음 등)이 감지됩니다. 가장 정확한 측정을 위해 팬을 끄세요.
   ? "A system that feeds several filaments to the toolhead, shown with its slot count. Manage the slots on the filament system screen."
   : "여러 필라멘트를 툴헤드로 공급하는 시스템으로 슬롯 수와 함께 표시됩니다. 필라멘트 시스템 화면에서 슬롯을 관리하세요."
@@ -360,7 +411,6 @@ translations:
   APPEARANCE: 화면 스타일
   ASA: ASA
   AUTO FANS: 자동 팬
-  AUTO STATE: 자동 상태
   AVERAGE SWAP TIME: '평균 교체 시간'
   Abort: 중단
   Abort already in progress: 이미 중단하는 중입니다
@@ -369,6 +419,7 @@ translations:
   Aborting...: 중단 중...
   About: 정보
   About right: 적당함
+  About {:.0f} mm: '약 {:.0f} mm'
   About {} min. You are needed for the first {} min.: 약 {}분 소요됩니다. 처음 {}분 동안은 사용자 조작이 필요합니다.
   Above target: 목표 온도 초과
   Accel to Decel: 가감속 제한
@@ -401,6 +452,7 @@ translations:
   Add '{1}' under [{2}] in the printer's configuration, then restart Klipper.: 프린터 설정의 [{2}] 아래에 '{1}'을(를) 추가한 후 Klipper를 재시작하세요.
   Add Filament: 필라멘트 추가
   Add Hidden Network: 숨겨진 네트워크 추가
+  Add It for Me: "대신 추가"
   Add Material: 재질 추가
   Add PNG, JPG or BMP files to the icons folder in HelixScreen's config, or upload them in Web Setup.: HelixScreen 설정의 icons 폴더에 PNG, JPG 또는 BMP 파일을 넣거나 웹 설정(Web Setup)에서 업로드하세요.
   Add Part Fan to MPC: MPC에 파트 팬 추가
@@ -412,21 +464,24 @@ translations:
   Add and Restart: 추가 후 재시작
   Add custom filament: 사용자 지정 필라멘트 추가
   Add material: 재질 추가
-  Add new: 새로 추가
   Add page: 페이지 추가
   Add part fan to MPC?: MPC에 파트 팬을 추가할까요?
+  Add the Line: "줄 추가"
   Add the test tower to the config?: 설정에 테스트 타워를 추가할까요?
+  'Add this line to PRINT_START, after homing and probing and before your own mesh step:': "홈 이동과 프로빙 후, 직접 만든 메시 단계 전에 PRINT_START에 이 줄을 추가하세요:"
   Add to Mainsail/Fluidd Webcams: Mainsail/Fluidd 웹캠에 추가
   Add to Queue: 대기열에 추가
   Add to Spoolman: Spoolman에 추가
   Add to Spoolman & Assign: Spoolman에 추가 및 할당
   Add to Spoolman + label: Spoolman에 추가 + 라벨
+  'Add to printer.cfg:': 'printer.cfg에 추가:'
   Added: 추가됨
   Added to Spoolman: Spoolman에 추가됨
   'Added to Spoolman as #{}': 'Spoolman에 #{}번으로 추가됨'
   Added to queue (position {}): 대기열에 추가됨 ({}번째)
   Added to queue (position {}) - queue is paused: 대기열에 추가됨 ({}번째) - 대기열 일시정지됨
   Adding printer: 프린터 추가 중
+  Adding the line: "줄 추가 중"
   Adding the timelapse plugin to Moonraker...: Moonraker에 타임랩스 플러그인 추가 중...
   Adding to queue...: 대기열에 추가 중...
   Address: 주소
@@ -456,6 +511,7 @@ translations:
   After unload: '언로드 후'
   Afterwards, Vertical Artifact Check in this menu shows how much it helped.: 완료 후 이 메뉴의 수직 아티팩트 확인에서 개선 정도를 확인할 수 있습니다.
   Air filter: 공기 필터
+  Alarm: '알람'
   Alert: 경고
   Alerts: 알림
   Alerts and messages waiting for you: 확인 대기 중인 알림 및 메시지
@@ -480,8 +536,11 @@ translations:
   Allow cold load/unload: 저온 로드/언로드 허용
   Allow display to sleep during active prints: 출력 중 화면 절전 허용
   Allwinner: Allwinner
+  Already accurate: '이미 정확합니다'
+  Already added: "이미 추가됨"
   Already connecting — wait a moment and try again: 이미 연결 중입니다 — 잠시 후 다시 시도하세요
   Already mounted: 이미 마운트됨
+  Already saved: '이미 저장됨'
   Also keep this mesh for {}. Its prints that do not mesh load it at the start.: '{}용으로도 이 메시를 유지합니다. 메시 측정을 하지 않는 해당 재질 출력 시작 시 이 메시를 불러옵니다.'
   Also measure part-fan cooling: 파트 팬 냉각 효과도 함께 측정
   'Also waiting to be saved: {}. Save and Discard include them.': '저장 대기 중인 항목: {}. 저장 및 취소 시 함께 처리됩니다.'
@@ -519,12 +578,15 @@ translations:
   Animations: 애니메이션
   Anonymous data to help improve HelixScreen: HelixScreen 개선을 돕기 위한 익명 데이터
   Anonymous usage statistics: 익명 사용 통계
+  Another change is still being saved. Try again in a moment.: '다른 변경 사항을 아직 저장 중입니다. 잠시 후 다시 시도하세요.'
   Another client has been running a command for {} — try again when it finishes: 다른 클라이언트가 {} 동안 명령을 실행 중입니다 — 완료된 후 다시 시도하세요
   Another config change is still being applied.: "다른 설정 변경이 아직 적용 중입니다."
   Another extruder found. Is it a tool?: 다른 익스트루더가 감지되었습니다. 툴헤드인가요?
   Another filament is already in the toolhead, so the Box will not feed {}.: 다른 필라멘트가 이미 툴헤드에 있어 Box가 {}을(를) 공급하지 않습니다.
   Another filament operation is heating the nozzle.: 다른 필라멘트 작업에서 노즐을 가열하고 있습니다.
+  Another lane is loaded. Feed in steps of 20 mm or less.: "다른 레인이 로드되어 있습니다. 20 mm 이하 단계로 공급하세요."
   Another print is in progress.: 다른 출력이 진행 중입니다.
+  Another tool was selected.: '다른 툴이 선택되었습니다.'
   Another toolhead is active: 다른 툴헤드가 활성화되어 있습니다
   Another update is already running: 다른 업데이트가 이미 실행 중입니다
   Any notes...: 메모 입력...
@@ -534,7 +596,6 @@ translations:
   App Background: 앱 배경
   App startup encountered an error. Some features may be unavailable.: 앱 시작 중 오류가 발생했습니다. 일부 기능을 사용하지 못할 수 있습니다.
   Appearance: 화면 스타일
-  Appearance & Region: 화면 스타일 및 지역
   'Applied for this session only: {}': '현재 세션에만 적용됨: {}'
   ? "Applied to {} as linear_advance, the nonlinear model's high-speed slope. Klipper forgets it on restart: enter {} as linear_advance in the extruder's config section."
   : "{}에 비선형 모델의 고속 기울기인 linear_advance 값으로 적용되었습니다. Klipper 재시작 시 초기화되므로 익스트루더 설정 섹션에 linear_advance = {}을(를) 입력하세요."
@@ -542,6 +603,8 @@ translations:
   : "{}에 적용되었습니다. Klipper 재시작 시 초기화되므로 슬라이서의 필라멘트 프로필에 Pressure Advance 값으로 {}을(를) 입력하거나 스풀에 저장하세요."
   ? "Applied to {}. Klipper forgets it on restart: save {} to the config, or enter it as Pressure advance in your slicer's filament profile, or save it to the spool."
   : "{}에 적용되었습니다. Klipper 재시작 시 초기화되므로 설정에 {}을(를) 저장하거나, 슬라이서 필라멘트 프로필에 Pressure Advance 값으로 입력하거나, 스풀에 저장하세요."
+  ? "Applied to {}. Klipper forgets it on restart: save {} to the config, or enter it as Pressure advance in your slicer's filament profile."
+  : '{}에 적용되었습니다. Klipper 재시작 시 초기화되므로 설정에 {}을(를) 저장하거나, 슬라이서 필라멘트 프로필에 Pressure Advance 값으로 입력하세요.'
   'Applied: the next print uses it. Save it to keep it after a restart.': '적용됨: 다음 출력부터 사용됩니다. 재시작 후에도 유지하려면 저장하세요.'
   Applies after the next Klipper restart: 다음 Klipper 재시작 후 적용됩니다
   Applies to: 적용 대상
@@ -564,8 +627,8 @@ translations:
   Ask before turning off the stepper motors: 스테퍼 모터를 끄기 전에 확인
   Ask every time: 매번 확인
   Ask for parameters: 파라미터 입력 요청
+  Asked for: '요청량'
   Assign: 할당
-  Assign Klipper macros to control LEDs via on/off, toggle, or presets: 켜기/끄기, 토글 또는 프리셋으로 LED를 제어할 Klipper 매크로를 할당하세요
   Assign Spool: 스풀 할당
   Assign a role to enable sensor monitoring: 센서 모니터링을 활성화하려면 역할을 할당하세요
   Assign a slot first: 먼저 슬롯을 할당하세요
@@ -595,6 +658,7 @@ translations:
   Auto refill found no other slot with the same vendor, color and type.: 자동 리필할 동일한 제조사, 색상 및 재질의 다른 슬롯을 찾지 못했습니다.
   Auto refill needs the vendor, color and type set for the empty slot, and they are not.: 자동 리필을 사용하려면 빈 슬롯에 제조사, 색상 및 재질이 설정되어 있어야 합니다.
   Auto turns the screen with the device. Landscape or Portrait keeps it fixed.: 자동은 기기 방향에 따라 화면을 회전합니다. 가로 또는 세로는 방향을 고정합니다.
+  Auto uses the printer's camera and lowers the bed. Another camera is held up to the spool.: "자동은 프린터 카메라를 사용하고 베드를 내립니다. 다른 카메라는 스풀 앞에 직접 들고 있어야 합니다."
   Auto-Detect: 자동 감지
   Auto-Heat on Load: 로드 시 자동 가열
   Auto-Replenish: 자동 보충
@@ -602,7 +666,6 @@ translations:
   Auto-detect: 자동 감지
   Auto-install only works on local Moonraker: 자동 설치는 로컬 Moonraker에서만 작동합니다
   Auto-lock: 자동 잠금
-  Auto-poll for weight updates: 무게 업데이트 자동 조회
   Auto-probe or manually check screw heights: 자동 프로빙 또는 수동으로 나사 높이 확인
   Auto-render video: 동영상 자동 렌더링
   'Auto-tuning Shapers...': '셰이퍼 자동 튜닝 중...'
@@ -625,7 +688,6 @@ translations:
   Axis Rows: 축 행 배열
   Axis limits unknown: 축 한계를 알 수 없음
   BACK: 뒤로
-  BEACON: BEACON
   BELT A: 벨트 A
   BELT A · {}: 벨트 A · {}
   BELT B: 벨트 B
@@ -636,11 +698,11 @@ translations:
   'BLE write failed: {}': 'BLE 쓰기 실패: {}'
   BLTouch Controls: BLTouch 제어
   BLTouch did not respond: BLTouch 응답 없음
-  BLUETOOTH PRINTERS: BLUETOOTH 프린터
   BLUETOOTH SCANNERS: BLUETOOTH 스캐너
   Back: 뒤로
   Back to start height: 시작 높이로 돌아가기
   Back up one step: 한 단계 뒤로
+  Background: '배경'
   'Backtrace: {} frames': '백트레이스: {} 프레임'
   Backup Feeder: 백업 피더
   Backup Gate: 백업 게이트
@@ -650,6 +712,7 @@ translations:
   Backup Toolhead: 백업 툴헤드
   Backup lane name contains invalid characters: 백업 레인 이름에 잘못된 문자가 포함되어 있습니다
   Balanced: 균형
+  Balanced, tasteful sound theme: '균형 잡힌 세련된 사운드 테마'
   Band: 구간
   Band {}: 구간 {}
   Barcode Scanner: 바코드 스캐너
@@ -678,12 +741,12 @@ translations:
   Bed Screws: 베드 나사
   Bed Temp: 베드 온도
   Bed Temperature: 베드 온도
+  Bed check sensitivity: "베드 점검 민감도"
   Bed check turned off: 베드 확인 꺼짐
   Bed clear · Start next: 베드 비어 있음 · 다음 출력 시작
   'Bed cooling, spools still on the bed:': '베드 냉각 중, 스풀이 아직 베드 위에 있음:'
   Bed heater tuned: 베드 히터 튜닝 완료
   Bed is Level!: 베드 수평이 맞았습니다!
-  Bed is at {}, the print needs {}.: 현재 베드 온도는 {}이며, 출력에는 {}이(가) 필요합니다.
   Bed is clear: 베드가 비어 있음
   Bed mesh: 베드 메시
   'Bed mesh calibration failed: {}': '베드 메시 보정 실패: {}'
@@ -823,17 +886,14 @@ translations:
   Bypass on macro: 바이패스 켜기 매크로
   Bypass toggle failed: 바이패스 전환 실패
   C: C
-  CALIBRATION: 보정
   CANCELED: 취소됨
   CAPABILITIES: 지원 기능
-  CARTOGRAPHER: CARTOGRAPHER
   "CFS bus": "CFS bus"
   "CFS error": "CFS error"
   CFS is busy: CFS 사용 중
   CFS motor overloaded: CFS 모터 과부하
   CFS system error: CFS 시스템 오류
   CHAMBER AIR: 챔버 공기
-  CHAMBER LIGHT: '챔버 조명'
   CHANGED FROM LAST SESSION: 이전 세션 대비 변경됨
   CLOG: 막힘
   COLOR SENSORS: 색상 센서
@@ -841,7 +901,6 @@ translations:
   Clipboard: 클립보드
   'Completed: {}': '완료됨: {}'
   CONFIGURATION: 설정
-  CONNECTION TYPE: 연결 방식
   CONTROLLABLE FANS: 제어 가능한 팬
   Calibrate with this tool?: '이 툴로 보정할까요?'
   Could not switch timelapse to Hyperlapse: 타임랩스를 하이퍼랩스로 전환할 수 없습니다
@@ -849,7 +908,6 @@ translations:
   CPU: CPU
   'CPU: ': 'CPU: '
   CRITICAL: 심각
-  CURRENT SELECTION: 현재 선택
   CUSTOM IMAGES: 사용자 지정 이미지
   Cache Dir: 캐시 디렉터리
   Calculator: 계산기
@@ -858,9 +916,11 @@ translations:
   Calibrate Anyway: 그래도 보정
   Calibrate Bowden: 보우덴 보정
   Calibrate Cutter: 커터 보정
+  'Calibrate Eddy NG from the console: run PROBE_EDDY_NG_SETUP, then SAVE_CONFIG.': 'Eddy NG는 콘솔에서 보정하세요: PROBE_EDDY_NG_SETUP을 실행한 다음 SAVE_CONFIG를 실행하세요.'
   Calibrate Encoder: 엔코더 보정
   Calibrate Gates: 게이트 보정
   Calibrate Gear: 기어 보정
+  Calibrate PA: PA 보정
   Calibrate Purge Chute: 퍼지 슈트 보정
   Calibrate Toolhead: 툴헤드 보정
   Calibrate Toolhead Offsets: 툴헤드 오프셋 보정
@@ -871,6 +931,7 @@ translations:
   Calibrate again: '다시 보정'
   Calibrate at: 보정 온도
   Calibrate bed: 베드 보정
+  Calibrate from the console: '콘솔에서 보정'
   Calibrate heater: 히터 보정
   Calibrate input shaping to reduce ringing artifacts in prints: 출력물의 링잉 현상을 줄이기 위해 입력 성형을 보정합니다
   Calibrate now: 지금 보정
@@ -932,19 +993,25 @@ translations:
   Calibration may still be running — response timed out: 응답 시간이 초과되었지만 보정이 계속 실행 중일 수 있습니다
   Calibration move may still be running — printer connection was interrupted: 프린터 연결이 끊겼지만 보정 이동이 계속 실행 중일 수 있습니다
   Calibration request not valid: 유효하지 않은 보정 요청입니다
+  Calibration results are waiting to be saved, and a restart would drop them. Run SAVE_CONFIG, then try again.: '저장 대기 중인 보정 결과가 있어 재시작하면 사라집니다. SAVE_CONFIG를 실행한 후 다시 시도하세요.'
+  Calibration results are waiting to be saved. Run SAVE_CONFIG, then open this page again.: "저장을 기다리는 보정 결과가 있습니다. SAVE_CONFIG를 실행한 뒤 이 페이지를 다시 여세요."
   Calibration results are waiting to be saved; saving this restarts Klipper.: "보정 결과가 저장을 기다리고 있습니다. 저장하면 Klipper가 다시 시작됩니다."
   Calibration runs at {}, about {} min: '{}에서 보정 실행, 약 {}분 소요'
   Calibration saved: 보정이 저장되었습니다
   Calibration saved but cannot apply on SDL display: 보정이 저장되었으나 SDL 디스플레이에는 적용할 수 없습니다
   Calibration stopped: 보정 중지됨
+  Calibration stopped. The nozzle heater is off.: '보정이 중지되었습니다. 노즐 히터가 꺼졌습니다.'
   Calibration succeeded, but the frequency chart data couldn't be read.: 보정에 성공했지만 주파수 차트 데이터를 읽을 수 없습니다.
   Calibration succeeded. The frequency chart is only available when HelixScreen runs on the printer.: 보정에 성공했습니다. 주파수 차트는 프린터에서 직접 HelixScreen을 실행할 때만 볼 수 있습니다.
   Calibration timed out. Please try again.: 보정 시간이 초과되었습니다. 다시 시도하세요.
   Calibration, LED, and system configuration: 보정, LED 및 시스템 설정
+  Caliper reading: '캘리퍼스 측정값'
   Cam: 카메라
   Camera: 카메라
   Camera checks the bed is empty before each print: 출력 전마다 카메라로 베드가 비어 있는지 확인합니다
   Can't restart Klipper while a print is running.: 출력이 진행 중일 때는 Klipper를 재시작할 수 없습니다.
+  Camera for scanning labels: "라벨 스캔용 카메라"
+  Camera shutters, latches and fine gears: '카메라 셔터, 걸쇠, 정밀 기어'
   Can't change this while a print is running.: "출력 중에는 변경할 수 없습니다."
   Can't connect — try forgetting and re-pairing the printer: 연결할 수 없습니다 — 프린터를 등록 해제한 후 다시 페어링해 보세요
   Can't move filament while the print is paused: 출력이 일시정지된 상태에서는 필라멘트를 이동할 수 없습니다
@@ -952,6 +1019,9 @@ translations:
   Can't reach this printer. Save anyway?: 이 프린터에 연결할 수 없습니다. 그래도 저장할까요?
   "Can't save: the value is set in another file": "저장할 수 없습니다: 다른 파일에 값이 설정되어 있습니다"
   Can't talk to stepper driver {1}: 스테퍼 드라이버 {1}과(와) 통신할 수 없습니다
+  "Run {}": "{} 실행"
+  "You can leave this for later. A notice stays to reopen it.": "나중에 처리해도 됩니다. 알림에서 다시 열 수 있습니다."
+  "You can leave this for later. The print stays paused.": "나중에 처리해도 됩니다. 출력은 일시정지 상태로 유지됩니다."
   Cancel: 취소
   Cancel Escalation: 비상 정지 전환 취소
   Cancel Print: 출력 취소
@@ -988,8 +1058,10 @@ translations:
   'Cannot start print: printer is {}': '출력을 시작할 수 없음: 프린터 상태가 {}임'
   'Cannot start {}: the file could not be checked yet for the steps you turned off. Try again in a moment.': '{}을(를) 시작할 수 없습니다: 비활성화한 단계에 대해 파일을 아직 검사하지 못했습니다. 잠시 후 다시 시도하세요.'
   Cannot save offsets while printing: 출력 중에는 오프셋을 저장할 수 없습니다
+  Cannot tell from these readings.: '이 측정값으로는 알 수 없습니다.'
   Cannot unload while a print is active: 출력 중에는 언로드할 수 없습니다
   'Capabilities: ': '지원 기능: '
+  Card Corners: '카드 모서리'
   Carriage empty: 캐리지 비어 있음
   Carriage empty · tap a head: 캐리지 비어 있음 · 헤드를 탭하세요
   Cartographer scan calibrate sent — use Z-Offset panel to adjust: Cartographer 스캔 보정 전송됨 — Z 오프셋 패널에서 조정하세요
@@ -1028,8 +1100,10 @@ translations:
   Change LED color based on printer state: 프린터 상태에 따라 LED 색상 변경
   Change PIN: PIN 변경
   Change Printer Host: 프린터 호스트 변경
+  Change Spool: 스풀 교체
   Change Tool: 툴 교체
   Change Tool While Paused: 일시정지 중 툴 교체
+  Change distance: '거리 변경'
   Change heater control?: 히터 제어 방식을 변경할까요?
   Change it before starting the print.: 출력을 시작하기 전에 변경하세요.
   Change nozzle size on {}?: '{}의 노즐 크기를 변경할까요?'
@@ -1038,8 +1112,10 @@ translations:
   : "Moonraker를 통해 프린터 설정 폴더의 파일 업로드, 수정 및 삭제를 포함한 프린터 설정을 변경합니다."
   Change the name or the linked spool in Spoolman.: Spoolman에서 이름 또는 연결된 스풀을 변경하세요.
   Change tool: 툴 교체
+  Changed for now, but the choice could not be saved and may not last: '지금은 변경되었지만 선택을 저장하지 못해 유지되지 않을 수 있습니다'
   Changes apply immediately. Adjust during print for tuning.: 변경 사항이 즉시 적용됩니다. 튜닝하려면 출력 중에 조절하세요.
   Changes are temporary and reset on printer reboot: 변경 사항은 임시로 적용되며 프린터 재부팅 시 초기화됩니다
+  Changes not saved: '변경 사항이 저장되지 않음'
   Changes printer.cfg and restarts Klipper first: 먼저 printer.cfg를 수정하고 Klipper를 재시작합니다
   Changing filament: 필라멘트 교체 중
   Check AFC configuration: AFC 설정을 확인하세요
@@ -1048,6 +1124,7 @@ translations:
   Check back around {}. The screen shows if it needs you.: '{}경에 다시 확인하세요. 사용자 조작이 필요하면 화면에 표시됩니다.'
   Check both belts for wear and frayed edges.: 양쪽 벨트의 마모 및 올 풀림 여부를 확인하세요.
   Check each fan spins freely.: 각 팬이 걸림 없이 회전하는지 확인하세요.
+  Check every change: '모든 변경 사항 확인'
   Check every dock: 모든 도크 확인
   Check extruder temperature and try again. Manual removal may be required.: 익스트루더 온도를 확인하고 다시 시도하세요. 수동으로 제거해야 할 수도 있습니다.
   Check failed: 확인 실패
@@ -1071,8 +1148,10 @@ translations:
   Check that the camera's live view works, or turn off timelapse for this print, then resume.: 카메라 실시간 화면이 정상 작동하는지 확인하거나 이 출력의 타임랩스를 끈 후 재개하세요.
   Check that the cutter cut fully and pull the filament back by hand if needed, then retry.: 커터가 필라멘트를 완전히 절단했는지 확인하고 필요 시 손으로 필라멘트를 당겨 뺀 후 다시 시도하세요.
   Check that the cutter mechanism is properly installed: 커터 장치가 올바르게 장착되어 있는지 확인하세요
+  Check that the extruder grips it, the nozzle is not clogged, and it turns the right way.: '익스트루더가 필라멘트를 잡는지, 노즐이 막히지 않았는지, 올바른 방향으로 도는지 확인하세요.'
   ? "Check that the model fits the bed and that the slicer's bed size matches this printer, and check macros that park or purge."
   : "모델이 베드 크기 안에 들어오는지, 슬라이서의 베드 크기가 이 프린터와 일치하는지, 그리고 파킹 또는 퍼지 매크로를 확인하세요."
+  Check that the nozzle sits just above the print.: "노즐이 출력물 바로 위에 있는지 확인하세요."
   Check that the printer is powered on and connected to the network: 프린터 전원이 켜져 있고 네트워크에 연결되어 있는지 확인하세요
   Check that the spool turns freely and lane {1}'s tube is not kinked, and clear debris from the pinch roller.: 스풀이 자유롭게 회전하는지, 레인 {1}의 튜브가 꺾이지 않았는지 확인하고 핀치 롤러의 이물질을 제거하세요.
   Check that the toolhead is really empty, then resume.: 툴헤드가 실제로 비어 있는지 확인한 후 재개하세요.
@@ -1095,6 +1174,7 @@ translations:
   Check the buffer unit on the back of the printer: 프린터 뒷면의 버퍼 유닛을 확인하세요
   ? "Check the cable, connectors and power of that board (often the toolhead board) and the CAN termination, then restart the firmware."
   : "해당 보드(주로 툴헤드 보드)의 케이블, 커넥터, 전원 및 CAN 종단 저항을 확인한 후 펌웨어를 재시작하세요."
+  Check the change: "변경 사항 확인"
   Check the chips, then save: 칩을 확인한 후 저장하세요
   Check the dock for debris or a bent latch, guide the head into its dock, then home and resume.: 도크에 이물질이 있거나 걸쇠가 휘지 않았는지 확인하고 헤드를 도크에 안착시킨 후 원점 복귀 및 재개하세요.
   Check the fan for obstructions and its cable, then resume.: 팬에 걸린 이물질과 케이블을 확인한 후 재개하세요.
@@ -1148,7 +1228,7 @@ translations:
   Checking what this printer supports...: '이 프린터의 지원 기능 확인 중...'
   Checking...: '확인 중...'
   Checking…: '확인 중…'
-  Choose a Different Spool: '다른 스풀 선택'
+  Choose a Spool: '스풀 선택'
   Choose a lane: '레인 선택'
   Choose a discovered printer: '검색된 프린터 선택'
   Choose 12-hour or 24-hour time display: '12시간제 또는 24시간제 시간 표시 선택'
@@ -1159,7 +1239,7 @@ translations:
   Choose display language: '표시 언어 선택'
   Choose head: '헤드 선택'
   Choose how frames are captured during printing: '출력 중 프레임 캡처 방식 선택'
-  Choose rendering mode for G-code visualization: 'G-code 시각화 렌더링 모드 선택'
+  How the G-code preview is drawn. K1 printers show the thumbnail during a print.: "G-code 미리보기를 그리는 방식입니다. K1 프린터는 출력 중 썸네일을 표시합니다."
   Choose rendering mode for bed mesh visualization: '베드 메시 시각화 렌더링 모드 선택'
   Choose sound style: '사운드 스타일 선택'
   ? Choose the model that matches your printer. This sets the print macros, fan roles and calibration behavior HelixScreen uses.
@@ -1201,7 +1281,6 @@ translations:
   Clear Error: '오류 지우기'
   Clear Lane: '레인 비우기'
   Clear Lane?: '레인을 비울까요?'
-  Clear Spool: '스풀 비우기'
   Clear and clean the build plate, then resume.: '빌드 플레이트를 비우고 청소한 후 재개하세요.'
   Clear any debris from the carriage and the head's latch, seat the head again, then home and resume.: '캐리지와 헤드 래치의 이물질을 제거하고 헤드를 다시 장착한 후 원점 복귀하고 재개하세요.'
   Clear any filament from around the nozzle and the purge area, then load the head again.: '노즐 주변과 퍼지 영역의 필라멘트를 제거한 후 헤드를 다시 로드하세요.'
@@ -1216,13 +1295,10 @@ translations:
   Clear the bed and the nozzle, then restart the firmware.: '베드와 노즐을 비운 후 펌웨어를 재시작하세요.'
   Clear the bed and the nozzle, then try again.: '베드와 노즐을 비운 후 다시 시도하세요.'
   Clear the bed first.: '먼저 베드를 비우세요.'
-  'Clear the bed. Stay at the printer and watch each strip as it prints: you can back off at any moment.': '베드를 비우세요. 프린터 곁에서 각 스트립이 출력되는 것을 지켜보세요. 언제든지 중단할 수 있습니다.'
   Clear the clog in head T{1} (a cold pull works), then resume.: '헤드 T{1}의 막힘을 제거한 후(콜드 풀 권장) 재개하세요.'
   Clear the extruder?: '익스트루더를 비울까요?'
   Clear the nozzle and the part, then restart the firmware.: '노즐과 출력물을 치운 후 펌웨어를 재시작하세요.'
   Clear the nozzle and the purge chute, load {}, then resume.: '노즐과 퍼지 슈트를 비우고 {}을(를) 로드한 후 재개하세요.'
-  Clear the plate and load {}. The firmware prints its tower in the middle of the bed while it sweeps {}.: '플레이트를 비우고 {}을(를) 로드하세요. 펌웨어가 {} 값을 변경하면서 베드 중앙에 타워를 출력합니다.'
-  Clear the plate and load {}. The tower prints in the middle of the bed.: '플레이트를 비우고 {}을(를) 로드하세요. 베드 중앙에 타워가 출력됩니다.'
   Clear {}?: '{}을(를) 비울까요?'
   Cleared: '지워짐'
   Cleared from settings — system unpair failed, may need OS Bluetooth: '설정에서 제거됨 — 시스템 페어링 해제에 실패하여 OS Bluetooth 설정이 필요할 수 있습니다'
@@ -1238,6 +1314,7 @@ translations:
   Clog in head T{1}: '헤드 T{1} 막힘'
   'Clogged nozzle? Extruding is optional: tap Done to go on.': '노즐이 막혔나요? 압출은 선택 사항입니다. 계속하려면 완료를 누르세요.'
   Close: '닫기'
+  Close enough for a full test: '전체 테스트를 할 만큼 가깝습니다'
   Close feeder: '피더 닫기'
   Close feeder macro: '피더 닫기 매크로'
   ? Close the Box lid, check the Box power and start drying again. If it keeps failing, the heater or its sensor needs checking.
@@ -1269,6 +1346,9 @@ translations:
   Command not allowed: '허용되지 않는 명령'
   Common spools to start from: '기본 시작용 일반 스풀'
   Communication Test: '통신 테스트'
+  Communication test failed: '통신 테스트 실패'
+  Communication test inconclusive: '통신 테스트 결과를 판단할 수 없음'
+  Communication test passed: '통신 테스트 통과'
   Compact: '컴팩트'
   Compare: '비교'
   Compare belt paths with a resonance sweep: '공진 스윕으로 벨트 경로 비교'
@@ -1290,11 +1370,13 @@ translations:
   Completed {}d ago: '{}일 전 완료됨'
   Completed {}h ago: '{}시간 전 완료됨'
   Completed {}m ago: '{}분 전 완료됨'
+  Completion and error sounds only, no UI interaction sounds: '완료음과 오류음만, 조작음 없음'
   Compressed: '압축됨'
   'Compressed: filament arrives faster than it is used': '압축됨: 필라멘트가 소모되는 속도보다 빠르게 공급됨'
   Computing calibration...: '보정 값 계산 중...'
   Config Dir: '설정 디렉터리'
   Config Edit Failed: '설정 편집 실패'
+  Config default applies: '구성 기본값이 적용됩니다'
   Config editing: '설정 편집'
   Config-defined (read-only): '설정 파일에 정의됨 (읽기 전용)'
   Configuration added successfully.: '설정이 추가되었습니다.'
@@ -1306,7 +1388,6 @@ translations:
   Configure G10/G11 firmware retraction: 'G10/G11 펌웨어 리트랙션 구성'
   Configure Graph: '그래프 구성'
   Configure Moonraker: 'Moonraker 구성'
-  Configure Spoolman integration and weight sync settings.: 'Spoolman 연동 및 무게 동기화 설정을 구성합니다.'
   Configure WiFi for this device, or skip if you're using Ethernet: '이 기기의 WiFi를 구성하거나, 이더넷을 사용 중이면 건너뛰세요'
   Configure devices in Moonraker: 'Moonraker에서 장치 구성'
   Configure label printer and auto-discovery: '라벨 프린터 및 자동 검색 구성'
@@ -1384,6 +1465,7 @@ translations:
   Context: '컨텍스트'
   Continue: '계속'
   Continue from where it stopped.: '중단된 위치부터 계속합니다.'
+  Continue measuring: '계속 측정'
   Continue on Another Toolhead: '다른 툴헤드에서 계속'
   Continue the earlier tuning?: '이전 튜닝을 계속할까요?'
   Continue the print on {}? The printer moves the rest of the print to it, heats it and resumes.: '{}에서 출력을 계속할까요? 프린터가 남은 출력을 해당 툴헤드로 옮겨 가열한 후 재개합니다.'
@@ -1447,15 +1529,20 @@ translations:
   'Klipper: {}': 'Klipper: {}'
   "Learn the basics: the setup wizard, moving around the screens, and touch gestures.": '설정 마법사, 화면 이동, 터치 제스처 등 기본 사용법을 익힙니다.'
   Load a new spool into {}, or turn on auto refill with a matching spool, then resume.: '{}에 새 스풀을 로드하거나 일치하는 스풀로 자동 리필을 켠 후 재개하세요.'
+  Load a spool into the lane first: '먼저 레인에 스풀을 넣으세요'
   Load all stopped: '전체 로드 중지됨'
   Load and Measure: '로드 후 측정'
+  Load and mark the filament: '필라멘트를 넣고 표시하세요'
   "Load and purge": "로드 및 퍼지"
   "Load and unload": '로드 및 언로드'
   ? Load or unload in shorter steps, or raise max_extrude_only_distance in the extruder section. Check that the slicer and the start G-code agree on relative or absolute extrusion.
   : '더 짧은 단위로 로드 또는 언로드하거나 extruder 섹션의 max_extrude_only_distance 값을 높이세요. 슬라이서와 시작 G-code의 상대/절대 압출 설정이 일치하는지 확인하세요.'
+  'Load sensor: clear': "로드 센서: 감지 안 됨"
+  'Load sensor: filament': "로드 센서: 필라멘트 감지"
   Load stopped: '로드 중지됨'
   "Load, unload, purge, and extrude filament": '필라멘트 로드, 언로드, 퍼지 및 압출'
   Load {}: '{} 로드'
+  Load {} mm: '{} mm 로드'
   "Load, unload, and purge from here. Choose a material to set its temperatures first.": '여기에서 로드, 언로드 및 퍼지를 실행합니다. 먼저 재질을 선택해 온도를 설정하세요.'
   "Load, unload, and swap spools, set temperatures, and monitor runout sensors.": '스풀 로드, 언로드 및 교체, 온도 설정, 소진 센서 모니터링을 수행합니다.'
   Long hair: '긴 머리카락'
@@ -1499,6 +1586,7 @@ translations:
   Could not free space: '공간을 확보할 수 없습니다'
   Could not initialize WiFi hardware. Check system configuration.: 'WiFi 하드웨어를 초기화할 수 없습니다. 시스템 구성을 확인하세요.'
   Could not load printer database: '프린터 데이터베이스를 로드할 수 없습니다'
+  Could not load this sound theme: '이 사운드 테마를 불러올 수 없습니다'
   Could not move the plate: '플레이트를 이동할 수 없습니다'
   Could not open Klipper's accelerometer stream. Check that Klipper is running, then retry.: 'Klipper의 가속도계 스트림을 열 수 없습니다. Klipper가 실행 중인지 확인한 후 다시 시도하세요.'
   Could not open a browser for the update: '업데이트를 위해 브라우저를 열 수 없습니다'
@@ -1522,6 +1610,7 @@ translations:
   Could not restore the previous IPv4 settings yet. Retrying for up to two minutes.: '이전 IPv4 설정을 아직 복원할 수 없습니다. 최대 2분 동안 다시 시도합니다.'
   Could not restore the stock screen: '기본 화면을 복원할 수 없습니다'
   'Could not restore: {}': '복원할 수 없음: {}'
+  Could not save: '저장하지 못했습니다'
   Could not save filament: '필라멘트를 저장할 수 없습니다'
   Could not save the drying state: '건조 상태를 저장할 수 없습니다'
   'Could not save the drying state: nothing was heated': '건조 상태를 저장할 수 없음: 가열된 항목이 없습니다'
@@ -1533,6 +1622,7 @@ translations:
   Could not start Bluetooth discovery: 'Bluetooth 검색을 시작할 수 없습니다'
   Could not update filaments: '필라멘트를 업데이트할 수 없습니다'
   Could not verify Spoolman status. Moonraker may still be restarting.: 'Spoolman 상태를 확인할 수 없습니다. Moonraker가 아직 재시작 중일 수 있습니다.'
+  Could not write the print file.: '출력 파일을 쓸 수 없습니다.'
   "Couldn't add the spool.": "스풀을 추가하지 못했습니다."
   "Couldn't add the spool. Nothing changed on this printer.": "스풀을 추가하지 못했습니다. 이 프린터에는 변경된 것이 없습니다."
   "Couldn't archive the spool": "스풀을 보관 처리하지 못했습니다"
@@ -1555,6 +1645,9 @@ translations:
   Creality CFS: 'Creality CFS'
   Creality K1: 'Creality K1'
   Creality K2 Plus: 'Creality K2 Plus'
+  Creality Print and Cloud: 'Creality Print 및 Cloud'
+  Creality's services did not start: 'Creality 서비스가 시작되지 않았습니다'
+  Creality's services did not stop: 'Creality 서비스가 중지되지 않았습니다'
   Create New Filament: '새 필라멘트 만들기'
   Create New Vendor: '새 제조사 만들기'
   Create Spool: '스풀 만들기'
@@ -1563,6 +1656,7 @@ translations:
   'Creating bed mesh...': '베드 메시 생성 중...'
   Creating spool...: '스풀 생성 중...'
   'Critical hardware missing: {}': '필수 하드웨어 누락: {}'
+  Crossed: '교차'
   Ctrl: 'Ctrl'
   Currency: '통화'
   Current: '현재'
@@ -1603,11 +1697,9 @@ translations:
   Cutting filament...: '필라멘트 절단 중...'
   Cycle every tool: '모든 툴 순환'
   Cycling tools...: '툴 순환 중...'
-  DETECTED USB PRINTERS: '감지된 USB 프린터'
   DEVICES: '장치'
   DHCP: 'DHCP'
   DISABLED: '비활성화됨'
-  DISCOVERED PRINTERS: '검색된 프린터'
   DISPLAY: '디스플레이'
   DNS server: 'DNS 서버'
   DONE: '완료'
@@ -1615,6 +1707,7 @@ translations:
   Danger: '위험'
   Danger Zone: '위험 구역'
   Dark Mode: '다크 모드'
+  'Dark synthwave in C minor: hollow muted lead, saw chords and filter sweeps': '다단조의 어두운 신스웨이브: 속이 빈 듯한 리드, 톱니파 화음, 필터 스윕'
   Date (newest): '날짜 (최신순)'
   Date (oldest): '날짜 (오래된순)'
   Date Format: '날짜 형식'
@@ -1672,6 +1765,7 @@ translations:
   Device name is required: '장치 이름은 필수입니다'
   'Device: ': '장치: '
   Devices: '장치'
+  Did the ring come out flat and in one piece?: '링이 평평하고 끊김 없이 출력되었나요?'
   Different Spool: '다른 스풀'
   Different color: '다른 색상'
   Different filament?: '다른 필라멘트인가요?'
@@ -1696,6 +1790,8 @@ translations:
   Discard all: '모두 버리기'
   Discard changes?: "변경 사항을 버릴까요?"
   'Discard failed: {}': '버리기 실패: {}'
+  Discard print: "출력 버리기"
+  Discard this print?: "이 출력을 버리시겠습니까?"
   Disconnected: '연결 끊김'
   Disconnected Time: '연결 끊김 시간'
   Disconnects: '연결 끊김 횟수'
@@ -1712,10 +1808,13 @@ translations:
   Distance from hub to toolhead: '허브에서 툴헤드까지의 거리'
   Distance from lane extruder to hub: '레인 익스트루더에서 허브까지의 거리'
   Distance from toolhead sensor to nozzle tip: '툴헤드 센서에서 노즐 끝까지의 거리'
+  Distance left: '남은 거리'
   Distance moved per jog button tap: '조그 버튼을 한 번 누를 때 이동하는 거리'
   Distance moved per jog button tap. The arrow layouts offer every distance as a step.: '조그 버튼을 한 번 누를 때 이동하는 거리입니다. 화살표 레이아웃에서는 모든 거리를 단계별로 선택할 수 있습니다.'
+  Distance to the mark: '표시까지의 거리'
   Do not cold pull a coated nozzle. The cold pull runs on the active tool.: '코팅된 노즐에는 콜드 풀을 실행하지 마세요. 콜드 풀은 현재 활성화된 툴에서 실행됩니다.'
   Do not power off your printer.: '프린터 전원을 끄지 마세요.'
+  Do not touch the filament until this is done.: '끝날 때까지 필라멘트를 만지지 마세요.'
   Do not touch the filament yet.: '아직 필라멘트를 만지지 마세요.'
   Do not touch the nozzle or bed: '노즐이나 베드를 만지지 마세요'
   Do not touch the nozzle or the bed.: '노즐이나 베드를 만지지 마세요.'
@@ -1754,6 +1853,7 @@ translations:
   Draw a ripple at each touch — helps diagnose offsets: '터치할 때마다 물결 효과 표시 — 터치 오프셋 진단에 유용'
   Drive Cal: '드라이브 보정'
   Drive blocks and trim: '드라이브 블록 및 트림'
+  Drop each jaw into the slot between the tabs, and rest the beam flat on the two tall posts.: '각 조를 탭 사이의 홈에 넣고, 캘리퍼스 본체를 높은 기둥 두 개 위에 평평하게 올리세요.'
   Drop shadow strength (0 = disabled): '그림자 강도 (0 = 비활성화)'
   Dropped when the printer restarted: '프린터 재시작 시 중단됨'
   Dry: '건조'
@@ -1767,6 +1867,7 @@ translations:
   Dryers: '건조기'
   Drying: '건조 중'
   Drying is already running: '건조가 이미 진행 중입니다'
+  Drying needs the current HelixScreen helper macros. Install or update them first.: 건조하려면 최신 HelixScreen 보조 매크로가 필요합니다. 먼저 설치하거나 업데이트하세요.
   Drying on the bed: '베드에서 건조 중'
   Drying progress and humidity for boxes, the chamber, and the bed: '건조 박스, 챔버 및 베드의 건조 진행률과 습도'
   Drying restarted: '건조 재시작됨'
@@ -1782,9 +1883,9 @@ translations:
   During auto refill, the old filament would not purge out of the toolhead.: '자동 리필 중 기존 필라멘트가 툴헤드에서 퍼지되지 않았습니다.'
   Dust and old grease on the X and Y rails or rods cause noise, ringing and wear.: 'X축 및 Y축 레일이나 로드의 먼지와 오래된 그리스는 소음, 링잉 및 마모의 원인이 됩니다.'
   Dusty board and power supply fans run hot and fail early.: '메인보드 및 전원 공급 장치 팬에 먼지가 쌓이면 과열되어 수명이 단축됩니다.'
+  E-Stop: 비상 정지
   E-Stop (M112): '비상 정지 (M112)'
   E-Stop Confirmation: '비상 정지 확인'
-  EDDY CURRENT: '와전류 (EDDY CURRENT)'
   EEPROM error on CFS unit: 'CFS 유닛 EEPROM 오류'
   ELECTRICITY: '전기'
   ELECTRONICS & ACCESSORIES: '전자 장치 및 액세서리'
@@ -1836,6 +1937,8 @@ translations:
   Emergency stop pressed: '비상 정지 눌림'
   Empty: '비어 있음'
   Empty slots disable the associated functionality: '빈 슬롯은 해당 기능을 비활성화합니다'
+  'Empty: feed filament to load': "비어 있음: 로드하려면 필라멘트를 공급하세요"
+  'Empty: insert filament to load': '비어 있음: 로드하려면 필라멘트를 넣으세요'
   Enable: '활성화'
   Enable Brush Wipe: '브러시 닦기 활성화'
   Enable Bypass: '바이패스 활성화'
@@ -1897,15 +2000,22 @@ translations:
   Enter a name for this profile: '이 프로필의 이름을 입력하세요'
   'Enter a name for your custom theme:': '사용자 지정 테마 이름을 입력하세요:'
   Enter a subnet mask.: '서브넷 마스크를 입력하세요.'
+  Enter a value from 0 to {}: '0에서 {} 사이의 값을 입력하세요'
   Enter an IP address.: 'IP 주소를 입력하세요.'
+  Enter distance: '거리 입력'
+  Enter distance to mark: '표시까지의 거리 입력'
+  Enter it again: '다시 입력'
   Enter network name: '네트워크 이름 입력'
   Enter password: '비밀번호 입력'
   Enter printer IP address first: '먼저 프린터 IP 주소를 입력하세요'
+  Enter reading {}: '측정값 {} 입력'
+  Enter remaining distance: '남은 거리 입력'
   Enter the IP address and port of your Spoolman server.: 'Spoolman 서버의 IP 주소와 포트를 입력하세요.'
   Entry: '진입부'
   Entry Sensor: '진입 센서'
   Entry to Extruder: '진입부에서 익스트루더까지'
   Error: '오류'
+  Error Alert: '오류 경고'
   Error at chunk {} (code={}): '청크 {}에서 오류 발생 (코드={})'
   Error in macro {1}: '매크로 {1}에서 오류 발생'
   Error loading file: '파일 로드 오류'
@@ -1936,6 +2046,7 @@ translations:
   Ethernet: '이더넷'
   Ethernet IPv4: '이더넷 IPv4'
   Events appear here after sessions and prints: '세션 및 출력 후 이벤트가 여기에 표시됩니다'
+  Every CFS unit on the bus answered.: '버스의 모든 CFS 유닛이 응답했습니다.'
   Every browser needs a new code to control this screen: '각 브라우저는 이 화면을 제어하기 위해 새 코드가 필요합니다'
   Every browser that can control this screen will need the new pairing code.: '이 화면을 제어할 수 있는 모든 브라우저에 새 페어링 코드가 필요합니다.'
   Every extruder's temperature at once: '모든 익스트루더 온도를 한 번에 확인'
@@ -1982,11 +2093,13 @@ translations:
   Extra distance to move once sensors clear: '센서가 해제된 후 추가로 이동할 거리'
   Extra prime to compensate ooze: '흘러내림을 보상하기 위한 추가 프라임'
   Extrude: '압출'
+  Extrude 10 mm: '10 mm 압출'
   Extrude Length: '압출 길이'
   Extrude Speed: '압출 속도'
   'Extrude failed: {}': '압출 실패: {}'
   Extrude may still be running — response timed out: '압출이 여전히 실행 중일 수 있습니다 — 응답 시간 초과'
   Extrude more: '추가 압출'
+  Extrude {} mm: '{} mm 압출'
   Extrude/retract feedrate (Saved): '압출/리트랙트 이송 속도 (저장됨)'
   Extruded past the nozzle after each load: '각 로드 후 노즐 밖으로 압출할 양'
   Extruder: '익스트루더'
@@ -2003,6 +2116,9 @@ translations:
   Extruder motor calibration failed: '익스트루더 모터 보정 실패'
   Extruder to Nozzle: '익스트루더에서 노즐까지'
   Extruder too cold: '익스트루더 온도가 너무 낮습니다'
+  Extrudes {:.1f}% too little: '{:.1f}% 적게 압출됨'
+  Extrudes {:.1f}% too much: '{:.1f}% 많이 압출됨'
+  Extruding: '압출 중'
   'Extruding prime line...': '프라임 라인 압출 중...'
   Extruding...: '압출 중...'
   Extrusion too large for {}: '{}의 압출량이 너무 큽니다'
@@ -2012,7 +2128,6 @@ translations:
   FILAMENT & TOOLHEAD: '필라멘트 및 툴헤드'
   FILAMENT PRICE PER KG: 'KG당 필라멘트 가격'
   FILAMENTS: '필라멘트'
-  FILTERS: '필터'
   Factory Reset: '공장 초기화'
   Fahrenheit (°F): '화씨 (°F)'
   Failed: '실패'
@@ -2150,6 +2265,10 @@ translations:
   FanSelect: 'FanSelect'
   Fans: '팬'
   Fans besides the part cooling fan. Control them on the Fans screen.: '파트 쿨링 팬 외의 추가 팬입니다. 팬 화면에서 제어할 수 있습니다.'
+  Far off twice: '두 번 모두 차이가 큼'
+  'Far off: check both distances': '차이가 큼: 두 거리 모두 확인'
+  'Far off: check the gears': '차이가 큼: 기어 확인'
+  Far too much came out: '너무 많이 나왔습니다'
   Farther: '더 멀게'
   Fast sections print at {}, {} of the {} limit of {}.: '고속 구간은 {3}의 한계치인 {2}의 {1} 수준인 {0} 속도로 출력됩니다.'
   'Fast: {}, {}.': '빠름: {}, {}.'
@@ -2159,6 +2278,7 @@ translations:
   'Features: ': '기능: '
   Feed: '공급'
   Feed Assist: '공급 보조'
+  Feed Filament: "필라멘트 공급"
   Feed assist and bypass macros: '공급 보조 및 바이패스 매크로'
   Feed assist and debug tools: '공급 보조 및 디버그 도구'
   Feed failed: '공급 실패'
@@ -2181,6 +2301,7 @@ translations:
   Filament Grade Mismatch: '필라멘트 등급 불일치'
   Filament Humidity: '필라멘트 습도'
   Filament In The Toolhead: '툴헤드 내 필라멘트'
+  Filament is still in {}. Pull it out by hand.: '{}에 필라멘트가 아직 남아 있습니다. 손으로 당겨 빼내세요.'
   Filament Jam: '필라멘트 걸림'
   Filament Management: '필라멘트 관리'
   Filament Mapping: '필라멘트 매핑'
@@ -2261,6 +2382,7 @@ translations:
   Filament saved: '필라멘트 저장됨'
   Filament sensor available for runout detection: '소진 감지에 사용 가능한 필라멘트 센서'
   Filament sensor available. Add to config for runout detection?: '사용 가능한 필라멘트 센서가 있습니다. 소진 감지를 위해 구성에 추가할까요?'
+  Filament should come out of the nozzle.: '노즐에서 필라멘트가 나와야 합니다.'
   Filament slot menu: '필라멘트 슬롯 메뉴'
   Filament snapped inside CFS: 'CFS 내부에서 필라멘트가 끊어졌습니다'
   Filament stalled between CFS hub and extruder sensor: 'CFS 허브와 익스트루더 센서 사이에서 필라멘트 이송이 멈췄습니다'
@@ -2313,6 +2435,7 @@ translations:
   'Firmware restart failed: {}': '펌웨어 재시작 실패: {}'
   Firmware restarting...: '펌웨어 재시작 중...'
   Firmware saved X = Y's value; the measured X result was discarded: '펌웨어에 X = Y 값이 저장되었으며 측정된 X 결과는 폐기되었습니다'
+  First distance: '첫 번째 거리'
   First it heats and homes, about {}: '먼저 가열 및 원점 복귀를 진행합니다 (약 {})'
   First pull: '1차 당기기'
   First-Layer Coach: '첫 레이어 코치'
@@ -2322,6 +2445,8 @@ translations:
   Fit the heater model with the part fan off: '파트 쿨링 팬을 끈 상태에서 히터 모델 보정'
   Fit the induction heater's safety model: '유도 가열 히터의 안전 모델 보정'
   Fix or remove that include line, then restart Klipper.: '해당 include 줄을 수정하거나 제거한 후 Klipper를 재시작하세요.'
+  Fix the cause, then run the command again. A Klipper restart also clears the error.: "원인을 해결한 뒤 명령을 다시 실행하세요. Klipper를 재시작해도 오류가 지워집니다."
+  Fix the gears: '기어 수정'
   Fix the macro on that line, then restart Klipper.: '해당 줄의 매크로를 수정한 후 Klipper를 재시작하세요.'
   Fix the reason shown for the shutdown, then restart the firmware.: '표시된 셧다운 원인을 해결한 후 펌웨어를 재시작하세요.'
   Fix the spelling or remove the line from the printer's configuration, then restart Klipper.: '프린터 구성에서 철자를 수정하거나 해당 줄을 제거한 후 Klipper를 재시작하세요.'
@@ -2344,6 +2469,7 @@ translations:
   Flow calibration is not allowed for this filament with a 0.2 mm nozzle.: '0.2 mm 노즐에서는 이 필라멘트의 유량 보정이 허용되지 않습니다.'
   Flow calibration is on for a filament and nozzle pair that does not allow it.: '유량 보정이 허용되지 않는 필라멘트 및 노즐 조합에 대해 유량 보정이 켜져 있습니다.'
   Flow calibration not allowed for {}: '{}에는 유량 보정이 허용되지 않습니다'
+  Flow ratios tuned in your slicer were set on the old value. Check them again.: '슬라이서에서 조정한 유량 비율은 이전 값 기준입니다. 다시 확인하세요.'
   Flow type: '유량 유형'
   "Flow: how much of the gear's feed the extruder takes.": '유량: 기어가 공급하는 양 중 익스트루더가 가져가는 비율.'
   FlowGuard: 'FlowGuard'
@@ -2357,7 +2483,6 @@ translations:
   Follow your manual to swap the nozzle or hotend.: '설명서를 참조하여 노즐이나 핫엔드를 교체하세요.'
   'For a first Z home: claim the tool you put on the head': '최초 Z 원점 복귀용: 헤드에 장착한 툴을 지정하세요'
   For materials that need a warm enclosure, like ABS or ASA: 'ABS 또는 ASA처럼 따뜻한 챔버 환경이 필요한 재질용'
-  For prices that do not come from Spoolman: 'Spoolman에서 가져오지 않은 가격 정보용'
   'For: {}': '대상: {}'
   Force the MMU fans off or on, or follow Fan Control: 'MMU 팬을 강제로 끄거나 켜거나, 팬 제어 설정을 따릅니다'
   Force/weight sensors: '하중/무게 센서'
@@ -2372,10 +2497,14 @@ translations:
   Forming Tip: '끝부분 성형 중'
   Forming the tip: '끝부분 성형 중'
   Forming tip...: '끝부분 성형 중...'
+  Forward: '앞으로'
   Forward Multiplier: '정방향 배율'
   Found %zu printers: '프린터 %zu대 발견됨'
   Found 1 printer: '프린터 1대 발견됨'
   Found {} at {}.: '{1}에서 {0} 발견됨.'
+  Four dots do not match the others. Check there for a string or a blob, then measure them again, outside and inside.: '점 4개의 값이 다른 곳과 맞지 않습니다. 그 부분에 실 같은 잔여물이나 덩어리가 있는지 확인한 후 외측과 내측을 다시 측정하세요.'
+  Four dots, inside: '점 4개, 내측'
+  Four dots, outside: '점 4개, 외측'
   Frame: '프레임'
   Framerate: '프레임 속도'
   Free space unknown: '여유 공간 알 수 없음'
@@ -2386,6 +2515,13 @@ translations:
   From Printer: '프린터 기준'
   From SpoolmanDB: 'SpoolmanDB 기준'
   From Version: '이전 버전'
+  From calibration: '보정 결과'
+  From calibration, {} mm: '보정 결과, {} mm'
+  From the filament: '필라멘트에서'
+  From the lane: '레인에서'
+  From the material: '재료에서'
+  From the print file: '출력 파일에서'
+  From {}: '{}에서'
   Front: '전면'
   Front Left: '좌측 전면'
   Front Right: '우측 전면'
@@ -2419,6 +2555,7 @@ translations:
   Gear Spool Speed: '기어 스풀 속도'
   Gear Unload Speed: '기어 언로드 속도'
   Gear motor synced: '기어 모터 동기화됨'
+  Gear ratio {}: '기어비 {}'
   Gear sync: '기어 동기화'
   Generic: '일반'
   Get help and share feedback: '도움말 확인 및 피드백 보내기'
@@ -2463,7 +2600,6 @@ translations:
   HEPA filter interval: 'HEPA 필터 교체 주기'
   HISTORY: '기록'
   HOST: '호스트'
-  HOST ACCESS: '호스트 접근'
   HOT: '고온'
   HTTP Code: 'HTTP 코드'
   'HTTP error: {} {}': 'HTTP 오류: {} {}'
@@ -2514,6 +2650,7 @@ translations:
   Heat the nozzle to the filament's printing temperature, wait for it to get there, then try again.: '노즐을 필라멘트 출력 온도로 가열하고 도달할 때까지 기다린 후 다시 시도하세요.'
   Heat the nozzle to the print temperature, then resume.: '노즐을 출력 온도로 가열한 후 재개하세요.'
   Heat the nozzle, pull the filament out by hand at the toolhead and check the cutter blade, then try again.: '노즐을 가열하고 툴헤드에서 필라멘트를 손으로 당겨 빼낸 뒤 커터 날을 점검하고 다시 시도하세요.'
+  Heat to %s to purge or extrude: '퍼지·압출하려면 %s까지 가열'
   Heat to at least %s for filament operations: '필라멘트 작업을 위해 최소 %s 이상으로 가열하세요'
   Heat {} above {} before resuming: '재개하기 전에 {0} 온도를 {1} 이상으로 가열하세요'
   Heatbed Temperature: '히팅 베드 온도'
@@ -2584,6 +2721,7 @@ translations:
   HelixScreen is detecting your display orientation: 'HelixScreen이 디스플레이 방향을 감지하고 있습니다'
   ? HelixScreen removes its [include helix-plr/*.cfg] lines from printer.cfg. A backup is kept beside printer.cfg, and Klipper must restart for it to take effect. A resume then uses the printer's default mesh profile.
   : 'HelixScreen이 printer.cfg에서 [include helix-plr/*.cfg] 줄을 제거합니다. printer.cfg 옆에 백업이 보관되며 적용하려면 Klipper를 재시작해야 합니다. 이후 재개 시 프린터의 기본 메시 프로필을 사용합니다.'
+  HelixScreen restarts when you press Next, to apply the new size.: "'다음'을 누르면 새 크기를 적용하기 위해 HelixScreen이 재시작됩니다."
   HelixScreen will integrate with your filament changer for multi-spool/color print operations.: '멀티 스풀/다색 출력 작업을 위해 HelixScreen을 필라멘트 체인저와 연동합니다.'
   HelixScreen writes this to printer.cfg and restarts Klipper. The printer will briefly disconnect.: 'HelixScreen이 이 내용을 printer.cfg에 기록하고 Klipper를 재시작합니다. 프린터 연결이 잠시 끊어집니다.'
   HelixScreen {} is available — tap Update: 'HelixScreen {} 버전을 사용할 수 있습니다 — 업데이트를 누르세요'
@@ -2600,9 +2738,12 @@ translations:
   Hide Firmware Noise: '펌웨어 불필요 로그 숨기기'
   Hide Temperature Reports: '온도 보고 숨기기'
   Hide the on-screen keyboard while a USB keyboard is attached: 'USB 키보드가 연결된 동안 화상 키보드 숨기기'
+  High: "높음"
   High Flow needs a 0.4 mm nozzle: '고유량(High Flow) 모드에는 0.4 mm 노즐이 필요합니다'
   High Fly: '고공 비행'
   High Water Mark: '최대 사용량 기록'
+  High flags a problem sooner: "높을수록 문제를 더 빨리 감지합니다"
+  High flags objects on the bed sooner: "높을수록 베드 위 물체를 더 빨리 감지합니다"
   High-temp: '고온용'
   Hold anywhere to cancel: '취소하려면 아무 곳이나 길게 누르세요'
   Hold slicer prints that do not fit: '크기가 맞지 않는 슬라이서 출력물 보류'
@@ -2632,6 +2773,7 @@ translations:
   Home Selector: '셀렉터 원점 복귀'
   Home the printer again so a toolhead is picked up, then retry.: '툴헤드가 픽업되도록 프린터를 다시 원점 복귀한 후 재시도하세요.'
   Home the printer again so it detects the toolheads, then retry.: '툴헤드를 감지할 수 있도록 프린터를 다시 원점 복귀한 후 재시도하세요.'
+  Home the printer first: '먼저 프린터를 원점 복귀하세요'
   'Home the printer first: the calibration needs X, Y and Z homed': '먼저 프린터를 원점 복귀하세요: 보정하려면 X, Y, Z축 원점 복귀가 필요합니다'
   Home the printer so every toolhead is docked, then retry.: '모든 툴헤드가 도킹되도록 프린터를 원점 복귀한 후 재시도하세요.'
   Home the printer, check that the head moves freely in its dock, then try again.: '프린터를 원점 복귀하고 헤드가 도크에서 자유롭게 움직이는지 확인한 후 다시 시도하세요.'
@@ -2683,6 +2825,7 @@ translations:
   Hours left: '시간 남음'
   How Z-axis movement is displayed: 'Z축 이동 표시 방식'
   How action buttons are drawn: '작업 버튼 표시 스타일'
+  How card outlines meet: '카드 윤곽선이 만나는 방식'
   How far and how fast a lane ejects: '레인 배출 거리 및 속도'
   How far filament is pushed back into the box on eject: '배출 시 필라멘트를 박스 안으로 되감는 거리'
   How far filament is pushed back into the box on eject (mm): '배출 시 필라멘트를 박스 안으로 되감는 거리 (mm)'
@@ -2699,6 +2842,7 @@ translations:
   : 'Klipper 구성에 선언된 프린터 축 구동 방식입니다. HelixScreen이 원점 복귀 작동 방식과 적용할 벨트 및 모션 도구를 결정하는 데 사용됩니다.'
   How the toolhead icon appears: '툴헤드 아이콘 표시 스타일'
   How tools are numbered on badges and labels: '배지 및 라벨의 툴 번호 매기기 방식'
+  HUB: 허브
   Hub: '허브'
   Hub & Cutter: '허브 및 커터'
   Hub Bowden Length: '허브 보우덴 길이'
@@ -2713,6 +2857,7 @@ translations:
   Hyperlapse: '하이퍼랩스'
   Hyperlapse takes a frame on a timer. No slicer setup, but the head shows up wherever it is.: '하이퍼랩스는 타이머 간격으로 프레임을 촬영합니다. 슬라이서 설정이 필요 없지만 촬영 시점의 위치에 헤드가 함께 찍힙니다.'
   Hyperspace: '하이퍼스페이스'
+  I have a ring: '링이 있습니다'
   I understand: '이해했습니다'
   ID (optional): 'ID (선택 사항)'
   IFS driver error: 'IFS 드라이버 오류'
@@ -2748,10 +2893,13 @@ translations:
   If the nozzles are fitted as the file says, set them in Settings > Printing > Toolhead.: '파일에 지정된 노즐이 장착되어 있다면 설정 > 출력 중 > 툴헤드에서 설정하세요.'
   The size is saved and takes effect at the next Klipper restart.: '크기가 저장되었으며 다음 Klipper 재시작 때 적용됩니다.'
   If the extruder has no tension lever, see your printer's manual.: '익스트루더에 장력 레버가 없는 경우 프린터 설명서를 참조하세요.'
+  If they are right, run it again. A result that repeats can be saved.: '거리가 맞다면 다시 실행하세요. 같은 결과가 반복되면 저장할 수 있습니다.'
+  If they are right, the gear ratio in the config probably belongs to another extruder.: '거리가 맞다면 설정의 기어비가 다른 익스트루더의 값인 것 같습니다.'
   Ignore: '무시'
   Ignore the click that fires when you lift after scrolling: '스크롤 후 손을 뗄 때 발생하는 클릭 입력 무시'
   'Ignored: never warns': '무시됨: 경고 표시 안 함'
   'Import failed: {}': '가져오기 실패: {}'
+  Immediately: 즉시
   Imported {}: '{} 가져옴'
   Importing {}...: '{} 가져오는 중...'
   In Progress: '진행 중'
@@ -2822,6 +2970,10 @@ translations:
   Installing the timelapse plugin...: '타임랩스 플러그인 설치 중...'
   Installing {} firmware from this screen is not available yet.: '이 화면에서 {} 펌웨어를 설치하는 기능은 아직 지원되지 않습니다.'
   Installing...: '설치 중...'
+  ? Installs a Klipper module that applies each lane's saved pressure advance when a print changes lanes. It works after the next Klipper restart.
+  : '출력 중 레인이 바뀔 때 각 레인에 저장된 Pressure Advance를 적용하는 Klipper 모듈을 설치합니다. 다음 Klipper 재시작 후에 작동합니다.'
+  ? Installs a Klipper module that measures pressure advance with the nozzle's force sensor. It appears under Calibration after the next Klipper restart.
+  : 노즐의 힘 센서로 프레셔 어드밴스를 측정하는 Klipper 모듈을 설치합니다. 다음 Klipper 재시작 후 보정 메뉴에 나타납니다.
   Intensity: '강도'
   Interactive calibration for all lanes: '모든 레인 대화형 보정'
   Interactive probe calibration: '대화형 프로브 보정'
@@ -2854,21 +3006,22 @@ translations:
   Issue description: '문제 설명'
   It applies after the next Klipper restart.: '다음 Klipper 재시작 후 적용됩니다.'
   It can be un-archived in Spoolman's web UI.: 'Spoolman 웹 UI에서 보관 해제할 수 있습니다.'
+  It can't be resumed later.: "나중에 재개할 수 없습니다."
   It chimes if it needs you, and when it is done.: '확인이 필요할 때와 작업이 완료되었을 때 알림음이 울립니다.'
   It has not reported its slots yet. Try again in a moment.: '아직 슬롯 정보가 보고되지 않았습니다. 잠시 후 다시 시도하세요.'
-  It homes and heats on its own (no start macro found).: '시작 매크로가 없어 자체적으로 원점 복귀 및 가열을 진행합니다.'
   It is jammed between the hub sensor and the hub gear. Open the CFS and clear the hub before retrying: '허브 센서와 허브 기어 사이에 필라멘트가 걸렸습니다. 다시 시도하기 전에 CFS를 열고 허브를 비우세요'
   It is loud. This is normal.: '큰 소음이 발생합니다. 이는 정상적인 현상입니다.'
   It is saved with the other results at the end of the calibration.: '보정이 끝날 때 다른 결과와 함께 저장됩니다.'
   It runs on its own: '자동으로 실행됩니다'
   It saves the result and restarts Klipper when it finishes.: '완료되면 결과를 저장하고 Klipper를 재시작합니다.'
-  It starts with your {} macro.: '{} 매크로로 시작합니다.'
+  It waited too long, so the nozzle was turned off.: '너무 오래 기다려 노즐을 껐습니다.'
   It will be hidden from this list.: '이 목록에서 숨겨집니다.'
   It's a new spool: '새 스풀입니다'
   It's a tool: '툴입니다'
   Its filament is a different color.: '필라멘트 색상이 다릅니다.'
   Its filament record cannot be copied: '해당 필라멘트 기록은 복사할 수 없습니다'
   Its home tile: '홈 타일'
+  Its two sizes are printed beside the letter F.: '두 치수는 글자 F 옆에 출력되어 있습니다.'
   Jammed: '걸림'
   Jammed at the Toolhead: '툴헤드에서 걸림'
   Job Queue: '작업 대기열'
@@ -2889,9 +3042,8 @@ translations:
   Judge the left side, where the tower switches between slow and fast. Note the height where those changes look cleanest.: '타워에서 저속과 고속이 전환되는 왼쪽 면을 확인하세요. 전환 구간이 가장 깔끔하게 출력된 높이를 기록하세요.'
   Just now: '방금 전'
   Just queued: '방금 대기열에 추가됨'
+  Just right: 적정
   K so far: '현재 K 값'
-  KEYBOARD LAYOUT: '키보드 레이아웃'
-  KLICKY CONTROLS: 'Klicky 제어'
   Kalico: 'Kalico'
   Keep: '유지'
   Keep %s?: '%s을(를) 유지할까요?'
@@ -2900,6 +3052,7 @@ translations:
   Keep PID: 'PID 유지'
   Keep Printing: '출력 계속하기'
   Keep Spool Info on Eject: '배출 시 스풀 정보 유지'
+  Keep a loose piece of filament, a marker and a caliper at hand.: '필라멘트 조각, 마커, 캘리퍼스를 준비하세요.'
   Keep clear of the printer while the toolhead is moving: '툴헤드가 움직이는 동안 프린터에서 떨어져 있으세요'
   Keep current: '현재 값 유지'
   Keep current ({}): '현재 값 유지 ({})'
@@ -2954,16 +3107,22 @@ translations:
   Klipper is not ready.: "Klipper가 준비되지 않았습니다."
   Klipper is restarting. Timelapse frames are captured from the next print.: 'Klipper가 재시작 중입니다. 다음 출력부터 타임랩스 프레임이 캡처됩니다.'
   Klipper may restart: 'Klipper가 재시작될 수 있습니다'
+  Klipper modules: Klipper 모듈
   ? Klipper on the host was updated, and the firmware on one or more controller boards is older. Klipper's message below lists the boards.
   : '호스트의 Klipper가 업데이트되었으나 하나 이상의 컨트롤러 보드 펌웨어가 이전 버전입니다. 아래 Klipper 메시지에 해당 보드 목록이 표시됩니다.'
   Klipper or Moonraker may restart while it updates.: '업데이트하는 동안 Klipper 또는 Moonraker가 재시작될 수 있습니다.'
   Klipper ready: 'Klipper 준비됨'
   'Klipper reported an error: {}': "Klipper가 오류를 보고했습니다: {}"
   Klipper reserves 'default' for new calibrations. Choose another name.: 'Klipper에서는 새 보정용으로 ''default'' 이름을 예약해 두고 있습니다. 다른 이름을 선택하세요.'
+  Klipper restarted without XY skew correction.: 'Klipper가 XY 틀어짐 보정 없이 재시작되었습니다.'
+  Klipper restarted. PRINT_START now applies each material's offset.: "Klipper가 재시작되었습니다. 이제 PRINT_START가 재료별 오프셋을 적용합니다."
+  Klipper restarted. Prints now run with skew correction.: 'Klipper가 재시작되었습니다. 이제 틀어짐 보정을 적용하여 출력합니다.'
   Klipper restarting - macros activating: 'Klipper 재시작 중 - 매크로 활성화 중'
   Klipper restarting...: "Klipper 재시작 중..."
   Klipper restarts before calibrating.: '보정 전에 Klipper가 재시작됩니다.'
+  Klipper restarts once.: 'Klipper가 한 번 재시작됩니다.'
   Klipper restarts, about 20 s: 'Klipper 재시작 중, 약 20초 소요'
+  Klipper restarts. This takes a moment.: 'Klipper가 재시작됩니다. 잠시 걸립니다.'
   Klipper shut down: 'Klipper 셧다운됨'
   Klipper stopped during the calibration, so the remaining steps did not run.: '보정 중 Klipper가 중지되어 나머지 단계가 실행되지 않았습니다.'
   ? Klipper stopped reporting progress. Its analysis can run out of memory on small printers and leave Klipper stuck, where a firmware restart cannot reach it. Power-cycle the printer (or restart Klipper over SSH), then try again.
@@ -2990,7 +3149,6 @@ translations:
   LOAD CELLS: '로드셀'
   LOADED: '로드됨'
   LOADING HEALTH: '로드 상태'
-  "LOCAL SPOOLS": "로컬 스풀"
   LOCKED: '잠김'
   LOT-2024-001: 'LOT-2024-001'
   LOUD: '시끄러움'
@@ -3028,6 +3186,7 @@ translations:
   Last measured: '마지막 측정'
   Last print canceled: '마지막 출력 취소됨'
   Last print failed: '마지막 출력 실패함'
+  'Last result, {}: {}': '지난 결과, {}: {}'
   Last run {}: '마지막 실행 {}'
   Last seen {}: '마지막 감지 {}'
   Last strip: '마지막 스트립'
@@ -3052,6 +3211,8 @@ translations:
   Leave empty for no unit: '단위가 없으면 비워 두세요'
   Leave it: '그대로 두기'
   Leave it off: '꺼진 상태로 유지'
+  Leave the filament free to move. A mark at {} mm or more extrudes the full {} mm, which is more exact.: '필라멘트가 자유롭게 움직이게 두세요. 표시가 {} mm 이상이면 전체 {} mm를 압출하여 더 정확합니다.'
+  Leave the filament free to move. This is slow on purpose.: '필라멘트가 자유롭게 움직이게 두세요. 일부러 느리게 진행합니다.'
   Leave this off for a clogged nozzle.: '노즐이 막힌 경우 이 옵션을 꺼 두세요.'
   LedSelect: 'LedSelect'
   Left: '왼쪽'
@@ -3083,14 +3244,17 @@ translations:
   'Length:': '길이:'
   Less ramming, or a higher band: '래밍 감소 또는 더 높은 온도 구간 사용'
   Let a browser tap and drag on this screen: '브라우저에서 이 화면의 탭 및 드래그 제어 허용'
+  Let the ring cool: '링을 식히세요'
   Let's take a quick tour so you can find things fast.: '기능을 빠르게 찾을 수 있도록 간단한 둘러보기를 시작합니다.'
   Lets the printer's tensioners set the belts: '프린터의 텐셔너가 벨트 장력을 자동으로 설정하도록 합니다'
+  Letters and dots: '글자와 점'
   Level: '수평 보정'
   Level the bed with the manual leveling procedure.: '수동 수평 보정 절차로 베드 수평을 맞춥니다.'
   Leveling Gantry...: '갠트리 수평 보정 중...'
   Leveling made things worse: '수평 보정 후 편차가 더 커졌습니다'
   Leveling the bed: '베드 레벨링 중'
   Library: '라이브러리'
+  Lift the caliper off between readings.: '측정할 때마다 캘리퍼스를 떼었다가 다시 대세요.'
   Lifting the nozzle clear of the print: '출력물에 닿지 않도록 노즐 들어 올리는 중'
   Light: '조명'
   Light Mode: '라이트 모드'
@@ -3112,15 +3276,18 @@ translations:
   Lines from other apps replace tips: '다른 앱의 라인이 팁을 대체함'
   Link Spools from Tags: '태그로 스풀 연결'
   Link a slot to the Spoolman spool its tag names: '태그에 지정된 이름의 Spoolman 스풀에 슬롯 연결'
+  'Link the tag on {} to Spoolman spool #{}? The printer then knows the spool when it reads the tag.': '{}의 태그를 Spoolman 스풀 #{}에 연결할까요? 그러면 프린터가 태그를 읽을 때 스풀을 인식합니다.'
   Link to a {}: '{}에 연결'
   List the shared screen with this printer's webcams: '이 프린터의 웹캠 목록에 공유 화면 표시'
   Listen to all theme sounds: '모든 테마 사운드 미리 듣기'
   Listening: '수신 대기 중'
   Listening to the room: '주변 소음 측정 중'
+  "Live": "실시간"
   Live Z-offset, with baby steps and Save: '실시간 Z 오프셋, 미세 조정(Baby step) 및 저장'
   Live now, until Klipper restarts: '현재 즉시 적용됨 (Klipper 재시작 전까지 유지)'
   Live view from your webcam: '웹캠 실시간 화면'
   Load: '로드'
+  Load & Resume: '로드 후 재개'
   Load Cell: '로드셀'
   Load Cells: '로드셀'
   Load Extruder: '익스트루더 로드'
@@ -3128,6 +3295,7 @@ translations:
   Load Filament: '필라멘트 로드'
   Load T{}: 'T{} 로드'
   Load a filament first before trying to unload: '언로드하기 전에 먼저 필라멘트를 로드하세요'
+  Load a loose piece of filament by hand: '필라멘트 조각을 손으로 넣으세요'
   Load a matching spool, or load any slot by hand and resume.: '일치하는 스풀을 로드하거나 아무 슬롯이나 수동으로 로드한 후 재개하세요.'
   Load a new spool in this slot, or turn on Auto-Refill to switch to a matching one: '이 슬롯에 새 스풀을 로드하거나 일치하는 스풀로 전환되도록 자동 리필(Auto-Refill)을 켜세요'
   Load and unload filament at the tool by hand: '툴에서 손으로 직접 필라멘트 로드 및 언로드'
@@ -3214,6 +3382,7 @@ translations:
   Loud: '시끄러움'
   Loud and hot at times.: '간헐적으로 시끄럽고 뜨거움'
   Loud at times.: '간헐적으로 시끄러움'
+  Low: "낮음"
   Low Memory: '메모리 부족'
   Lower: '내리기'
   Lower bed: '베드 내리기'
@@ -3221,16 +3390,13 @@ translations:
   Lower fan speed?: '팬 속도를 낮출까요?'
   Lower nozzle: '노즐 내리기'
   Lower the microsteps or the maximum speed in the printer's configuration, then restart the firmware.: '프린터 구성에서 마이크로스텝(microsteps) 또는 최대 속도를 낮춘 후 펌웨어를 재시작하세요.'
-  Lower the nozzle until it just touches the top of the print, then resume.: '노즐이 출력물 윗면에 살짝 닿을 때까지 내린 후 재개하세요.'
+  Lower the nozzle until it just touches the print.: "노즐이 출력물에 살짝 닿을 때까지 내리세요."
   Lower the temperature in the slicer's filament profile, or raise max_temp only if the hotend is rated for it.: '슬라이서의 필라멘트 프로필에서 온도를 낮추거나, 핫엔드가 해당 온도를 지원하는 경우에만 max_temp 값을 높이세요.'
   Lowest notification level that interrupts with a toast: '토스트 팝업으로 알림을 표시할 최소 중요도 수준'
   M to toggle: 'M 키로 전환'
   'MAC:': 'MAC:'
   MACHINE: '기기'
-  MACRO DEVICES: '매크로 장치'
-  MAIN POWER BUTTON: '주 전원 버튼'
   MAINTENANCE: '유지보수'
-  MANUAL: '수동'
   MB RAM: 'MB RAM'
   MCU: 'MCU'
   MCU bridge daemon is shut down: 'MCU 브리지 데몬이 종료되었습니다'
@@ -3254,7 +3420,6 @@ translations:
   Macro Button: '매크로 버튼'
   Macro Buttons: '매크로 버튼'
   'Macro failed: {}': '매크로 실패: {}'
-  Macro for bed mesh calibration: '베드 메시 보정용 매크로'
   Macro for chamber/bed heat soak: '챔버/베드 히트 소크용 매크로'
   Macro for physical bed leveling (QGL/Z-Tilt): '물리적 베드 수평 보정용 매크로 (QGL/Z-Tilt)'
   Macro handles heating: '매크로에서 가열 제어'
@@ -3262,14 +3427,7 @@ translations:
   Macro skipped while a job holds the printer: '작업이 프린터를 점유 중이어서 매크로를 건너뛰었습니다'
   "Macro stopped: printer has no '{}' command": '매크로 중지됨: 프린터에 ''{}'' 명령이 없습니다'
   Macro the Controls panel's Nozzle Offset button runs. The button stays hidden until one is set: '제어 패널의 노즐 오프셋 버튼이 실행하는 매크로입니다. 설정하기 전까지는 버튼이 숨겨집니다'
-  Macro to cancel an active print: '진행 중인 출력 취소용 매크로'
-  Macro to clean/wipe the nozzle: '노즐 청소/닦기용 매크로'
-  Macro to load filament into extruder: '익스트루더에 필라멘트 로드용 매크로'
   Macro to park the toolhead at a safe position: '툴헤드를 안전 위치로 파킹하는 매크로'
-  Macro to pause an active print: '진행 중인 출력 일시정지용 매크로'
-  Macro to purge/prime the nozzle: '노즐 퍼지/프라임용 매크로'
-  Macro to resume a paused print: '일시정지된 출력 재개용 매크로'
-  Macro to unload filament from extruder: '익스트루더에서 필라멘트 언로드용 매크로'
   Macro {1} has a syntax error: '매크로 {1}에 구문 오류가 있습니다'
   Macro {} is not on this printer, so the preset did not run: '프린터에 {} 매크로가 없어 프리셋이 실행되지 않았습니다'
   Macros: '매크로'
@@ -3283,6 +3441,7 @@ translations:
   Maintenance Task: '유지보수 작업'
   Make a smaller adjustment.: '조정 폭을 더 줄이세요.'
   Make color, material and spool changes in Spoolman.: '색상, 재질 및 스풀 변경은 Spoolman에서 진행하세요.'
+  Make it at least {} mm from the point you measure to.: '측정 지점에서 {} mm 이상 떨어진 곳에 표시하세요.'
   Make sure every nozzle is clean.: '모든 노즐이 깨끗한지 확인하세요.'
   Make sure every nozzle is clean. Clear the bed first.: '모든 노즐이 깨끗한지 확인하고 먼저 베드를 비우세요.'
   ? Make sure motor power is on, reseat the driver and check its pin in the printer's configuration, then restart the firmware.
@@ -3314,6 +3473,9 @@ translations:
   Mark a printer you enclosed yourself: '직접 인클로저를 장착한 프린터로 표시'
   Mark available failed: '사용 가능 표시 실패'
   Mark done: '완료로 표시'
+  Mark it about 120 mm from a fixed point, such as the inlet: '입구 같은 고정된 지점에서 약 120 mm 떨어진 곳에 표시하세요'
+  Mark it about 120 mm from a fixed point, such as the inlet or the end of the PTFE tube: '입구나 PTFE 튜브 끝 같은 고정된 지점에서 약 120 mm 떨어진 곳에 표시하세요'
+  Mark it and measure to the mark with a caliper: '표시한 뒤 캘리퍼스로 표시까지 측정하세요'
   Mark {} done?: '{} 항목을 완료로 표시할까요?'
   Master volume level: '마스터 볼륨 수준'
   Match Mode: '일치 모드'
@@ -3350,13 +3512,18 @@ translations:
   Measure again: '다시 측정'
   Measure each toolhead's X, Y and Z offset (about 20 minutes): '각 툴헤드의 X, Y, Z 오프셋 측정 (약 20분 소요)'
   Measure every tool's XYZ offset automatically: '모든 툴의 XYZ 오프셋 자동 측정'
+  Measure from that point to the mark: '그 지점에서 표시까지 측정하세요'
+  Measure from that point to the mark and enter it: '그 지점에서 표시까지 측정하여 입력하세요'
+  Measure from the same point to the mark.: '같은 지점에서 표시까지 측정하세요.'
   Measure pressure advance: '압력 선행(Pressure Advance) 측정'
   Measure pressure advance automatically: '압력 선행(Pressure Advance) 자동 측정'
   Measure resonances: '공진 측정'
   Measure this zone first: '이 영역을 먼저 측정하세요'
   ? Measure up from the plate. Sharp corners with no bulge and no gap mark the right K. Each row is a height range and the K the printer reported while it printed.
   : '플레이트에서 위쪽으로 높이를 측정하세요. 부풀어 오르거나 벌어짐 없이 모서리가 날카로운 지점이 적정 K 값입니다. 각 행은 높이 범위와 출력 중 프린터가 보고한 K 값입니다.'
+  Measure what remains: '남은 거리 측정'
   Measure your own: '직접 측정하기'
+  Measure {} of {}: '측정 {} / {}'
   Measured: '측정값'
   Measured (shaper off): '측정값 (셰이퍼 꺼짐)'
   Measured by the HelixPrint plugin: 'HelixPrint 플러그인으로 측정됨'
@@ -3364,6 +3531,7 @@ translations:
   Measured from the printer's file list: '프린터 파일 목록에서 측정됨'
   Measured offsets, read-only: '측정된 오프셋 (읽기 전용)'
   Measured pressure advance: '측정된 압력 선행(Pressure Advance)'
+  'Measured skew: {}': '측정된 틀어짐: {}'
   Measured {} · reduces ringing and ghosting: '{} 측정됨 · 링잉 및 고스팅 감소'
   Measurement incomplete. Try again.: '측정이 완료되지 않았습니다. 다시 시도하세요.'
   Measures each line itself, repeating until the readings agree: '측정값이 일치할 때까지 반복하며 각 라인을 직접 측정합니다'
@@ -3372,6 +3540,7 @@ translations:
   Measures vibration for input shaping. Run resonance tests on the Input Shaper screen.: '입력 셰이핑을 위해 진동을 측정합니다. 입력 셰이퍼 화면에서 공진 테스트를 실행하세요.'
   Measuring: '측정 중'
   Measuring accelerometer noise...: '가속도계 노이즈 측정 중...'
+  'Measuring again. Before: {}': '다시 측정 중. 이전: {}'
   Measuring vibrations... {}%: '진동 측정 중... {}%'
   Measuring wheel error: '측정 휠 오류'
   Measuring {}: '{} 측정 중'
@@ -3380,6 +3549,7 @@ translations:
   Memory: '메모리'
   Memory (MB): '메모리 (MB)'
   Memory Snapshot: '메모리 스냅샷'
+  Menu: '메뉴'
   Mesh kept for {}: '{}용 메시 유지됨'
   Mesh saved as '{}': '메시가 ''{}''(으)로 저장되었습니다'
   Method: '방식'
@@ -3403,6 +3573,7 @@ translations:
   Moonraker at {} requires an API key.: '{}의 Moonraker에는 API 키가 필요합니다.'
   Moonraker did not restart in time. Turn the printer off and on again.: 'Moonraker가 제시간에 재시작되지 않았습니다. 프린터 전원을 껐다가 다시 켜세요.'
   'Moonraker did not restart: {}': 'Moonraker 재시작 실패: {}'
+  Moonraker doesn't say where Klipper is installed.: Moonraker가 Klipper 설치 위치를 알려 주지 않습니다.
   Moonraker has no G-code folder.: 'Moonraker에 G-code 폴더가 없습니다.'
   ? Moonraker has stopped on this printer, and HelixScreen has no way to restart it here. Turn the printer off and on again to restart it.
   : '이 프린터에서 Moonraker가 중지되었으며 HelixScreen에서 재시작할 방법이 없습니다. 프린터 전원을 껐다가 다시 켜서 재시작하세요.'
@@ -3413,6 +3584,7 @@ translations:
   Moonraker isn't running on {}. Restart it on that machine, or turn the printer off and on again.: '{}에서 Moonraker가 실행 중이 아닙니다. 해당 기기에서 재시작하거나 프린터 전원을 껐다가 다시 켜세요.'
   Moonraker keeps a queue of prints to run one after another. View it in the job queue.: 'Moonraker는 순차적으로 실행할 출력 대기열을 관리합니다. 작업 대기열에서 확인하세요.'
   Moonraker refused the login: 'Moonraker가 로그인을 거부했습니다'
+  Moonraker warning: 'Moonraker 경고'
   Moonraker restarted but Spoolman not connected. Check server.: 'Moonraker가 재시작되었지만 Spoolman이 연결되지 않았습니다. 서버를 확인하세요.'
   Moonraker restarted. Reconnecting...: 'Moonraker가 재시작되었습니다. 다시 연결 중...'
   ? "Moonraker restarting...\nWaiting for reconnection..."
@@ -3456,7 +3628,9 @@ translations:
   Move the printhead to the middle and the bed to the bottom by hand.: '손으로 프린트헤드를 중앙으로, 베드를 맨 아래로 이동하세요.'
   Move the toolhead end to end by hand to spread it.: '손으로 툴헤드를 끝에서 끝까지 왕복 이동시켜 도포하세요.'
   'Move the toolhead, home axes, level the bed, and fine-tune temperatures, fans, and other motion settings.': '툴헤드 이동, 축 원점 복귀, 베드 수평 보정 및 온도, 팬, 기타 모션 설정을 미세 조정합니다.'
+  Move this tag?: '이 태그를 옮길까요?'
   Move would go past the printer's limits: '이동 위치가 프린터의 작동 한계를 벗어납니다'
+  Moved: '이동량'
   ? Moves the print head to measure vibration frequencies on each axis. Takes 2-3 minutes. The printer will make noise — this is normal.
   : '각 축의 진동 주파수를 측정하기 위해 프린트헤드를 이동합니다. 약 2~3분 정도 소요되며 소음이 발생하지만 정상적인 현상입니다.'
   Moves to {} {:g} mm, below this printer's {:g} mm.: Moves to {} {:g} mm, below this printer's {:g} mm.
@@ -3494,6 +3668,7 @@ translations:
   Name, image and model: '이름, 이미지 및 모델'
   'Name:': '이름:'
   Named actions in the LED Controls widget. Not shown under LED selection.: 'LED 제어 위젯에 표시되는 지정 동작입니다. LED 선택 목록에는 표시되지 않습니다.'
+  Needed for Creality Print and the Creality Cloud app. Uses about 25 MB of memory.: 'Creality Print와 Creality Cloud 앱에 필요합니다. 메모리를 약 25 MB 사용합니다.'
   Needed for Web Setup, and for control when required: '웹 설정 및 필요 시 원격 제어에 사용됩니다'
   ? Naming the part fan lets MPC account for its cooling. Klipper restarts, then this heater is calibrated. That takes several minutes at temperature.
   : '파트 쿨링 팬을 지정하면 MPC가 팬의 냉각 효과를 반영할 수 있습니다. Klipper가 재시작된 후 목표 온도에서 몇 분간 히터 보정이 진행됩니다.'
@@ -3532,6 +3707,8 @@ translations:
   'New plugin available: {}. Enable it in Settings > Plugins.': '새 플러그인을 사용할 수 있습니다: {}. 설정 > 플러그인에서 활성화하세요.'
   New printer successfully added: '새 프린터가 추가되었습니다'
   New profile name: '새 프로필 이름'
+  New rotation distance: '새 회전 거리'
+  New spool: "새 스풀"
   Next: '다음'
   Next Zone: '다음 영역'
   Next Zone (~{} min): '다음 영역 (약 {}분)'
@@ -3553,18 +3730,19 @@ translations:
   No API connection: 'API 연결 없음'
   No Bluetooth printer selected — pick one in settings: '선택된 Bluetooth 프린터가 없습니다 — 설정에서 선택하세요'
   No Bluetooth printers found: 'Bluetooth 프린터를 찾을 수 없습니다'
+  No CFS unit answered on the bus. Check the cable and power.: '버스에서 응답한 CFS 유닛이 없습니다. 케이블과 전원을 확인하세요.'
   No Camera: '카메라 없음'
   No Endless Spool package is installed: '무한 스풀 패키지가 설치되어 있지 않습니다'
   No Filament Detected: '필라멘트가 감지되지 않음'
   No Hardware Issues: '하드웨어 문제 없음'
   No History: '기록 없음'
-  No LED macros detected on your printer. Add Klipper macros for LED control first.: '프린터에서 LED 매크로가 감지되지 않았습니다. 먼저 LED 제어용 Klipper 매크로를 추가하세요.'
   No LED macros detected. Type a macro name below.: '감지된 LED 매크로가 없습니다. 아래에 매크로 이름을 직접 입력하세요.'
   No LED strips detected: '감지된 LED 스트립이 없습니다'
   No LEDs found: 'LED를 찾을 수 없습니다'
   No Macros Found: '매크로를 찾을 수 없습니다'
   No Multi-Filament System connected: '연결된 멀티 필라멘트 시스템이 없습니다'
   No Multi-Filament System connected.: '연결된 멀티 필라멘트 시스템이 없습니다.'
+  No PRINT_START or START_PRINT macro was found in the config.: "설정에서 PRINT_START 또는 START_PRINT 매크로를 찾지 못했습니다."
   No Power Devices: '전원 장치 없음'
   No Spool: '스풀 없음'
   No Spools: '스풀 없음'
@@ -3574,12 +3752,14 @@ translations:
   No accelerometer: '가속도계 없음'
   No actions right now: '현재 수행할 작업 없음'
   No active Spoolman spool.: '활성화된 Spoolman 스풀이 없습니다.'
+  No answer from the CFS: 'CFS 응답 없음'
   No answer from the printer; it may still be calibrating: '프린터에서 응답이 없습니다. 아직 보정이 진행 중일 수 있습니다'
   "No answer: check the IP address and that this device is on the printer's Wi-Fi, not mobile data.": '응답 없음: IP 주소와 이 기기가 모바일 데이터가 아닌 프린터와 동일한 WiFi에 연결되어 있는지 확인하세요.'
   "No answer: check the IP address and that this device is on the printer's network.": '응답 없음: IP 주소와 이 기기가 프린터와 동일한 네트워크에 연결되어 있는지 확인하세요.'
   No backup: "백업 없음"
   No buffer data available: '사용 가능한 버퍼 데이터 없음'
   No camera — use USB barcode scanner: '카메라 없음 — USB 바코드 스캐너를 사용하세요'
+  No cancel macro was found. Add these lines yourself.: '취소 매크로를 찾지 못했습니다. 다음 줄을 직접 추가하세요.'
   No chamber temperature sensor detected: '감지된 챔버 온도 센서가 없습니다'
   No changes to revert: '되돌릴 변경 사항이 없습니다'
   No clear peak in this zone: '이 영역에서 뚜렷한 피크가 감지되지 않았습니다'
@@ -3589,6 +3769,7 @@ translations:
   No default gateway found: '기본 게이트웨이를 찾을 수 없습니다'
   No dryer available. Store filament in a sealed dry box with desiccant for best results.: '사용 가능한 건조기가 없습니다. 최상의 결과를 위해 방습제가 들어 있는 밀폐 보관함에 필라멘트를 보관하세요.'
   No effects available: '사용 가능한 효과 없음'
+  No end macro was found. Add these lines yourself.: '종료 매크로를 찾지 못했습니다. 다음 줄을 직접 추가하세요.'
   No events queued: '대기 중인 이벤트 없음'
   No extruder heater found. Check [extruder] in printer.cfg: '익스트루더 히터를 찾을 수 없습니다. printer.cfg의 [extruder] 섹션을 확인하세요'
   No fans detected: '감지된 팬 없음'
@@ -3604,6 +3785,7 @@ translations:
   No file loaded: '로드된 파일 없음'
   No file to reprint: '다시 출력할 파일이 없습니다'
   No files available for printing: '출력 가능한 파일이 없습니다'
+  No gear ratio set: '기어비 설정 없음'
   No hotend: '핫엔드 없음'
   No hub configured: '구성된 허브 없음'
   No humidity sensor detected: '감지된 습도 센서가 없습니다'
@@ -3612,7 +3794,7 @@ translations:
   No jobs in queue: '대기열에 작업 없음'
   No lane holds filament: '필라멘트가 들어 있는 레인이 없습니다'
   No lane holds filament, so none can be pulled back. Clearing cuts the filament in the extruder and withdraws it.: '필라멘트가 들어 있는 레인이 없어 뒤로 되감을 수 없습니다. 비우기를 실행하면 익스트루더 내부의 필라멘트를 절단한 후 빼냅니다.'
-  No macro devices configured: '구성된 매크로 장치 없음'
+  No lane to save to: '저장할 레인이 없습니다'
   No macros available: '사용 가능한 매크로 없음'
   No matches in SpoolmanDB: 'SpoolmanDB에서 일치하는 항목 없음'
   No matching prints: '일치하는 출력물 없음'
@@ -3649,9 +3831,13 @@ translations:
   No profiles available: '사용 가능한 프로필 없음'
   No reader found: '리더기를 찾을 수 없습니다'
   No reply from the gateway or the internet: '게이트웨이 또는 인터넷에서 응답이 없습니다'
+  No reply from the internet: "인터넷에서 응답이 없습니다"
+  No ring fits this bed.: '이 베드에 맞는 링이 없습니다.'
+  No room to write the print file.: '출력 파일을 쓸 공간이 없습니다.'
   No sensor fitted for this distance: '이 구간에 장착된 센서가 없습니다'
   No sensors detected: '감지된 센서 없음'
   No shared peaks: '공통 피크 없음'
+  No skew found.: '틀어짐이 발견되지 않았습니다.'
   No slot currently matches.: '현재 일치하는 슬롯이 없습니다.'
   No speed shook the printer clearly more than the rest.: '다른 속도보다 프린터를 뚜렷하게 더 진동시키는 속도가 발견되지 않았습니다.'
   No speed stood out: '두드러진 진동 속도가 감지되지 않았습니다'
@@ -3662,6 +3848,7 @@ translations:
   No spools match. Add it as a new spool below.: '일치하는 스풀이 없습니다. 아래에서 새 스풀로 추가하세요.'
   No spools placed: '배치된 스풀 없음'
   No spools to show. Add it as a new spool below.: '표시할 스풀이 없습니다. 아래에서 새 스풀로 추가하세요.'
+  No start macro was found. Add these lines yourself.: '시작 매크로를 찾지 못했습니다. 다음 줄을 직접 추가하세요.'
   No step finished: '완료된 단계 없음'
   No tape detected in printer: '프린터에서 테이프가 감지되지 않음'
   No target printer configured: '대상 프린터가 구성되지 않음'
@@ -3691,6 +3878,7 @@ translations:
   No width sensor detected: '감지된 직경(폭) 센서가 없습니다'
   None: '없음'
   None (disable): '없음 (비활성화)'
+  None of these: '해당 없음'
   Nonlinear: '비선형'
   Nonlinear Pressure Advance: '비선형 압력 선행 (Nonlinear Pressure Advance)'
   Nonlinear offset: '비선형 오프셋'
@@ -3700,17 +3888,18 @@ translations:
   Not Enough Filament: '필라멘트 부족'
   Not Enough Memory: '메모리 부족'
   Not Initialized: '초기화되지 않음'
-  Not Listed? Add New Spool: '목록에 없나요? 새 스풀 추가'
   Not Now: '나중에'
   Not Supported: '지원되지 않음'
   Not a tool: '툴 아님'
   "Not a tool: tool changes and per-tool filament won't include this extruder": '툴 아님: 툴 변경 및 툴별 필라멘트 목록에서 이 익스트루더가 제외됩니다'
   Not added: '추가되지 않음'
   'Not all of it was saved: {}': '일부가 저장되지 않음: {}'
+  'Not answering: {}. Check the cable and power.': '응답 없음: {}. 케이블과 전원을 확인하세요.'
   Not available here. Update from a terminal.: '여기에서는 사용할 수 없습니다. 터미널에서 업데이트하세요.'
   Not available now: '현재 사용할 수 없음'
   Not calibrated: '보정되지 않음'
   Not checked yet: '아직 확인되지 않음'
+  Not close to {:.0f} mm. Check it and zero the caliper.: '{:.0f} mm에 가깝지 않습니다. 확인하고 캘리퍼스를 영점 조정하세요.'
   Not compared yet: '아직 비교되지 않음'
   Not configured: '구성되지 않음'
   Not connected: '연결되지 않음'
@@ -3734,9 +3923,20 @@ translations:
   Not now: '나중에'
   Not sure: '잘 모르겠음'
   Not turned: '조절하지 않음'
+  Not removed: '제거되지 않음'
   Not run: '실행되지 않음'
   'Choose a material to save this.': '저장하려면 소재를 선택하세요.'
+  'Choose a filament to save this.': '저장하려면 필라멘트를 선택하세요.'
+  'Choose a color to save this.': '저장하려면 색상을 선택하세요.'
+  'Your changes to {} won''t be saved.': '{}에 대한 변경 사항은 저장되지 않습니다.'
+  'Your changes won''t be saved.': '변경 사항은 저장되지 않습니다.'
+  'Not loaded': '로드되지 않음'
+  '{}: changes not saved': '{}: 변경 사항이 저장되지 않음'
+  '{} now holds {}; your changes to {} were not saved.': '{}에 이제 {}이(가) 있습니다. {}에 대한 변경 사항은 저장되지 않았습니다.'
+  Not saved until you tap Save: '저장을 누를 때까지 저장되지 않음'
   'Not saved: no material was chosen.': '저장되지 않음: 소재를 선택하지 않았습니다.'
+  'Not run: the print is no longer paused': '실행하지 않음: 출력이 더 이상 일시정지 상태가 아닙니다'
+  Not saved: '저장되지 않음'
   'Not saved: a different spool is here now.': '저장되지 않음: 지금은 다른 스풀이 있습니다.'
   'Not saved: the printer changed.': '저장되지 않음: 프린터가 변경되었습니다.'
   'Not saved: {} is still saving. Try again.': '저장되지 않음: {}이(가) 아직 저장 중입니다. 다시 시도하세요.'
@@ -3746,6 +3946,7 @@ translations:
   'Not undone: the printer changed since that save.': '실행 취소 불가: 해당 저장 이후 프린터 상태가 변경되었습니다.'
   'Not undone: {}': '실행 취소 불가: {}'
   Not while printing: '출력 중에는 불가'
+  "Not while printing: starting or stopping Creality's services could disturb the print": '출력 중에는 변경할 수 없습니다: Creality 서비스를 시작하거나 중지하면 출력에 영향을 줄 수 있습니다'
   Not yet available on this display: '이 디스플레이에서는 아직 사용할 수 없음'
   Not yet calibrated: '아직 보정되지 않음'
   Note where the left side looks best and where the front looks best. When they match, that height is the answer.: '왼쪽 면과 전면이 각각 가장 깔끔한 높이를 확인하세요. 두 높이가 일치하는 지점이 최적 값입니다.'
@@ -3759,6 +3960,7 @@ translations:
   Nothing starred yet. Tap the star on a filament to add it here.: '아직 즐겨찾기한 항목이 없습니다. 필라멘트의 별표 아이콘을 눌러 추가하세요.'
   Nothing to clean up: '정리할 항목 없음'
   Nothing to remap: '다시 매핑할 항목 없음'
+  Nothing to remove: '제거할 항목 없음'
   Nothing to save: '저장할 항목 없음'
   Nothing to save.: '저장할 항목이 없습니다.'
   Nothing to save. Each step says why.: '저장할 항목이 없습니다. 각 단계에 사유가 표시됩니다.'
@@ -3769,9 +3971,12 @@ translations:
   Which belt is each path?: '각 경로에 해당하는 벨트는 무엇인가요?'
   Which belt is which?: '어느 쪽이 어떤 벨트인가요?'
   Which computer the Advanced power rows act on: '고급 전원 옵션이 제어할 대상 컴퓨터'
+  Which extruder is it?: '어떤 익스트루더인가요?'
   'Which lane is in the toolhead?': '툴헤드에 들어가 있는 레인은 무엇인가요?'
   'Choose which lane is in the toolhead to unload it': '언로드하려면 툴헤드에 들어가 있는 레인을 선택하세요'
   Nothing waits to be saved.: '저장 대기 중인 항목이 없습니다.'
+  Nothing was changed: '변경된 것 없음'
+  Nothing was changed.: '변경된 것이 없습니다.'
   Nothing was changed. Temperature and material are kept, so a retry is one tap.: '변경된 내용이 없습니다. 온도와 재질이 유지되므로 한 번만 눌러 다시 시도할 수 있습니다.'
   Nothing was saved: '저장된 항목 없음'
   Nothing was saved and the heaters are off.: '저장된 항목이 없으며 히터가 꺼졌습니다.'
@@ -3798,12 +4003,15 @@ translations:
   Nozzle Temperature: '노즐 온도'
   Nozzle Temperatures: '노즐 온도'
   Nozzle Temps: '노즐 온도'
+  Nozzle and link care: '노즐 및 링크 관리'
+  Nozzle care: '노즐 관리'
   Nozzle changed: '노즐 교체됨'
   'Nozzle clean complete': '노즐 청소 완료'
   Nozzle clog detected: '노즐 막힘 감지됨'
   Nozzle did not reach {} — {} canceled: '노즐이 {}에 도달하지 못함 — {} 취소됨'
   Nozzle heater tuned: '노즐 히터 튜닝됨'
   Nozzle interval: '노즐 교체 주기'
+  Nozzle is clear of the print: "노즐이 출력물에서 떨어져 있습니다"
   Nozzle min cannot exceed max: '노즐 최소 온도는 최대 온도를 초과할 수 없습니다'
   'Nozzle not changed: the printer did not confirm it': '노즐이 교체되지 않음: 프린터에서 확인되지 않았습니다'
   'Nozzle not changed: {}': '노즐이 교체되지 않음: {}'
@@ -3863,11 +4071,17 @@ translations:
   'On:': '켜기:'
   ? Once a day, deletes print copies older than a week and logs older than a month. Your files, photos and timelapse videos are kept.
   : '하루에 한 번 일주일이 지난 수정된 출력 사본과 한 달이 지난 로그를 삭제합니다. 원본 파일, 사진, 타임랩스 동영상은 유지됩니다.'
+  One dot does not match the others. Check there for a string or a blob, then measure it again, outside and inside.: '점 1개의 값이 다른 곳과 맞지 않습니다. 그 부분에 실 같은 잔여물이나 덩어리가 있는지 확인한 후 외측과 내측을 다시 측정하세요.'
+  One dot, inside: '점 1개, 내측'
+  One dot, outside: '점 1개, 외측'
   One filament-only move of {1} mm is longer than the {2} mm the printer allows (max_extrude_only_distance).: '단일 필라멘트 전용 이동 거리({1} mm)가 프린터 허용 한계({2} mm, max_extrude_only_distance)를 초과합니다.'
   One save for everything. Klipper may restart.: '모든 항목을 한 번에 저장합니다. Klipper가 재시작될 수 있습니다.'
   One tap runs this macro. Dangerous macros still ask.: '한 번 눌러 이 매크로를 실행합니다. 위험 매크로는 확인 창이 표시됩니다.'
+  One turn of the gear moves {:.3f} mm, not {:.3f}. With the new value Klipper turns it a little less.: '기어 한 바퀴에 움직이는 거리는 {:.3f} mm이며 {:.3f}이 아닙니다. 새 값을 쓰면 Klipper가 조금 덜 돌립니다.'
+  One turn of the gear moves {:.3f} mm, not {:.3f}. With the new value Klipper turns it a little more.: '기어 한 바퀴에 움직이는 거리는 {:.3f} mm이며 {:.3f}이 아닙니다. 새 값을 쓰면 Klipper가 조금 더 돌립니다.'
   One-time setup: '초기 설정'
   'Only on {0}: {1} Hz': '{0}에서만 감지됨: {1} Hz'
+  Only skipped objects are left to print.: "제외된 오브젝트만 남아 있습니다."
   Only what the steps you picked need, asked once: '선택한 단계에 필요한 항목만 한 번에 확인합니다'
   Only while this app is connected. Install the HelixPrint plugin to cover every print.: '이 앱이 연결되어 있을 때만 적용됩니다. 모든 출력에 적용하려면 HelixPrint 플러그인을 설치하세요.'
   Only while this app is connected. Update the HelixPrint plugin to cover every print.: '이 앱이 연결되어 있을 때만 적용됩니다. 모든 출력에 적용하려면 HelixPrint 플러그인을 설치하세요.'
@@ -3895,6 +4109,7 @@ translations:
   OpenAMS manages this spool's link: 'OpenAMS가 이 스풀의 연결을 관리합니다'
   This filament system has no tip forming to tune: '이 필라멘트 시스템에는 튜닝할 끝부분 성형 기능이 없습니다'
   This filament system keeps its own spool records: '이 필라멘트 시스템은 자체 스풀 기록을 유지합니다'
+  This printer sets the active spool itself: '이 프린터는 활성 스풀을 자체적으로 설정합니다'
   Opened: '열림'
   Operation: '작업'
   Operation already in progress: '작업이 이미 진행 중입니다'
@@ -3907,6 +4122,7 @@ translations:
   Options: '옵션'
   Or Enter Manually: '또는 직접 입력'
   Or instead of turning the others: '또는 다른 나사를 돌리는 대신'
+  'OrcaSlicer filament shrinkage: {}': 'OrcaSlicer 필라멘트 수축률: {}'
   Orifice diameter of the nozzle fitted to this head: '이 헤드에 장착된 노즐의 구경(내경)'
   Original: '원본'
   Original file location unknown: '원본 파일 위치를 알 수 없음'
@@ -3920,6 +4136,9 @@ translations:
   Output Mode: '출력 모드'
   Output Pin: '출력 핀'
   Outside the usual {:.2f}-{:.2f} for a {} extruder. Worth measuring again before trusting it.: 'Outside the usual {:.2f}-{:.2f} for a {} extruder. Worth measuring again before trusting it.'
+  Outsides print large, insides small.: '외측 치수는 크게, 내측 치수는 작게 출력됩니다.'
+  'Some models, like Voron parts, already allow for shrinkage. Check yours first.': 'Voron 부품처럼 이미 수축을 고려해 설계된 모델도 있습니다. 설정하기 전에 확인하세요.'
+  Outsides print small, insides large.: '외측 치수는 작게, 내측 치수는 크게 출력됩니다.'
   'Over {}: prints at {}.': '{} 초과 시: {} 속도로 출력합니다.'
   Over-temperature: '과열'
   Overheating: '과열'
@@ -3930,6 +4149,7 @@ translations:
   PA: 'PA'
   PA Calibration: 'PA 보정'
   PAUSED: '일시정지됨'
+  PAUSED PRINT MENU: '일시정지 메뉴'
   PC: 'PC'
   PETG: 'PETG'
   PID: 'PID'
@@ -3951,7 +4171,6 @@ translations:
   PRINTER FIRMWARE: '프린터 펌웨어'
   PRINTER SOFTWARE: '프린터 소프트웨어'
   PRINTER VISUALS: '프린터 시각 표시'
-  PRINTERS: '프린터 목록'
   PRINTING: '출력 중'
   PROBE SENSORS: '프로브 센서'
   PTFE tube connection loose: 'PTFE 튜브 연결이 헐거워졌습니다'
@@ -3970,6 +4189,7 @@ translations:
   Panels and Clips: '패널 및 클립'
   Panels and Corners: '패널 및 모서리'
   Panels, clips and covers: '패널, 클립 및 커버'
+  Paper: '종이'
   Paper Test Calibration: '종이 테스트 보정'
   'Paper drags: done': '종이 마찰 확인: 완료'
   Parameters: '매개변수'
@@ -4012,6 +4232,8 @@ translations:
   Pause, resume, or stop the print: '출력 일시정지, 재개 또는 중지'
   Paused: '일시정지됨'
   Paused (attention needed): '일시정지됨 (확인 필요)'
+  Paused Menu Macro 1: '일시정지 메뉴 매크로 1'
+  Paused Menu Macro 2: '일시정지 메뉴 매크로 2'
   Paused by a command: '명령에 의해 일시정지됨'
   'Paused by {}: {}': '{}에 의해 일시정지됨: {}'
   Pauses: '일시정지 횟수'
@@ -4043,6 +4265,7 @@ translations:
   Pick the Lane Here: '여기서 레인 선택'
   Pick the best band: '최적 구간 선택'
   Pick the material below: '아래에서 재질을 선택하세요'
+  Pick the size and look of the screen. You can change these later in Settings.: "화면 크기와 스타일을 선택합니다. 나중에 설정에서 변경할 수 있습니다."
   Pick up: '픽업'
   Pick up and park each tool in turn: '각 툴을 차례로 픽업 후 파킹'
   Pick up the tool, heat it, and pull the filament out: '툴을 픽업하고 가열한 뒤 필라멘트를 당겨 빼냅니다'
@@ -4061,11 +4284,13 @@ translations:
   Place the PEI sheet back onto the heated bed.: '히팅 베드 위에 PEI 시트를 다시 올려놓으세요.'
   Place the spools: '스풀 배치'
   Placed: '배치됨'
+  Plain: '기본'
   Plate moves and presets lift to this height first: '플레이트 이동 및 프리셋 실행 시 먼저 이 높이까지 들어 올립니다'
   Plate {}: '플레이트 {}'
   Platform: '플랫폼'
   'Platform: ': '플랫폼: '
-  Play / stop Crockett's Theme: 'Crockett''s Theme 재생 / 정지'
+  Play / stop Midnight Toolpath: 'Midnight Toolpath 재생 / 정지'
+  Play all: '모두 재생'
   Please enter a theme name: '테마 이름을 입력하세요'
   Please enter a valid port (1-65535).: '유효한 포트 번호(1~65535)를 입력하세요.'
   Please enter an IP address or hostname.: 'IP 주소 또는 호스트 이름을 입력하세요.'
@@ -4120,10 +4345,7 @@ translations:
   ? Power the printer off, inspect the motor cable and connector for {1}, swap the motor to test it, then restart the firmware.
   : '프린터 전원을 끄고 {1}의 모터 케이블과 커넥터를 점검한 뒤 모터를 교체하여 테스트하고 펌웨어를 재시작하세요.'
   Power was lost: '전원이 차단되었습니다'
-  Power was lost about {} hours ago.: '약 {}시간 전에 전원이 차단되었습니다.'
-  Power was lost about {} minutes ago.: '약 {}분 전에 전원이 차단되었습니다.'
   'Power was lost during the print; the printer stopped and saved its progress': '출력 중 전원이 차단되어 프린터가 정지하고 진행 상태를 저장했습니다'
-  Power was lost less than a minute ago.: '1분 이내에 전원이 차단되었습니다.'
   Power-loss recovery: '정전 복구'
   Not set (limited): '설정되지 않음 (제한됨)'
   Not set up for this printer model yet.: '이 프린터 모델에는 아직 설정되지 않았습니다.'
@@ -4153,6 +4375,7 @@ translations:
   Preparing: '준비 중'
   Preparing Print: '출력 준비 중'
   Preparing Print...: '출력 준비 중...'
+  Preparing the print: '출력 준비 중'
   Preparing the printer: '프린터 준비 중'
   'Preparing to Print...': '출력 준비 중...'
   'Preparing to clean...': '청소 준비 중...'
@@ -4166,9 +4389,9 @@ translations:
   Pressure Advance Tuning: '프레셔 어드밴스 튜닝'
   Pressure advance: '프레셔 어드밴스'
   Pressure advance by material: '재질별 프레셔 어드밴스'
-  ? 'Pressure advance climbs as the tower grows. Watch the corners: tap - or + whenever you like and the ramp stops so you can judge your own value.'
-  : '타워가 높아질수록 프레셔 어드밴스 값이 증가합니다. 모서리를 관찰하다가 원하는 시점에 - 또는 + 를 누르면 증가가 멈추므로 직접 최적 값을 판별할 수 있습니다.'
+  Pressure advance from the nozzle sensor: 노즐 센서로 측정한 프레셔 어드밴스
   Pressure advance keeps corners sharp and lines even.: '프레셔 어드밴스는 모서리를 날카롭게 하고 압출 라인을 균일하게 유지합니다.'
+  Pressure advance per lane: '레인별 Pressure Advance'
   Pressure advance tuning: '프레셔 어드밴스 튜닝'
   Pressure advance {} is written to the {} section.: '프레셔 어드밴스 {} 값이 {} 섹션에 기록됩니다.'
   Pressure on the bed: '베드 압력'
@@ -4195,6 +4418,7 @@ translations:
   Print Anyway: '무시하고 출력'
   Print Behavior: '출력 동작'
   Print Canceled: '출력 취소됨'
+  Print Complete: '출력 완료'
   Print Complete!: '출력 완료!'
   Print Completion Alert: '출력 완료 알림'
   Print Controls: '출력 제어'
@@ -4220,7 +4444,9 @@ translations:
   Print Tower: '테스트 타워'
   Print Tuning: '출력 튜닝'
   Print Was Terminated: '출력이 강제 종료됨'
+  Print a flat ring and measure it with a caliper. It shows your printer's skew and your filament's shrinkage.: '평평한 링을 출력해 캘리퍼스로 측정합니다. 프린터의 틀어짐과 필라멘트의 수축률을 알 수 있습니다.'
   "Print a test row and pick the first-layer height with the toolhead camera": "Print a test row and pick the first-layer height with the toolhead camera"
+  Wait for the bed to settle before measuring the mesh: 메시를 측정하기 전에 베드가 안정될 때까지 기다립니다
   Print a test tower and tune K by eye: '테스트 타워를 출력하여 육안으로 K 값 조정'
   Print a test tower instead: '대신 테스트 타워 출력'
   Print canceled: '출력 취소됨'
@@ -4236,8 +4462,11 @@ translations:
   Print file could not be opened: '출력 파일을 열 수 없습니다'
   Print file could not be read: '출력 파일을 읽을 수 없습니다'
   Print history will show the rewritten name: '출력 기록에 재작성된 이름이 표시됩니다'
+  Print is still stuck to the bed: "출력물이 베드에 붙어 있습니다"
   Print issue detected: '출력 문제 감지됨'
+  Print it again: '다시 출력'
   Print jobs waiting to run: '실행 대기 중인 출력 작업'
+  Print label: '라벨 인쇄'
   Print paused: '출력 일시정지됨'
   Print photos: '출력 사진'
   'Print preparation failed: {}': '출력 준비 실패: {}'
@@ -4248,6 +4477,9 @@ translations:
   'Print setup failed: internal error': '출력 설정 실패: 내부 오류'
   Print status: '출력 상태'
   Print the first-layer test?: '첫 레이어 테스트를 출력할까요?'
+  Print the ring: '링 출력'
+  Print the ring again?: '링을 다시 출력할까요?'
+  Print the ring?: '링을 출력할까요?'
   Print the test tower?: '테스트 타워를 출력할까요?'
   Print timed out waiting for completion: '완료 대기 중 출력 시간이 초과되었습니다'
   Printed %d time: '%d회 출력됨'
@@ -4303,6 +4535,7 @@ translations:
   Printer not ready: '프린터가 준비되지 않음'
   Printer power: '프린터 전원'
   Printer ready: '프린터 준비됨'
+  Printer recognized: "프린터 인식됨"
   Printer reconnected before the save finished: '저장이 완료되기 전에 프린터가 다시 연결되었습니다'
   Printer status unknown: '프린터 상태 알 수 없음'
   Printer type mismatch: '프린터 유형 불일치'
@@ -4314,12 +4547,14 @@ translations:
   Printing label...: '라벨 인쇄 중...'
   Printing now: '지금 출력 중'
   Printing test label...: '테스트 라벨 인쇄 중...'
+  Printing the ring: '링 출력 중'
   Printing with the wrong material can cause clogs, poor adhesion, or failed prints.: '잘못된 재질로 출력하면 노즐 막힘, 베드 안착 불량 또는 출력 실패가 발생할 수 있습니다.'
   Printing, paused, idle or offline at a glance: '출력 중, 일시정지, 대기 또는 오프라인 상태를 한눈에 확인'
   'Printing: start after this job': '출력 중: 현재 작업 후 시작'
   Prints: '출력 횟수'
   Prints Trend: '출력 추이'
   Prints on its own, about {}: '자동으로 출력됩니다 (약 {})'
+  Prints that use several tools can't be resumed.: "여러 툴을 사용하는 출력은 재개할 수 없습니다."
   'Private:': '비공개:'
   Pro: 'Pro'
   Probe: '프로브'
@@ -4401,15 +4636,20 @@ translations:
   Purging nozzle: '노즐 퍼지 중'
   Purging old filament: '기존 필라멘트 퍼지 중'
   Purging...: '퍼지 중...'
+  Push it in by hand and extrude until it comes out: '손으로 밀어 넣고 나올 때까지 압출하세요'
+  Push it in by hand and load until plastic comes out: '손으로 밀어 넣고 플라스틱이 나올 때까지 로드하세요'
+  Push new filament into {}, then tap Resume.: '{}에 새 필라멘트를 넣은 후 재개를 누르세요.'
   Push the cleaning filament into the extruder until it stops, then tap Extrude.: '클리닝 필라멘트가 멈출 때까지 익스트루더 안으로 밀어 넣은 후 압출을 누르세요.'
   Push the filament into the extruder until it stops. It is gripped automatically, or tap Extrude.: '필라멘트가 멈출 때까지 익스트루더 안으로 밀어 넣으세요. 자동으로 물리거나 압출을 눌러 공급할 수 있습니다.'
   Push the filament into the head until the extruder grabs it, then try again.: '익스트루더가 필라멘트를 물릴 때까지 헤드 안으로 밀어 넣은 후 다시 시도하세요.'
+  Push the filament into the lane, then feed until the load sensor reads it.: "필라멘트를 레인에 밀어 넣은 다음 로드 센서가 감지할 때까지 공급하세요."
   ? Push the filament into {} until the feeder grabs it, cut its end clean and check that the slot's sensor is not stuck, then try again.
   : '피더가 물릴 때까지 {}에 필라멘트를 밀어 넣고 끝부분을 깔끔하게 자른 뒤 슬롯 센서가 고착되지 않았는지 확인하고 다시 시도하세요.'
   'Put it in:': '넣을 위치:'
   Put the build plate back on the bed.: '빌드 플레이트를 베드 위에 다시 올려놓으세요.'
   Put the build plate back on, aligned, then retry.: '빌드 플레이트를 위치에 맞게 다시 올려놓은 후 재시도하세요.'
   Put the strand back into its lane so the unit loads it, then run the pass.: '유닛이 로드할 수 있도록 필라멘트를 해당 레인에 다시 넣은 후 패스를 실행하세요.'
+  Put this preset back to its default filament?: "이 프리셋을 기본 필라멘트로 되돌릴까요?"
   QGL: 'QGL'
   'QGL failed: {}': 'QGL 실패: {}'
   QGL may still be running — response timed out: 'QGL이 여전히 실행 중일 수 있습니다 — 응답 시간 초과'
@@ -4439,6 +4679,7 @@ translations:
   RAM: 'RAM'
   RFCOMM connect failed: 'RFCOMM 연결 실패'
   'RFCOMM connect failed: ': 'RFCOMM 연결 실패: '
+  RFID and nozzle care: 'RFID 및 노즐 관리'
   RFID reader malfunction (left): 'RFID 리더기 오작동 (왼쪽)'
   RFID reader malfunction (right): 'RFID 리더기 오작동 (오른쪽)'
   RFID, Auto-Refill, nozzle and link care: 'RFID, 자동 리필, 노즐 및 링크 관리'
@@ -4453,6 +4694,7 @@ translations:
   Raise and lower the bed or gantry through its travel.: '이동 범위 내에서 베드 또는 갠트리를 올리고 내립니다.'
   Raise bed: '베드 올리기'
   Raise nozzle: '노즐 올리기'
+  Raise the bed until the print just touches the nozzle.: "출력물이 노즐에 살짝 닿을 때까지 베드를 올리세요."
   Ramming: '래밍'
   'Ramp: band {} of {}': '램프: 구간 {}/{}'
   'Ramp: base layers': '램프: 바닥 레이어'
@@ -4475,12 +4717,16 @@ translations:
   Reaches {:g} mm from the center, past this printer's {:g} mm radius.: Reaches {:g} mm from the center, past this printer's {:g} mm radius.
   'Reader error: {}': '리더기 오류: {}'
   Reading a slot's RFID tag moves filament, and the toolhead is still loaded.: '슬롯의 RFID 태그를 읽을 때 필라멘트가 이동하지만, 현재 툴헤드에 필라멘트가 로드되어 있습니다.'
+  Reading the config: '설정 읽는 중'
   Reading the current settings...: '현재 설정 읽는 중...'
+  Reading {}: '측정값 {}'
   Readings don't repeat: '측정값이 일정하게 반복되지 않습니다'
   Readings from extra temperature sensors: '추가 온도 센서 측정값'
   Ready: '준비됨'
   Ready for filament operations: '필라멘트 작업 준비됨'
   Ready to calibrate: '보정 준비됨'
+  Ready to extrude: '압출 준비 완료'
+  Ready. The print continues from where it stopped.: "준비되었습니다. 멈춘 지점부터 출력을 계속합니다."
   Rear: '후면'
   Rear Left: '좌측 후면'
   Rear Right: '우측 후면'
@@ -4528,6 +4774,8 @@ translations:
   Refresh Interval: '새로고침 간격'
   Refresh RFID: 'RFID 새로고침'
   Refresh Spoolman: 'Spoolman 새로고침'
+  Region & Units: "지역 및 단위"
+  RegionUnits: RegionUnits
   'Reheating...': '재가열 중...'
   Reinstall it afterwards by following {}.: '이후 {} 안내에 따라 다시 설치하세요.'
   Reinstall it afterwards.: '이후 다시 설치하세요.'
@@ -4545,9 +4793,12 @@ translations:
   Remaining: '남은 양'
   Remaining (g): '잔량 (g)'
   Remaining Weight (g): '남은 무게 (g)'
+  Remaining distance: '남은 거리'
   Remaining weight: '남은 무게'
   Remap tools and Endless Spool backups: "툴과 무한 스풀 백업 다시 지정"
+  Remember: '저장'
   Remember slot spool details across an eject: '배출 후에도 슬롯의 스풀 정보 유지'
+  Remember this tag?: '이 태그를 저장할까요?'
   Reminder Intervals: '알림 주기'
   Reminder intervals: '알림 주기'
   Remove: '제거'
@@ -4555,8 +4806,10 @@ translations:
   Remove HelixScreen's include lines from printer.cfg; a resume then uses the printer's default mesh profile: 'printer.cfg에서 HelixScreen의 include 줄을 제거합니다. 이후 재개 시 프린터의 기본 메시 프로필을 사용합니다'
   Remove PIN: 'PIN 제거'
   Remove Spoolman?: 'Spoolman을 제거할까요?'
+  Remove and restart: '제거 후 재시작'
   Remove any loose part and clear the nozzle, then resume. For false alarms, raise the limit with NOZZLE_CONTROL WEIGHT=.: '떨어진 출력물을 치우고 노즐을 청소한 후 재개하세요. 오탐지가 잦으면 NOZZLE_CONTROL WEIGHT= 명령으로 한계치를 높이세요.'
   Remove filament: '필라멘트 제거'
+  'Remove from printer.cfg:': 'printer.cfg에서 제거:'
   Remove or comment out '{2}' under [{1}] in the included file, then save again.: '포함된 파일의 [{1}] 섹션 아래에서 ''{2}'' 항목을 제거하거나 주석 처리한 후 다시 저장하세요.'
   Remove plugin from printer: '프린터에서 플러그인 제거'
   Remove the PEI Sheet: 'PEI 시트 제거'
@@ -4574,6 +4827,8 @@ translations:
   Remove whatever blocks the axis and home again before resuming.: '축 이동을 방해하는 장애물을 제거하고 원점 복귀를 다시 실행한 후 재개하세요.'
   Remove your tags for this image?: '이 이미지의 태그를 제거할까요?'
   Remove your tags for this image? Its chips go back to the shipped positions.: '이 이미지의 태그를 제거할까요? 칩 위치가 기본값으로 초기화됩니다.'
+  Removed: '제거됨'
+  Removing: '제거 중'
   Rename: '이름 변경'
   Rename Fan: '팬 이름 변경'
   Rename Mesh Profile: '메시 프로필 이름 변경'
@@ -4698,13 +4953,15 @@ translations:
   Resume Print: '출력 재개'
   Resume Requires Restart: '재개하려면 재시작 필요'
   Resume canceled: '재개 취소됨'
-  Resume even though the bed cooled down: '베드가 식었더라도 그대로 재개'
   Resume failed: '재개 실패'
   Resume interrupted print?: '중단된 출력을 재개할까요?'
   Resume macro not configured: '재개 매크로가 구성되지 않음'
+  Resume on the cooled bed: "식은 베드에서 재개"
   Resume preparation failed: '재개 준비 실패'
   Resume reloads the saved bed mesh: '재개 시 저장된 베드 메시를 다시 불러옵니다'
-  Resume without the bed mesh this print used: '이 출력에 사용된 베드 메시 없이 재개'
+  Resume without the bed mesh: "베드 메시 없이 재개"
+  Skew correction may be different: "틀어짐 보정이 다를 수 있음"
+  Resumes at the start of the next layer.: "다음 레이어 시작 지점에서 재개합니다."
   Resuming is not set up for this printer.: '이 프린터에는 재개 기능이 설정되어 있지 않습니다.'
   'Resuming print...': '출력 재개 중...'
   Resuming the print: '출력 재개 중'
@@ -4749,6 +5006,8 @@ translations:
   Rotate: '회전'
   Rotating tips for using your printer: '프린터 사용 팁 순환 표시'
   Rotation: '회전'
+  Rotation and flip for %s: '%s의 회전 및 뒤집기'
+  Rotation distance: '회전 거리'
   'Rotation: %d° - %ds remaining (or wait to retry)': '회전: %d° - %d초 남음 (또는 대기 후 재시도)'
   Round lines with gaps; peels off: '둥근 압출 라인 사이에 틈이 있으며 쉽게 떨어짐'
   Round {}: '{}라운드'
@@ -4769,6 +5028,7 @@ translations:
   Run a cold pull or replace the nozzle: '콜드 풀을 실행하거나 노즐을 교체하세요'
   Run a fingernail across the strip and look at it closely, then compare.: '손톱으로 스트립 표면을 긁어보고 자세히 관찰한 뒤 비교하세요.'
   Run a macro you choose, in one tap: '선택한 매크로를 한 번의 터치로 실행'
+  Run again: '다시 실행'
   Run brush cleaning sequence: '브러시 청소 시퀀스 실행'
   Run everything again · about {} min: '전체 항목 다시 실행 · 약 {}분'
   Run filament load/unload even when the nozzle is cold (for macros that heat the nozzle themselves): '노즐이 차가울 때도 필라멘트 로드/언로드 실행 (노즐을 자체 가열하는 매크로용)'
@@ -4809,14 +5069,11 @@ translations:
   : 'SAVE_CONFIG 실패: {}. Z 오프셋이 적용되었으나 저장되지 않았습니다. 수동으로 SAVE_CONFIG를 실행하지 않으면 재시작 시 초기화됩니다.'
   SAVE_CONFIG wants to save '{2}' in section [{1}], but an included configuration file already sets it.: 'SAVE_CONFIG가 [{1}] 섹션에 ''{2}'' 값을 저장하려 하지만 포함된 구성 파일에 이미 해당 값이 설정되어 있습니다.'
   SCREEN: '화면'
-  'SENSORS': '센서'
   SERVICE COUNTERS: '정비 카운터'
-  SETTINGS: '설정'
   SHIPPED IMAGES: '기본 제공 이미지'
   SOFTWARE: '소프트웨어'
   SSH did not start although Root access is on: '루트(Root) 접근이 켜져 있으나 SSH가 시작되지 않았습니다'
   STANDARD MACROS: '표준 매크로'
-  STARTUP: '시작'
   STEP: '단계'
   STOP: '중지'
   STYLE PROPERTIES: '스타일 속성'
@@ -4828,6 +5085,7 @@ translations:
   Safety & Alerts: '안전 및 알림'
   Same Filament, New Spool: '동일 필라멘트, 새 스풀'
   Same Height: '동일 높이'
+  Same as the ring: '링과 동일'
   Same filament: '동일 필라멘트'
   Same part-fan change, both methods: '동일한 파트 팬 속도 변경, 두 가지 방식 비교'
   Same spool in {}? Tap Clear if it is a new one.: '{}에 동일한 스풀이 들어 있나요? 새 스풀이라면 비우기를 누르세요.'
@@ -4850,7 +5108,9 @@ translations:
   Save a support bundle: '지원 번들 저장'
   Save all: '모두 저장'
   Save and Restart: "저장 후 재시작"
+  Save and restart: '저장 후 재시작'
   Save and restart Klipper: '저장 후 Klipper 재시작'
+  Save anyway: '그래도 저장'
   Save as {} mesh?: '{} 메시로 저장할까요?'
   Save calibration: '보정 저장'
   Save changes to persist them across restarts?: '재시작 후에도 유지되도록 변경 사항을 저장할까요?'
@@ -4859,8 +5119,12 @@ translations:
   Save for {}: '{}용으로 저장'
   Save keeps the values this pass ran. Try again runs the marked changes.: '저장을 누르면 이번 패스에서 실행된 값을 유지합니다. 다시 시도를 누르면 표시된 변경 사항으로 재실행합니다.'
   Save offsets?: '오프셋을 저장할까요?'
+  Save or discard your changes before scanning a spool: '스풀을 스캔하기 전에 변경 사항을 저장하거나 취소하세요'
+  Save or discard your changes first: '먼저 변경 사항을 저장하거나 취소하세요'
+  Save skew: '틀어짐 저장'
   'Save the Z-offset after the print: saving restarts Klipper.': '출력 후 Z 오프셋 저장: 저장 시 Klipper가 재시작됩니다.'
   Save the changes to this spool?: '이 스풀의 변경 사항을 저장할까요?'
+  Save the corrected value: '보정된 값을 저장하세요'
   Save the new heater values to printer.cfg?: '새 히터 값을 printer.cfg에 저장할까요?'
   Save the new heater values to printer.cfg? Klipper restarts.: '새 히터 값을 printer.cfg에 저장할까요? Klipper가 재시작됩니다.'
   Save tip forming: '끝부분 성형 설정 저장'
@@ -4885,10 +5149,13 @@ translations:
   Saved offset: '저장된 오프셋'
   Saved on this printer only. Spoolman is offline, so price, location, lot and notes stay here unsaved.: '이 프린터에만 저장되었습니다. Spoolman이 오프라인 상태이므로 가격, 위치, 로트 번호 및 메모는 저장되지 않은 채 여기에 남습니다.'
   'Saved on this printer only: Spoolman is offline.': '이 프린터에만 저장됨: Spoolman이 오프라인 상태입니다.'
+  'Saved skew: {}': '저장된 틀어짐: {}'
   Saved to Spoolman, but the spool's price, location, lot and notes didn't save.: 'Spoolman에 저장되었지만 스풀의 가격, 위치, 로트 번호 및 메모는 저장되지 않았습니다.'
   Saved to crash_report.txt (QR not available): 'crash_report.txt에 저장됨 (QR 코드 사용 불가)'
   Saved to printer configuration.: '프린터 구성에 저장되었습니다.'
   Saved to the printer config. It survives a restart.: '프린터 구성에 저장되었습니다. 재시작 후에도 유지됩니다.'
+  Saved to {} and its Spoolman filament.: '{}와(과) 해당 Spoolman 필라멘트에 저장되었습니다.'
+  Saved to {}.: '{}에 저장되었습니다.'
   Saved to {}. It applies whenever this filament becomes active.: '{}에 저장되었습니다. 이 필라멘트가 활성화될 때마다 적용됩니다.'
   Saved values, and whether to ask before running: '저장된 값 및 실행 전 확인 창 표시 여부'
   Saved, but Spoolman is offline, so price, location, lot and notes weren't.: '저장되었지만 Spoolman이 오프라인 상태이므로 가격, 위치, 로트 번호 및 메모는 저장되지 않았습니다.'
@@ -4900,12 +5167,14 @@ translations:
   Saves to Klipper config and restarts Klipper.: "Klipper 설정에 저장하고 Klipper를 재시작합니다."
   Saves to Klipper config and restarts firmware.: 'Klipper 구성에 저장하고 펌웨어를 재시작합니다.'
   'Saves to Spoolman spool #{}': 'Spoolman 스풀 #{}에 저장'
+  Saves to {}.: '{}에 저장됩니다.'
   Saves when the filament operation finishes.: '필라멘트 작업이 완료되면 저장됩니다.'
   Saves when the filament operation on {} finishes.: '{}의 필라멘트 작업이 완료되면 저장됩니다.'
   Saves when the load finishes.: '로드가 완료되면 저장됩니다.'
   Saves when the load on {} finishes.: '{}의 로드가 완료되면 저장됩니다.'
   Saves when the unload finishes.: '언로드가 완료되면 저장됩니다.'
   Saves when the unload on {} finishes.: '{}의 언로드가 완료되면 저장됩니다.'
+  Saving: '저장 중'
   Saving 1 result: '결과 1개 저장 중'
   Saving Configuration...: '구성 저장 중...'
   Saving Z-offset...: 'Z 오프셋 저장 중...'
@@ -4931,7 +5200,6 @@ translations:
   Scan Spool QR Code: '스풀 QR 코드 스캔'
   Scan Spool Tag: '스풀 태그 스캔'
   Scan and select a Bluetooth printer first: '먼저 Bluetooth 프린터를 스캔하고 선택하세요'
-  Scan for Printers: '프린터 스캔'
   ? Scan the code with your phone's camera to join "{}", or join it from any phone or computer. The setup page opens by itself.
   : '휴대폰 카메라로 코드를 스캔해 "{}"에 연결하거나, 아무 휴대폰이나 컴퓨터에서 연결하세요. 설정 페이지가 자동으로 열립니다.'
   Scan the spool label with your barcode scanner: '바코드 스캐너로 스풀 라벨을 스캔하세요'
@@ -4957,7 +5225,6 @@ translations:
   Screen is not permitted to shut down or reboot. Restart HelixScreen to fix it.: '화면에 종료 또는 재부팅 권한이 없습니다. 해결하려면 HelixScreen을 재시작하세요.'
   Screen reboot failed: '화면 재부팅 실패'
   Screen shutdown failed: '화면 종료 실패'
-  Screen sleeps after the selected period of inactivity: '선택한 시간 동안 입력이 없으면 화면이 절전 모드로 전환됩니다'
   ScreenPower: 'ScreenPower'
   Screensaver: '화면 보호기'
   Screensaver after: '화면 보호기 대기 시간'
@@ -4967,6 +5234,7 @@ translations:
   Scroll Buttons: '스크롤 버튼'
   Scroll Engage Distance: '스크롤 인식 거리'
   Scroll Guard: '스크롤 오작동 방지'
+  Search brand or product...: '브랜드 또는 제품 검색...'
   Search filename...: '파일 이름 검색...'
   Search printers...: '프린터 검색...'
   Search spools...: '스풀 검색...'
@@ -5005,13 +5273,8 @@ translations:
   Select a valid tool: '유효한 툴을 선택하세요'
   Select a valid {}: '유효한 {}을(를) 선택하세요'
   Select a {}: '{} 선택'
-  Select at least one: '하나 이상 선택하세요'
   Select fan: '팬 선택'
   Select gate: '게이트 선택'
-  Select macro for first button: '첫 번째 버튼 매크로 선택'
-  Select macro for fourth button: '네 번째 버튼 매크로 선택'
-  Select macro for second button: '두 번째 버튼 매크로 선택'
-  Select macro for third button: '세 번째 버튼 매크로 선택'
   Select material to begin: '시작하려면 재질을 선택하세요'
   Select sensor: '센서 선택'
   Select Slot: '슬롯 선택'
@@ -5021,9 +5284,9 @@ translations:
   Select which devices the home screen power button controls: '홈 화면 전원 버튼이 제어할 장치를 선택하세요'
   Select which sensor triggers pause on filament runout: '필라멘트 소진 시 일시정지를 트리거할 센서를 선택하세요'
   Select your preferred language: '선호하는 언어를 선택하세요'
-  Selected: '선택됨'
   Selecting: '선택 중'
   Selecting slot...: '슬롯 선택 중...'
+  SELECTOR: 셀렉터
   Selector: '셀렉터'
   Selector Speed: '셀렉터 속도'
   Selector not homed: '셀렉터 원점 복귀 안 됨'
@@ -5076,26 +5339,28 @@ translations:
   Set and watch the chamber temperature: '챔버 온도 설정 및 모니터링'
   Set and watch the nozzle temperature: '노즐 온도 설정 및 모니터링'
   Set both heights: '두 높이 모두 설정'
+  Set by hand: '직접 설정'
   Set by tag reader: '태그 리더가 설정'
   Set duration between 1 and {} minutes: '1분에서 {}분 사이의 시간을 설정하세요'
   Set how bright the screen is and when it rests. You can change any of these later in Settings.: '화면 밝기와 절전 전환 시간을 설정합니다. 나중에 설정에서 언제든지 변경할 수 있습니다.'
   Set local timezone for time display: '시간 표시용 현지 시간대 설정'
   Set logging verbosity for troubleshooting: '문제 해결을 위한 로그 상세 수준 설정'
-  Set material: '재질 설정'
   Set max_accel to your highest.: 'max_accel 값을 최댓값으로 설정하세요.'
   Set temperature between {} and {}: '{}에서 {} 사이의 온도를 설정하세요'
   Set the X and Y belts with the motorized tensioners: '전동 텐셔너로 X 및 Y 벨트 장력 조절'
-  Set the clock, theme and units. You can change any of these later in Settings.: '시계, 테마 및 단위를 설정합니다. 나중에 설정에서 언제든지 변경할 수 있습니다.'
+  Set the clock, date and units. You can change any of these later in Settings.: "시계, 날짜 및 단위를 설정합니다. 나중에 설정에서 언제든지 변경할 수 있습니다."
   ? Set the filament type and color by hand for this slot. If the tag should be readable, re-seat the spool with its label facing the reader once the box is idle
   : '이 슬롯의 필라멘트 종류와 색상을 직접 설정하세요. 태그를 읽을 수 있는 경우 박스가 유휴 상태가 되면 라벨이 리더기를 향하도록 스풀을 다시 장착하세요'
   Set the filament type for this head in the filament panel, then resume.: '필라멘트 패널에서 이 헤드의 필라멘트 종류를 설정한 후 재개하세요.'
   Set the screen brightness and when it rests. You can change these later in Settings.: '화면 밝기와 절전 전환 시간을 설정합니다. 나중에 설정에서 변경할 수 있습니다.'
   Set the slot's filament information, or load the slot by hand.: '슬롯의 필라멘트 정보를 설정하거나 슬롯을 수동으로 로드하세요.'
-  Set this to Spoolman's currency if you use both.: '두 기능을 함께 사용하는 경우 Spoolman의 통화와 동일하게 설정하세요.'
   Set to {} in the config, outside this control's range: '구성에 {}(으)로 설정되어 있으며, 이 컨트롤의 조절 범위를 벗어납니다'
   Set up: '설정'
   Set up your label printer in Settings: '설정에서 라벨 프린터를 구성하세요'
   Set what is really selected and loaded. Nothing moves.: '실제로 선택되고 로드된 상태를 수동으로 지정합니다. 모터는 움직이지 않습니다.'
+  Sets the default for every filament on this extruder, and restarts Klipper.: '이 익스트루더의 모든 필라멘트에 대한 기본값을 설정하고 Klipper를 다시 시작합니다.'
+  ? Sets the default for every filament on this extruder. A spool's or lane's saved value replaces it while that spool is loaded.
+  : '이 익스트루더의 모든 필라멘트에 대한 기본값을 설정합니다. 스풀이나 레인에 저장된 값은 해당 스풀이 장착된 동안 이 값을 대체합니다.'
   ? "Sets the printer up for work by hand.\n\n- The chamber light turns on and stays on.\n- Heaters turn off and the motors are released.\n- The toolhead stays powered: switch the printer off before unplugging anything.\n- Tap Service Mode again to leave."
   : "프린터를 손으로 작업할 수 있도록 준비합니다.\n\n- 챔버 조명이 켜지고 계속 켜져 있습니다.\n- 히터가 꺼지고 모터 고정이 해제됩니다.\n- 툴헤드에는 전원이 계속 공급됩니다. 무엇이든 분리하기 전에 프린터 전원을 끄세요.\n- 종료하려면 서비스 모드를 다시 탭하세요."
   Setting the nozzle height: '노즐 높이 설정 중'
@@ -5122,12 +5387,12 @@ translations:
   'Share this code in Discord or support:': 'Discord 또는 고객 지원에 이 코드를 공유하세요:'
   Sheet Label Print: '시트 라벨 인쇄'
   Shelf A: '선반 A'
+  Show: '보기'
   Show Print Progress: '출력 진행률 표시'
   Show Printer Switcher: '프린터 전환기 표시'
   Show Sections: '섹션 표시'
   Show Touch Points: '터치 지점 표시'
   Show a confirmation dialog when tapping a macro: '매크로를 누를 때 확인 대화 상자 표시'
-  Show a shell on this machine under Console. Anyone at the screen can then run commands on it.: '콘솔 메뉴 아래에 이 기기의 셸을 표시합니다. 화면을 조작하는 누구나 명령을 실행할 수 있게 됩니다.'
   Show and enter temperatures in Celsius or Fahrenheit: '온도를 섭씨 또는 화씨로 표시 및 입력'
   Show instead of dimming: '어둡게 하는 대신 화면 보호기 표시'
   Show light controls for a light connected to this printer: '이 프린터에 연결된 조명의 제어 버튼 표시'
@@ -5144,6 +5409,7 @@ translations:
   Show up/down buttons on long lists: '긴 목록에 위/아래 스크롤 버튼 표시'
   Show whatever curves you last had visible on the full graph.: '전체 그래프에서 마지막으로 표시했던 곡선을 그대로 표시합니다.'
   Showing the 50 newest files. See more in the printer's web UI.: '최신 파일 50개만 표시됩니다. 더 많은 파일은 프린터 웹 UI에서 확인하세요.'
+  Shown under More while a print is paused: '인쇄가 일시정지된 동안 더 보기에 표시됩니다'
   Shown with the other sensors: '다른 센서와 함께 표시됨'
   Shows how far to turn each screw: '각 나사를 얼마나 돌려야 하는지 표시합니다'
   Shows the new K next to the old one. You choose to save it: '기존 K 값 옆에 새 K 값을 표시하며 저장 여부를 선택할 수 있습니다'
@@ -5170,12 +5436,14 @@ translations:
   Single object: '단일 오브젝트'
   Single toggle macro. State is not tracked.: '단일 토글 매크로입니다. 상태는 추적되지 않습니다.'
   Size: '크기'
+  Skew: '틀어짐'
+  Skew and shrinkage: '틀어짐 및 수축'
   Skinny dip: '얇게 녹여 빼기'
   Skip: '건너뛰기'
   Skip Objects...: '오브젝트 건너뛰기...'
   Skip for now: '지금은 건너뛰기'
   Skip taps: '건너뛰기 횟수'
-  Skip the rest of this layer and resume at the next one: '이 레이어의 나머지 부분을 건너뛰고 다음 레이어에서 재개'
+  Skip the rest of this layer: "이 레이어의 나머지 건너뛰기"
   Skip this step: '이 단계 건너뛰기'
   Skipped: '건너뜀'
   Sleep While Printing: '출력 중 절전 모드 허용'
@@ -5183,6 +5451,7 @@ translations:
   Sleep {} min: '{}분 후 절전'
   Slice again with the installed nozzle size, or fit the matching nozzle.: '장착된 노즐 크기로 다시 슬라이싱하거나 일치하는 노즐을 장착하세요.'
   Slice again with the installed nozzle type, or set the head's nozzle type on the screen.: '장착된 노즐 유형으로 다시 슬라이싱하거나 화면에서 헤드의 노즐 유형을 변경하세요.'
+  "Slice older files again: they keep the last print's offset. A stored mesh for a material replaces the printer's own mesh.": "이전 파일은 다시 슬라이스하세요. 마지막 출력의 오프셋이 남아 있습니다. 재료별로 저장한 메시가 프린터의 메시를 대체합니다."
   Slice the file again and send the print again.: '파일을 다시 슬라이싱한 후 출력을 다시 전송하세요.'
   Slice the file again with the U1 profile and check that the model fits on the plate.: 'U1 프로필로 파일을 다시 슬라이싱하고 모델이 플레이트 영역 안에 들어오는지 확인하세요.'
   Slice the file again with the U1 profile, or fix the macro or command you sent.: 'U1 프로필로 파일을 다시 슬라이싱하거나 전송한 매크로 또는 명령을 수정하세요.'
@@ -5213,32 +5482,38 @@ translations:
   : '슬롯 {}에 필라멘트 종류가 설정되지 않아 프린터가 재개되지 않습니다. 필라멘트 패널에서 재질을 설정한 후 출력을 재개하세요.'
   Slots: '슬롯'
   Slow pull: '천천히 당기기'
+  Small Text: '작은 글자'
   Small labels help keep controls calm and focused.: '간결한 레이블을 사용하면 화면 구성이 깔끔하고 집중하기 쉬워집니다.'
   Snapmaker SnapSwap: 'Snapmaker SnapSwap'
   Snapmaker U1: 'Snapmaker U1'
   Snapshot only: '스냅샷만 저장'
+  "Snapshots, 2 per second": "스냅샷, 초당 2장"
+  "Snapshots, every %d s": "스냅샷, %d초마다"
   Soak: '예열 유지 (Soak)'
   Soaking hot enough to melt what is left in the nozzle.: '노즐 내부에 남은 잔여물이 녹을 수 있도록 충분한 온도로 유지하는 중입니다.'
   Soft: '부드러움'
   Soft filament is never unloaded: '연질 필라멘트는 자동으로 언로드하지 않음'
+  Soft struck-glass bells that ring and fade: '울리다 사라지는 부드러운 유리 종소리'
   Software Updates: '소프트웨어 업데이트'
   Solid: '단색'
   Some backup files could not be restored.: "일부 백업 파일을 복원하지 못했습니다."
   Some filaments don't match the slicer's intent.: '일부 필라멘트가 슬라이서 설정과 일치하지 않습니다.'
   'Some mapped slots are short on filament:': '매핑된 일부 슬롯의 필라멘트 잔량이 부족합니다:'
   Some settings will take effect after restart.: '일부 설정은 재시작 후에 적용됩니다.'
+  Something else changed the nozzle temperature.: '다른 작업이 노즐 온도를 변경했습니다.'
   Something is on the build plate: '빌드 플레이트 위에 물체가 감지됨'
   Something on the bed?: '베드 위에 물체가 있나요?'
   Something rests on the bed, the nozzle is touching it, or the load cell has a fault.: '베드 위에 물체가 놓여 있거나, 노즐이 베드에 닿아 있거나, 로드셀에 오류가 있습니다.'
+  Sonar pings, bubbles and whale calls: '소나 신호음, 거품, 고래 울음소리'
   Sound: '사운드'
   Sound Theme: '사운드 테마'
   Sounds: '사운드'
   Source: '소스'
-  Space Debris mod by Markus 'Captain' Kaarlonen: 'Space Debris mod 제작: Markus ''Captain'' Kaarlonen'
   Spacious: '여유롭게'
   Spaghetti Detection: '스파게티 현상 감지'
   Spaghetti detected: '스파게티 현상 감지됨'
   Spaghetti detected (%d%%): '스파게티 현상 감지됨 (%d%%)'
+  Spaghetti sensitivity: "스파게티 감지 민감도"
   Speaker: '스피커'
   Speed: '속도'
   Speed & Flow in mm/s: '속도 및 유량 (mm/s 단위)'
@@ -5247,8 +5522,6 @@ translations:
   Speed and flow overrides, with a tap to tune: '속도 및 유량 재정의 (눌러서 세부 조정)'
   Speed multiplier for forward moves: '정방향 이동 속도 배율'
   Speed multiplier for reverse moves: '역방향 이동 속도 배율'
-  Speed of prime movement: '프라임 이동 속도'
-  Speed of retraction movement: '리트랙션 이동 속도'
   Speed used to push filament out of the box (mm/s): '박스에서 필라멘트를 밀어내는 속도 (mm/s)'
   Speeds to avoid: '피해야 할 속도 구간'
   Spool: '스풀'
@@ -5278,8 +5551,9 @@ translations:
   Spoolman Details: 'Spoolman 세부 정보'
   Spoolman Not Available: 'Spoolman을 사용할 수 없음'
   Spoolman Server: 'Spoolman 서버'
-  Spoolman already has "{}" from this brand in a close color. Use it for lane {}, or add a new filament?: 'Spoolman에 이 브랜드의 비슷한 색상 "{}" 필라멘트가 이미 있습니다. 레인 {}에 이 필라멘트를 사용할까요, 아니면 새 필라멘트를 추가할까요?'
+  'Spoolman already has #{} {} ({}). Use it for {}?': "Spoolman에 #{} {} ({}) 스풀이 이미 있습니다. {}에 사용할까요?"
   Spoolman connected!: 'Spoolman에 연결되었습니다!'
+  'Spoolman filament: {} applies': 'Spoolman 필라멘트: {} 적용'
   Spoolman found! Configuring...: 'Spoolman을 찾았습니다! 구성 중...'
   Spoolman has no spools configured: 'Spoolman에 구성된 스풀이 없습니다'
   Spoolman is not available.: 'Spoolman을 사용할 수 없습니다.'
@@ -5340,11 +5614,13 @@ translations:
   Start on Printers: '프린터 목록 화면으로 시작'
   Start options for prints from other apps: '다른 앱에서 전송된 출력의 시작 옵션'
   Start over: '처음부터 다시 시작'
+  Start over?: '처음부터 다시 할까요?'
   Start print anyway?: '그래도 출력을 시작할까요?'
   Start the calibration again: '보정을 다시 시작하세요'
   Start the calibration again from the screen.: '화면에서 보정을 다시 시작하세요.'
   Started: '시작됨'
   Starting: '시작 중'
+  Starting Creality's services...: 'Creality 서비스 시작 중...'
   Starting Print...: '출력 시작 중...'
   Starting download...: '다운로드 시작 중...'
   'Starting nozzle clean...': '노즐 청소 시작 중...'
@@ -5357,6 +5633,7 @@ translations:
   Starts after the current print: '현재 출력이 끝난 후 시작됩니다'
   Starts automatically: '자동으로 시작됩니다'
   Starts drying on its own when the box gets humid: '박스 내부 습도가 높아지면 자동으로 건조를 시작합니다'
+  Startup: '시작'
   Startup Brightness: '시작 시 밝기'
   Startup, auto-control, and macro devices: '시작 동작, 자동 제어 및 매크로 장치'
   State: '상태'
@@ -5379,6 +5656,7 @@ translations:
   Step {} of {}: '{} / {}단계'
   Step {} of {} · about {} min left: '{} / {}단계 · 약 {}분 남음'
   Step {} of {} · needs you: '{} / {}단계 · 사용자 확인 필요'
+  Step size: 단계 크기
   Stepper driver {1} detected a short: '스테퍼 드라이버 {1}에서 단락이 감지되었습니다'
   Stepper driver {1} lost motor power: '스테퍼 드라이버 {1}의 모터 전원이 끊어졌습니다'
   Stepper driver {1} overheated: '스테퍼 드라이버 {1}이(가) 과열되었습니다'
@@ -5404,6 +5682,7 @@ translations:
   : "\"{}\" 출력을 중지할까요?\n\n5초가 지나면 되돌릴 수 없습니다."
   Stop reloading the saved bed mesh?: '저장된 베드 메시 다시 불러오기를 중지할까요?'
   Stop the check?: '점검을 중지할까요?'
+  Stop the printer at once: 프린터를 즉시 정지
   Stop the running cycle before starting another: '다른 주기를 시작하기 전에 실행 중인 주기를 중지하세요'
   Stop the tower?: '타워 출력을 중지할까요?'
   Stop tuning: '튜닝 중지'
@@ -5418,6 +5697,7 @@ translations:
   Stopped between Lane and Hub: '레인과 허브 사이에서 정지됨'
   Stopped between Spool and Lane: '스풀과 레인 사이에서 정지됨'
   Stopped drying %s: '%s 건조 중지됨'
+  Stopping Creality's services...: 'Creality 서비스 중지 중...'
   Stopping after the current test line.: '현재 테스트 라인을 마친 후 중지합니다.'
   Stopping once the printer finishes starting: '프린터 시작이 완료되면 중지합니다'
   Stopping restarted the printer, so nothing can be saved: '중지 과정에서 프린터가 재시작되어 아무것도 저장할 수 없습니다'
@@ -5445,6 +5725,8 @@ translations:
   Swaps, slot health and service counters: '교체, 슬롯 상태 및 정비 카운터'
   Sweep: '스윕'
   Sweep belts: '벨트 스윕 측정'
+  Switch Off: '스위치 끄기'
+  Switch On: '스위치 켜기'
   Switch Printer: '프린터 전환'
   Switch a power device on or off: '전원 장치 켜기 또는 끄기'
   Switch Sensors: '스위치 센서'
@@ -5500,13 +5782,15 @@ translations:
   TZ V6 2.0: 'TZ V6 2.0'
   Tab: '탭'
   Tag Parts: '파트 태그 지정'
+  Take it off when it is cool. The side with the letter F is the front.: '식으면 떼어내세요. 글자 F가 있는 쪽이 앞쪽입니다.'
   Take the PEI sheet off the heated bed, then tap Next. The toolheads probe the bare bed.: '히팅 베드에서 PEI 시트를 제거한 후 다음을 누르세요. 툴헤드가 베드 표면을 직접 프로빙합니다.'
+  Take the build plate off first: '먼저 빌드 플레이트를 베드에서 제거하세요'
   Take the build plate off when the printer asks, then continue.: '프린터 안내가 표시되면 빌드 플레이트를 제거한 후 계속 진행하세요.'
   Takes 3-5 min. Do not interrupt.: '약 3~5분 소요됩니다. 중간에 중단하지 마세요.'
   Tangle prevention active: '엉킴 방지 활성'
   Tangle prevention boosted: '엉킴 방지 강화됨'
   'Tangle sensitivity': '엉킴 감지 민감도'
-  Tap + to add: '+ 를 눌러 추가'
+  Tap: '탭'
   Tap - or + to hold your own value; the ramp stops.: '원하는 값을 유지하려면 - 또는 + 를 누르세요. 값 증가가 멈춥니다.'
   Tap Extrude more until clean filament comes out of the nozzle, then tap Done.: '노즐에서 깨끗한 필라멘트가 나올 때까지 추가 압출을 누른 후 완료를 누르세요.'
   Tap Firmware Restart to recover — on K2 this also bounces the rpi MCU bridge: '복구하려면 펌웨어 재시작을 누르세요 — K2에서는 rpi MCU 브리지도 함께 재시작됩니다'
@@ -5538,6 +5822,7 @@ translations:
   Target Temperature: '목표 온도'
   Target Version: '대상 버전'
   Target humidity: '목표 습도'
+  Technical: '테크니컬'
   Telemetry: '원격 분석'
   Telemetry Data: '원격 분석 데이터'
   Telemetry Disabled: '원격 분석 비활성화됨'
@@ -5582,15 +5867,21 @@ translations:
   Test RS-485 link to CFS units: 'CFS 유닛과의 RS-485 통신 연결 테스트'
   Test Screensaver: '화면 보호기 테스트'
   Test Tracker: '트래커 테스트'
+  Test Beep: '테스트 비프'
   Test Both: '둘 다 테스트'
   Test label printed: '테스트 라벨 인쇄됨'
   'Test tower {:.0f} mm wide and {:.0f} mm tall, about {} min plus heating: {} bands of {:.0f} mm at {}.': '테스트 타워 (너비 {:.0f} mm, 높이 {:.0f} mm, 가열 시간 제외 약 {}분): {} 구간 × {:.0f} mm ({}).'
   'Testing rotation: %d° (%d/%d) - %ds remaining': '회전 테스트 중: %d° (%d/%d) - %d초 남음'
   Testing, servo, and motor operations: '테스트, 서보 및 모터 작업'
   Text Clock: '텍스트 시계'
+  Text and button size. Applies after restart.: '텍스트와 버튼 크기입니다. 재시작 후 적용됩니다.'
   Thanks! Anonymous usage data helps improve HelixScreen.: '감사합니다! 익명 사용 데이터는 HelixScreen 개선에 도움이 됩니다.'
   That file command cannot run here.: '여기에서는 해당 파일 명령을 실행할 수 없습니다.'
+  That fits the {} mm ring. Check which ring you have.: '{} mm 링에 맞는 값입니다. 어떤 링인지 확인하세요.'
+  That is an inside size. Use the outside jaws.: '내측 치수입니다. 외측 조를 사용하세요.'
+  That is an outside size. Use the inside jaws.: '외측 치수입니다. 내측 조를 사용하세요.'
   That lane is not known: '알 수 없는 레인입니다'
+  That looks like inches. Set the caliper to mm.: '인치 값 같습니다. 캘리퍼스를 mm로 설정하세요.'
   That print is no longer paused: '해당 출력은 더 이상 일시정지 상태가 아닙니다'
   That reading jumped too far to trust. Re-measure without turning.: '측정값 변화 폭이 너무 커서 신뢰할 수 없습니다. 조절하지 않은 상태로 다시 측정하세요.'
   'That setting cannot be changed while a print is running': '출력이 진행 중인 동안에는 해당 설정을 변경할 수 없습니다'
@@ -5603,6 +5894,9 @@ translations:
   That turn didn't register yet. Loosen {0} one more full turn.: '조절량이 아직 감지되지 않았습니다. {0}을(를) 한 바퀴 더 푸세요.'
   That turn didn't register yet. Tighten {0} a little more.: '조절량이 아직 감지되지 않았습니다. {0}을(를) 조금 더 조이세요.'
   That turn didn't register yet. Tighten {0} one more full turn.: '조절량이 아직 감지되지 않았습니다. {0}을(를) 한 바퀴 더 조이세요.'
+  That was a big change. Measure again to check it.: '변화가 큽니다. 다시 측정하여 확인하세요.'
+  That was a big change. Run it again to check it.: '변화가 큽니다. 다시 실행하여 확인하세요.'
+  That would pass the 600 mm feed limit. Retract, or use a shorter step.: "이 단계는 공급 한도 600 mm를 초과합니다. 리트랙트하거나 더 짧은 단계를 선택하세요."
   The ACE pushes the loaded filament along with the extruder. The driver turns Feed Assist on after a load: 'ACE가 익스트루더와 함께 로드된 필라멘트를 밀어줍니다. 로드 완료 후 드라이버가 공급 보조(Feed Assist)를 켭니다'
   The ACE state can't be read.: 'ACE 상태를 읽을 수 없습니다.'
   ? 'The BLTouch pin did not report the state the firmware expected: a bent or stuck pin, a self-test fault (blinking red), loose wiring, or a clone that needs its touch-mode options.'
@@ -5647,7 +5941,8 @@ translations:
   The automatic feeding setting could not be applied.: '자동 공급 설정을 적용할 수 없습니다.'
   ? 'The axis moved its full travel without {1} triggering: an unplugged or broken switch, a wrong pin or inverted signal, a sensorless homing threshold set too low, or a probe that did not deploy.'
   : '축이 전체 이동 범위 끝까지 이동했으나 {1}이(가) 트리거되지 않았습니다: 스위치 미연결 또는 고장, 잘못된 핀 또는 반전된 신호, 센서리스 원점 복귀 임계값이 너무 낮거나 프로브가 내려오지 않았을 수 있습니다.'
-  The bed and nozzle heat together before anything moves, so the print re-grips and the nozzle lets go of it.: '어떤 축도 움직이기 전에 베드와 노즐을 함께 가열하여 출력물이 베드에 다시 밀착되고 노즐에서 떨어지도록 합니다.'
+  The back leans to the left.: '뒤쪽이 왼쪽으로 기울었습니다.'
+  The back leans to the right.: '뒤쪽이 오른쪽으로 기울었습니다.'
   The bed check found the plate dirty or occupied.: '베드 점검 결과 플레이트가 오염되었거나 물체가 놓여 있습니다.'
   The bed did not heat at the expected rate.: '베드가 예상된 속도로 가열되지 않았습니다.'
   The bed has cooled. Take the spools off the plate, then confirm.: '베드가 식었습니다. 플레이트에서 스풀을 내린 후 확인을 누르세요.'
@@ -5700,10 +5995,16 @@ translations:
   : '첫 레이어 코치는 각 스트립이 시작될 때 프린터가 보내는 메시지를 수신해야 하지만, 현재 프린터 구성에 해당 모듈이 로드되어 있지 않습니다. printer.cfg에 다음 줄을 추가하고 Klipper를 재시작한 후 다시 시도하세요: [respond]'
   The colors this head was printed in: '이 헤드 부품이 출력된 색상'
   The colors this unit was printed in: '이 유닛 부품이 출력된 색상'
+  The config already holds this skew. Nothing was changed.: '설정에 이미 이 틀어짐 값이 있습니다. 변경된 것이 없습니다.'
+  The config changed since the preview. Close this screen and open it again.: "미리 보기 이후 설정이 변경되었습니다. 이 화면을 닫고 다시 여세요."
+  The config could not be read from the printer. Check the connection, then try again.: '프린터에서 설정을 읽을 수 없습니다. 연결을 확인한 후 다시 시도하세요.'
+  The config has no rotation distance for this extruder.: '설정에 이 익스트루더의 회전 거리가 없습니다.'
+  The config holds no skew saved from here.: '설정에 여기서 저장한 틀어짐이 없습니다.'
   ? The configuration includes or opens a file that is not there, often the include line a removed plugin left behind. Klipper's message names the file.
   : '존재하지 않는 파일을 구성에서 참조하거나 열고 있습니다. 주로 제거된 플러그인이 남긴 include 줄이 원인이며, Klipper 메시지에 해당 파일 이름이 표시됩니다.'
   The configuration names pin '{1}', which board '{2}' does not have.: '구성에 지정된 ''{1}'' 핀이 ''{2}'' 보드에 존재하지 않습니다.'
   The configuration needs a missing module: '구성에 필요한 모듈이 누락되었습니다'
+  The connection dropped while filament was moving. Mark the filament again.: '필라멘트가 움직이는 동안 연결이 끊겼습니다. 필라멘트에 다시 표시하세요.'
   The connection to Klipper was lost: 'Klipper와의 연결이 끊어졌습니다'
   ? The controller board could not keep up with the step rate it was asked for, usually because high microsteps meet a high speed, or the host stalled.
   : '컨트롤러 보드가 요청된 스텝 속도를 처리하지 못했습니다. 주로 높은 마이크로스텝과 고속 이동이 겹치거나 호스트가 일시 정지된 것이 원인입니다.'
@@ -5711,10 +6012,14 @@ translations:
   The cooling strokes run in the blue band. It belongs inside the heatsink.: '냉각 스트로크는 파란색 구간에서 실행되며 방열판 내부 영역에 해당합니다.'
   "The copy did not finish": "복사가 끝나지 않았습니다"
   "The copy did not finish: {}": "복사가 끝나지 않았습니다: {}"
+  'The corners do not fit. Correction needs more X travel:': '모서리가 범위를 벗어납니다. 보정에 X 이동 거리가 더 필요합니다:'
   The corners, from above and the side. Measure up from the plate.: '위쪽과 측면에서 본 모서리 형태입니다. 플레이트 바닥에서부터 높이를 측정하세요.'
   The curve draws in as the axis sweeps: '축이 스윕하는 동안 응답 곡선이 실시간으로 그려집니다'
   The cutter blade didn't return — check for filament wrapped around the cutting mechanism: '커터 날이 원래 위치로 복귀하지 않았습니다 — 절단 장치 주변에 필라멘트가 감겨 있는지 확인하세요'
+  ? The cutter is not calibrated. Pull the filament out of the toolhead by hand, then run Calibration > Cutter position. Just calibrated it? Restart Klipper to load the position.
+  : "커터가 보정되지 않았습니다. 필라멘트를 툴헤드에서 손으로 빼낸 다음 보정 > 커터 위치를 실행하세요. 방금 보정했나요? 위치를 불러오려면 Klipper를 재시작하세요."
   The cutter is out of alignment — recalibrate with CALIBRATE_CUT_POS: '커터 정렬이 어긋났습니다 — CALIBRATE_CUT_POS 명령으로 다시 보정하세요'
+  The difference is smaller than a caliper can tell. Nothing to change.: '캘리퍼스로 구분할 수 없을 만큼 작은 차이입니다. 바꿀 것이 없습니다.'
   The drawing shown for this unit. Automatic uses what the system reports: '이 유닛에 표시할 그래픽입니다. 자동을 선택하면 시스템에서 보고된 장치를 사용합니다'
   The driver for {1} got too hot, usually from a run current set too high or too little cooling over the drivers.: '{1}의 드라이버가 과열되었습니다. 주로 구동 전류(run current)가 너무 높게 설정되었거나 드라이버 냉각이 부족한 것이 원인입니다.'
   The driver for {1} reported an error, and the firmware stopped the printer.: '{1}의 드라이버에서 오류가 보고되어 펌웨어가 프린터를 정지시켰습니다.'
@@ -5727,8 +6032,6 @@ translations:
   The dryer's spools could not be saved: '건조기의 스풀을 저장하지 못했습니다'
   The emergency stop was pressed on a screen or in a web interface, and the printer shut down.: '화면 또는 웹 인터페이스에서 비상 정지가 눌려 프린터가 셧다운되었습니다.'
   The everyday screen: '일상용 화면'
-  ? The exact stopping point could not be found. The print resumes at the start of the next layer and skips the rest of this one.
-  : '정확한 중단 지점을 찾을 수 없습니다. 현재 레이어의 나머지 부분을 건너뛰고 다음 레이어 시작 지점에서 출력을 재개합니다.'
   The extruder cannot pull it smoothly. Check the spool for a tangle or knot, and the PTFE tube for a severe bend: '익스트루더가 필라멘트를 원활하게 당기지 못합니다. 스풀 엉킴이나 매듭, PTFE 튜브의 심한 꺾임을 확인하세요'
   'The extruder is pulling but the feeder is not turning: the filament is tangled or stuck between the spool and the head.': '익스트루더는 당기고 있지만 피더가 회전하지 않습니다: 스풀과 헤드 사이에서 필라멘트가 엉켰거나 걸렸습니다.'
   The fan was turned on, but its speed sensor reads 0 RPM.: '팬이 켜졌으나 회전 속도 센서에서 0 RPM으로 측정됩니다.'
@@ -5742,6 +6045,7 @@ translations:
   The filament did not reach the head in time.: '제한 시간 내에 필라멘트가 헤드에 도달하지 못했습니다.'
   ? The filament did not reach the nozzle. The CFS reported no error, but the toolhead sensor still sees no filament. Check that the spool is seated and the path is clear, then try again.
   : '필라멘트가 노즐에 도달하지 못했습니다. CFS에서 오류는 보고되지 않았으나 툴헤드 센서에서 필라멘트가 감지되지 않습니다. 스풀이 제대로 장착되었는지와 이동 경로가 막히지 않았는지 확인한 후 다시 시도하세요.'
+  The filament hardly moved: '필라멘트가 거의 움직이지 않았습니다'
   The filament left the slot: '필라멘트가 슬롯을 빠져나갔습니다'
   ? The filament may have snapped or the feed tube come loose. Clear any broken piece and seat the tube at both ends, then load the head again.
   : '필라멘트가 끊어졌거나 공급 튜브가 빠졌을 수 있습니다. 끊어진 조각을 제거하고 양쪽 끝의 튜브를 단단히 끼운 후 헤드를 다시 로드하세요.'
@@ -5754,6 +6058,7 @@ translations:
   The filament stopped moving on its way to the head.: '헤드로 이동하던 필라멘트가 중간에 멈췄습니다.'
   The filament system didn't start the operation. Check the console.: '필라멘트 시스템이 작업을 시작하지 못했습니다. 콘솔을 확인하세요.'
   The filament system is busy. Try again when it is idle.: '필라멘트 시스템이 사용 중입니다. 유휴 상태가 되면 다시 시도하세요.'
+  The filament system is not known to cope with skew correction, so nothing was saved.: '필라멘트 시스템이 틀어짐 보정과 함께 작동하는지 알 수 없어 저장하지 않았습니다.'
   The filament system is still busy, so the load was not sent: '필라멘트 시스템이 아직 사용 중이어서 로드 명령이 전송되지 않았습니다'
   The filament system needs attention: '필라멘트 시스템 확인 필요'
   The filament system reported an error: '필라멘트 시스템에서 오류를 보고했습니다'
@@ -5767,6 +6072,7 @@ translations:
   The file uses inches (G20).: '파일에 인치 단위(G20)가 사용되었습니다.'
   The file was sliced for a different nozzle size than one the print uses.: '파일이 현재 출력에 사용되는 노즐과 다른 노즐 크기로 슬라이싱되었습니다.'
   The file was sliced for a different nozzle type than the one installed.: '파일이 현재 장착된 노즐과 다른 노즐 유형으로 슬라이싱되었습니다.'
+  The file with the start macro is read-only.: "시작 매크로가 있는 파일은 읽기 전용입니다."
   The file's checksum does not match its contents, so the upload was corrupted. The print was canceled.: '파일의 체크섬이 내용과 일치하지 않아 업로드 중 데이터가 손상되었습니다. 출력이 취소되었습니다.'
   ? The firmware could not read or write the driver for {1}. Motor power being off (UART drivers need it), a driver not seated or a wrong pin in the configuration can cause it.
   : '펌웨어가 {1}의 드라이버를 읽거나 쓸 수 없습니다. 모터 전원 꺼짐(UART 드라이버는 전원 필요), 드라이버 접촉 불량 또는 구성의 핀 설정 오류가 원인일 수 있습니다.'
@@ -5786,6 +6092,9 @@ translations:
   The gateway does not answer ping, but the internet works: '게이트웨이가 ping에 응답하지 않지만 인터넷 연결은 정상입니다'
   The gateway is not a valid address.: '게이트웨이 주소가 올바르지 않습니다.'
   The gateway is not on the same subnet as the IP address.: '게이트웨이 주소가 IP 주소와 동일한 서브넷에 있지 않습니다.'
+  The gear ratio in the config is probably wrong, but no extruder we know fits.: '설정의 기어비가 잘못된 것 같지만 맞는 익스트루더를 찾지 못했습니다.'
+  The gear ratio in the config is probably wrong. The next try extrudes only 20 mm, so the mark stays in sight.: '설정의 기어비가 잘못된 것 같습니다. 다음에는 표시가 보이도록 20 mm만 압출합니다.'
+  The gear ratio in the config probably belongs to another extruder.: '설정의 기어비가 다른 익스트루더의 값인 것 같습니다.'
   The head did not go back into its dock.: '헤드가 도크로 복귀하지 않았습니다.'
   The head is already set that way: '헤드가 이미 해당 설정으로 지정되어 있습니다'
   The head on the carriage does not read as properly picked up, so it was not parked.: '캐리지의 헤드가 정상적으로 픽업된 상태로 인식되지 않아 파킹되지 않았습니다.'
@@ -5794,7 +6103,7 @@ translations:
   : '헤드의 익스트루더가 필라멘트를 물리지 못했습니다: 중간에 노즐을 청소하며 여러 번 시도했으나 노즐에서 필라멘트 이동이 감지되지 않았습니다.'
   "The head's filament sensor sees no filament: the spool ran out, or the filament broke before the head.": '헤드의 필라멘트 센서에서 필라멘트가 감지되지 않습니다: 스풀이 소진되었거나 헤드 앞에서 필라멘트가 끊어졌습니다.'
   The head's nozzle sensor gives no reading, or one outside its normal range.: '헤드의 노즐 센서 측정값이 없거나 정상 범위를 벗어났습니다.'
-  The heated bed and enclosure can dry spools placed on the bed. Start a cycle from the bed drying dialog.: '히팅 베드와 인클로저를 이용해 베드 위에 올려둔 스풀을 건조할 수 있습니다. 베드 건조 대화 상자에서 시작하세요.'
+  The heated bed and enclosure can dry spools placed on the bed. Start a cycle from the bed drying screen.: '히팅 베드와 인클로저를 이용해 베드 위에 올려둔 스풀을 건조할 수 있습니다. 베드 건조 화면에서 시작하세요.'
   The heater can't be changed while the printer is waiting.: '프린터가 대기 중인 동안에는 히터를 변경할 수 없습니다.'
   The heater did not accept the printer's credentials.: '히터가 프린터 인증 정보를 수락하지 않았습니다.'
   ? The heater did not warm up as fast as expected, or its temperature stayed below the target for too long. A loose heater or thermistor, a fan blowing on the heater block or a missing silicone sock can cause it.
@@ -5816,7 +6125,7 @@ translations:
   The hub is clear. {} can load now.: '허브가 비었습니다. 이제 {}을(를) 로드할 수 있습니다.'
   "The label didn't print: {}": '라벨이 인쇄되지 않았습니다: {}'
   The lane did not reach the toolhead: '레인의 필라멘트가 툴헤드에 도달하지 못했습니다'
-  The lane forgets this spool. The filament itself stays where it is.: '레인에서 이 스풀 정보를 해제합니다. 필라멘트 자체는 현재 위치에 그대로 유지됩니다.'
+  The lane forgets this spool. Nothing is unloaded.: '레인에서 이 스풀 정보를 해제합니다. 언로드는 하지 않습니다.'
   The lane is empty and ready for a new spool.: '레인이 비어 있으며 새 스풀을 장착할 수 있습니다.'
   The lane is loaded. Resume the print?: '레인이 로드되었습니다. 출력을 재개할까요?'
   The lane settings weren't changed, and the spool wasn't saved. Change the spool again to save it.: '레인 설정이 변경되지 않았고 스풀도 저장되지 않았습니다. 스풀을 다시 변경하여 저장하세요.'
@@ -5832,6 +6141,7 @@ translations:
   : '베드 로드셀에서 {1} g이 측정되었습니다: 노즐이 출력물과 충돌했거나 파트가 떨어졌습니다. 출력 중에는 펌웨어가 프린터를 정지시킵니다.'
   The load cell would not zero: '로드셀 영점 조정이 완료되지 않았습니다'
   The load failed without a more specific reason.: '상세 사유 없이 로드에 실패했습니다.'
+  The load sensor reads the filament. Load it, or retract to back it out.: "로드 센서가 필라멘트를 감지했습니다. 로드하거나 리트랙트하여 빼내세요."
   The loaded slot is not known yet: '현재 로드된 슬롯이 아직 확인되지 않았습니다'
   ? The loaded spool is {}, but this file was sliced for {}. Filled filament runs at a lower flow rate and needs a hardened nozzle.
   : '현재 로드된 스풀은 {0}이지만 이 파일은 {1}용으로 슬라이싱되었습니다. 충진재 함유(Filled) 필라멘트는 유량을 낮춰야 하며 경화 노즐이 필요합니다.'
@@ -5840,9 +6150,12 @@ translations:
   : '매크로 실행 중 오류가 발생했습니다. 주로 슬라이서가 전달하지 않은 매개변수나 프린터에 없는 객체를 참조할 때 발생합니다.'
   ? 'The macro failed while running: {3}. A macro usually fails like this when it uses a parameter the slicer did not pass or an object the printer does not have.'
   : '매크로 실행 중 오류가 발생했습니다: {3}. 주로 슬라이서가 전달하지 않은 매개변수나 프린터에 없는 객체를 참조할 때 발생합니다.'
+  The mark is too close: '표시가 너무 가깝습니다'
+  The mark went in: '표시가 들어갔음'
   The measured offset between toolheads is outside the allowed range.: '측정된 툴헤드 간 오프셋이 허용 범위를 벗어났습니다.'
   The message your printer's macros show (M117): '프린터 매크로가 표시하는 상태 메시지 (M117)'
   The most this hotend melts, any material: '재질과 무관하게 이 핫엔드가 녹일 수 있는 최대 유량'
+  The motors are already off: '모터가 이미 꺼져 있습니다'
   ? The mounted nozzle heats to {} and cools again while the heater's safety model is fitted. Keep the part fan off and flammable material away from the head. This takes several minutes.
   : '히터 안전 모델을 보정하는 동안 장착된 노즐이 {}까지 가열된 후 다시 냉각됩니다. 파트 쿨링 팬을 끄고 헤드 주변에 가연성 물질을 두지 마세요. 몇 분 정도 소요됩니다.'
   The name your slicer sends as the material, for example PEBA.: '슬라이서가 재질 이름으로 전송하는 값입니다(예: PEBA).'
@@ -5851,15 +6164,13 @@ translations:
   The nozzle cooled during the pause, so the firmware refused to resume.: '일시정지 동안 노즐 온도가 식어 펌웨어가 재개를 거부했습니다.'
   The nozzle did not heat up at the expected rate.: '노즐이 예상된 속도로 가열되지 않았습니다.'
   The nozzle extrudes a few short test moves in a corner, away from the print area, and repeats until it agrees with itself.: '노즐이 출력 영역에서 떨어진 모서리에서 짧은 테스트 압출을 여러 번 반복하여 측정값이 일치할 때까지 보정합니다.'
-  The nozzle hasn't moved since the power went out. Check that it sits just above the top of the print, then resume.: '정전 이후 노즐이 이동하지 않았습니다. 노즐이 출력물 윗면 바로 위에 위치해 있는지 확인한 후 재개하세요.'
   ? The nozzle heats to {} while the part fan steps through its speeds. For an accurate fit, fit the duct as you print with it. This takes several minutes.
   : '파트 쿨링 팬 속도를 단계별로 변경하는 동안 노즐이 {}까지 가열됩니다. 정확한 보정을 위해 실제 출력 시 사용하는 팬 덕트를 장착한 상태로 진행하세요. 몇 분 정도 소요됩니다.'
   The nozzle hit the print or the bed: '노즐이 출력물 또는 베드와 충돌했습니다'
   The nozzle is below the lowest temperature allowed for extruding.: '노즐 온도가 압출 가능한 최저 온도보다 낮습니다.'
-  The nozzle is clear of the print: '노즐이 출력물에서 떨어져 있습니다'
   ? The nozzle is hot. Brush it clean with the wire brush that came with the printer and keep the docking position clean, then tap Next.
   : '노즐이 뜨겁습니다. 프린터와 함께 제공된 와이어 브러시로 노즐을 깨끗이 닦고 도킹 위치를 청결하게 유지한 후 다음을 누르세요.'
-  The nozzle is lifted clear of the print and X and Y are homed. Resuming lowers it back to the height it stopped at.: '노즐이 출력물 위로 들어 올려지고 X축 및 Y축이 원점 복귀되었습니다. 재개하면 중단되었던 높이로 다시 내려갑니다.'
+  The nozzle moved after it was lifted, so its height is no longer known.: "노즐이 들어 올려진 뒤 움직여 높이를 더 이상 알 수 없습니다."
   The nozzle probe finds Z zero: '노즐 프로브로 Z축 원점(0)을 찾습니다'
   The nozzle target never arrived.: '노즐 목표 온도가 전달되지 않았습니다.'
   The nozzle temperature asked for is outside the allowed range.: '요청한 노즐 온도가 허용 범위를 벗어났습니다.'
@@ -5890,6 +6201,13 @@ translations:
   The print ended before any layer was printed. Nothing was changed.: '레이어가 하나도 출력되기 전에 종료되었습니다. 변경된 내용이 없습니다.'
   The print ended before the first strip. Nothing was changed.: '첫 번째 스트립이 출력되기 전에 종료되었습니다. 변경된 내용이 없습니다.'
   The print file is damaged: '출력 파일이 손상되었습니다'
+  The print file is gone or has changed.: "출력 파일이 없거나 변경되었습니다."
+  ? "The print file wins for the whole print.\nThen the lane, then Spoolman, then the material, then the printer config.\n\"Set by hand\": changed here or from another screen."
+  : '출력 파일이 출력 전체에서 우선합니다.
+
+    그다음 레인, Spoolman, 재료, 프린터 설정 순입니다.
+
+    "직접 설정": 여기나 다른 화면에서 변경됨.'
   The print is canceled and you judge the strips printed so far.: '출력이 취소되며 지금까지 출력된 스트립을 기준으로 판별합니다.'
   The print is canceled and you judge what has printed so far.: '출력이 취소되며 지금까지 출력된 부분을 기준으로 판별합니다.'
   The print is canceled and you pick the best band from what has printed so far.: '출력이 취소되며 지금까지 출력된 구간 중 최적 구간을 선택합니다.'
@@ -5897,12 +6215,13 @@ translations:
   The print is on its last layer.: '현재 마지막 레이어를 출력 중입니다.'
   ? The print is paused. Changing tools now moves the toolhead and swaps the filament at the nozzle. Resume the print once the change finishes.
   : '출력이 일시정지되었습니다. 지금 툴을 변경하면 툴헤드가 이동하여 노즐의 필라멘트를 교체합니다. 교체가 완료되면 출력을 재개하세요.'
-  The print is still stuck to the bed: '출력물이 아직 베드에 붙어 있습니다'
+  The print is uneven, so treat these numbers as rough.: '출력물이 고르지 않으므로 이 수치는 대략적인 값입니다.'
   The print is waiting for the chamber to reach {}, but the heater is not heating.: '출력이 챔버 온도 {} 도달을 기다리고 있지만 히터가 가열되지 않고 있습니다.'
   The print is waiting for the chamber, but the heater is not heating.: '출력이 챔버 예열을 기다리고 있지만 히터가 가열되지 않고 있습니다.'
   The print may have failed: '출력이 실패했을 수 있습니다'
   The print moved to {} but did not resume. Check {}, then press Resume.: '출력이 {0}(으)로 전환되었으나 재개되지 않았습니다. {1}을(를) 확인한 후 재개를 누르세요.'
   The print settings sent with the file could not be applied.: '파일과 함께 전송된 출력 설정을 적용할 수 없습니다.'
+  'The print was not started: another screen opened first': '다른 화면이 먼저 열려 출력을 시작하지 않았습니다'
   The print-start macro applies each material's saved tuner result, else the config's: '출력 시작 매크로는 각 재질에 저장된 튜닝 결과를 적용하며, 없을 경우 구성 파일의 기본값을 사용합니다'
   The printable size in millimeters (X × Y × Z), from the axis limits in the printer's Klipper config.: '프린터의 Klipper 구성 축 한계에서 가져온 출력 가능 크기(X × Y × Z, mm 단위)입니다.'
   The printer applied this value and keeps it for this tool.: '프린터에 이 값이 적용되었으며 이 툴에 유지됩니다.'
@@ -5910,6 +6229,7 @@ translations:
   The printer can measure each tool's offset automatically. Run it on the tool offset calibration screen.: '프린터가 각 툴의 오프셋을 자동으로 측정할 수 있습니다. 툴 오프셋 보정 화면에서 실행하세요.'
   The printer can measure pressure advance on its own. Run it on the PA calibration screen.: '프린터가 프레셔 어드밴스를 자동으로 측정할 수 있습니다. PA 보정 화면에서 실행하세요.'
   The printer can pause at a chosen layer, for a filament swap or an insert. Set the layer from the print preview.: '필라멘트 교체나 부품 삽입을 위해 지정한 레이어에서 일시정지할 수 있습니다. 출력 미리보기에서 레이어를 설정하세요.'
+  The printer can't tell where the top of the print is, so the print can't be resumed.: "프린터가 출력물의 윗면 위치를 알 수 없어 출력을 재개할 수 없습니다."
   The printer changed while you were deciding. Try again.: '선택하는 동안 프린터 상태가 변경되었습니다. 다시 시도하세요.'
   The printer changed.: "프린터가 변경되었습니다."
   The printer config has no section for this toolhead: '프린터 구성에 이 툴헤드에 대한 섹션이 없습니다'
@@ -5919,22 +6239,30 @@ translations:
   The printer could not work out where to resume.: '프린터가 재개할 위치를 계산하지 못했습니다.'
   The printer did not change its bed check: '프린터의 베드 점검 설정이 변경되지 않았습니다'
   'The printer did not change its bed check: {}': '프린터의 베드 점검 설정이 변경되지 않았습니다: {}'
+  The printer did not change its detection level: "프린터의 감지 수준이 변경되지 않았습니다"
+  'The printer did not change its detection level: {}': "프린터의 감지 수준이 변경되지 않았습니다: {}"
   The printer did not confirm the calibration.: '프린터에서 보정 완료가 확인되지 않았습니다.'
   The printer did not confirm the change, so it may or may not be saved. Check the setting before saving again.: "프린터가 변경을 확인하지 않아 저장되었을 수도 있습니다. 다시 저장하기 전에 설정을 확인하세요."
   'The printer did not confirm the print started ({}). It may still start: check the printer before starting it again.': '프린터에서 출력 시작이 확인되지 않았습니다 ({}). 아직 시작 중일 수 있으니 다시 실행하기 전에 프린터 상태를 확인하세요.'
   The printer did not finish the calibration.: '프린터가 보정을 완료하지 못했습니다.'
+  The printer did not reach its temperature in time.: "프린터가 제시간에 온도에 도달하지 못했습니다."
+  The printer did not reply. Check that Klipper is running.: '프린터가 응답하지 않았습니다. Klipper가 실행 중인지 확인하세요.'
   The printer did not report its toolhead limits.: '프린터에서 툴헤드 한계 범위가 보고되지 않았습니다.'
   The printer did not reset the filter: '프린터에서 필터 카운터가 초기화되지 않았습니다'
   The printer did not say whether it is printing. Try again.: '프린터에서 출력 상태 응답이 없습니다. 다시 시도하세요.'
+  The printer did not start the print.: '프린터가 출력을 시작하지 않았습니다.'
   The printer did not start the tower.: '프린터가 테스트 타워 출력을 시작하지 못했습니다.'
   The printer doesn't know this material, so Endless Spool can't pair it.: '프린터가 이 재질을 인식하지 못해 무한 스풀로 연결할 수 없습니다.'
   The printer extrudes in a corner and repeats until the readings agree. You do not judge anything by eye.: '프린터가 모서리에서 압출하며 측정값이 일치할 때까지 자동으로 반복합니다. 육안으로 판별할 필요가 없습니다.'
+  The printer extrudes slowly, then you measure again: '프린터가 천천히 압출한 뒤 다시 측정합니다'
   The printer finishes this measurement on its own.: '프린터가 이 측정을 자동으로 완료합니다.'
   The printer halted this print and cannot resume it. Restart from the beginning?: '프린터가 이 출력을 중단했으며 재개할 수 없습니다. 처음부터 다시 시작할까요?'
   The printer has not answered the cancel yet. It stops once its start sequence finishes.: '프린터가 취소 요청에 아직 응답하지 않았습니다. 시작 시퀀스가 끝나면 중지됩니다.'
   The printer has not confirmed the change. Use the emergency stop if the nozzle is too low.: '프린터에서 변경 사항이 아직 확인되지 않았습니다. 노즐이 너무 낮으면 비상 정지를 사용하세요.'
+  The printer has not read the CFS yet. Try again in a few seconds.: '프린터가 아직 CFS를 읽지 않았습니다. 몇 초 후 다시 시도하세요.'
   The printer has not reported its Z offset yet, so the coach cannot tell where to start. Try again once it is connected.: '프린터에서 Z 오프셋이 아직 보고되지 않아 코치가 시작 지점을 계산할 수 없습니다. 연결된 후 다시 시도하세요.'
   The printer has not reported its axis limits yet.: '프린터에서 축 한계 범위가 아직 보고되지 않았습니다.'
+  The printer has not reported its bed size yet. Try again in a moment.: '프린터가 아직 베드 크기를 보고하지 않았습니다. 잠시 후 다시 시도하세요.'
   The printer has not reported its maximum velocity yet.: '프린터에서 최대 속도가 아직 보고되지 않았습니다.'
   The printer has not reported whether Auto-Replenish is on: '프린터에서 자동 보충(Auto-Replenish) 활성화 여부가 보고되지 않았습니다'
   The printer has not restarted yet.: '프린터가 아직 재시작되지 않았습니다.'
@@ -5944,13 +6272,12 @@ translations:
   : '프린터가 X축 및 Y축 원점 복귀 후 툴헤드를 베드 중앙으로 이동해 텐셔너로 각 벨트 장력을 조절합니다. 완료 후 모터 잠금이 해제되므로 프린터를 움직이기 전에 원점 복귀를 실행하세요. 먼저 베드를 비우세요.'
   The printer homes and sweeps the cutter (about 1 minute). Keep the filament path clear.: '프린터가 원점 복귀 후 커터를 이동해 보정합니다(약 1분 소요). 필라멘트 경로를 비워 두세요.'
   The printer homes if needed, then finds the cutter's position. Keep the filament path clear.: '필요 시 원점 복귀 후 커터 위치를 찾습니다. 필라멘트 경로를 비워 두세요.'
-  ? The printer homes, then moves the plate as far from the nozzle as it goes. Some spools are not heat-resistant enough and can deform. Nothing moves from this screen until you confirm the spools are off the bed; Mainsail, macros and prints sent from a slicer are not blocked.
-  : '프린터가 원점 복귀 후 플레이트를 노즐에서 가장 먼 위치로 내립니다. 일부 스풀은 내열성이 약해 변형될 수 있습니다. 베드에서 스풀을 내렸음을 확인할 때까지 이 화면에서는 모터가 움직이지 않지만 Mainsail, 매크로 및 슬라이서에서 전송된 출력은 차단되지 않습니다.'
   The printer homes, then probes each screw position.: '프린터가 원점 복귀 후 각 나사 위치를 프로빙합니다.'
   The printer is already resuming the print: '프린터가 이미 출력을 재개하는 중입니다'
   The printer is back: '프린터가 다시 연결되었습니다'
   The printer is back. Continue with the offset stage.: '프린터가 다시 연결되었습니다. 오프셋 보정 단계를 계속 진행하세요.'
   The printer is busy. Run the check when no print or other motion is in progress.: '프린터가 사용 중입니다. 출력이나 다른 움직임이 없을 때 점검을 실행하세요.'
+  The printer is busy. Try again when it has stopped.: "프린터가 사용 중입니다. 멈춘 후 다시 시도하세요."
   The printer is finishing a step's command. Save once it is done.: '프린터가 현재 단계의 명령을 마무리하는 중입니다. 완료되면 저장하세요.'
   The printer is not connected.: '프린터가 연결되지 않았습니다.'
   The printer is not homed. Continuing will home all axes, moving the toolhead. Make sure the bed is clear.: '프린터가 원점 복귀되지 않았습니다. 계속하면 모든 축이 원점 복귀하며 툴헤드가 움직입니다. 베드가 비어 있는지 확인하세요.'
@@ -5980,11 +6307,13 @@ translations:
   The printer moves the toolhead and measures its motors. Clear the bed first.: '프린터가 툴헤드를 이동하며 모터를 측정합니다. 먼저 베드를 비우세요.'
   The printer needs homing first: '먼저 프린터 원점 복귀가 필요합니다'
   The printer no longer has a print to resume.: '프린터에 재개할 출력 작업이 더 이상 없습니다.'
-  The printer reads the file up to the last saved position. A large file can take a minute.: '프린터가 마지막 저장 위치까지 파일을 읽는 중입니다. 큰 파일은 약 1분 정도 소요될 수 있습니다.'
   The printer records lane {} in the toolhead, not this one: '프린터에는 이 레인이 아닌 레인 {}이(가) 툴헤드에 로드된 것으로 기록되어 있습니다'
   'The printer refused that port: check the port (Moonraker is usually 7125).': '프린터가 해당 포트를 거부했습니다: 포트 번호를 확인하세요 (Moonraker 기본값은 7125).'
   The printer refused the command that puts its speed limits back. Restart Klipper before printing.: '프린터가 속도 제한을 복원하는 명령을 거부했습니다. 출력 전에 Klipper를 재시작하세요.'
+  The printer refused to extrude.: '프린터가 압출을 거부했습니다.'
   The printer rejected the filament configuration. The print was not started.: '프린터가 필라멘트 구성을 거부하여 출력이 시작되지 않았습니다.'
+  The printer replied without CFS status. Check that Klipper is running.: '프린터가 CFS 상태 없이 응답했습니다. Klipper가 실행 중인지 확인하세요.'
+  The printer reported an error and stopped the resume.: "프린터가 오류를 보고하고 재개를 중단했습니다."
   The printer reported an error.: '프린터에서 오류가 보고되었습니다.'
   The printer reports measured fan speeds. HelixScreen shows them on the Fans screen.: '프린터가 측정된 팬 회전 속도를 보고하며 팬 화면에서 확인할 수 있습니다.'
   The printer reports no lane record, so only clearing the extruder can unload it.: '프린터에 레인 기록이 없어 익스트루더 비우기 방식으로만 언로드할 수 있습니다.'
@@ -6008,13 +6337,24 @@ translations:
   The printer's computer fell behind: '프린터 컴퓨터 처리가 지연되었습니다'
   The printer's config could not be read, so nothing was changed.: "프린터 설정을 읽지 못해 아무것도 변경되지 않았습니다."
   The printer's firmware chooses where to switch on runout: '소진 시 전환할 슬롯은 프린터 펌웨어에서 자동으로 결정합니다'
+  The readings contradict each other. Measure the four inside spots again.: '측정값이 서로 모순됩니다. 내측 네 곳을 다시 측정하세요.'
+  The readings contradict each other. Measure the four outside spots again.: '측정값이 서로 모순됩니다. 외측 네 곳을 다시 측정하세요.'
+  The readings typed so far are dropped.: '지금까지 입력한 측정값은 삭제됩니다.'
   ? The remaining steps will not run. The printer finishes the command it is running first, and its heaters stay on until then.
   : '나머지 단계는 실행되지 않습니다. 프린터가 현재 실행 중인 명령을 먼저 완료하며 그때까지 히터 전원이 유지됩니다.'
   The requested position is outside the printer's bounds: '요청한 위치가 프린터 이동 범위를 벗어납니다'
   The rest of the strips print at the start height.: '나머지 스트립은 시작 높이에서 출력됩니다.'
   'The result is gone: Klipper restarted before it was saved. Run the calibration again.': '결과가 사라졌습니다: 저장되기 전에 Klipper가 재시작되었습니다. 보정을 다시 실행하세요.'
+  'Not saved: Eddy NG cannot read this result, and Klipper would not start with it. Restart Klipper to drop it.': '저장하지 않음: Eddy NG는 이 결과를 읽을 수 없으며, 저장하면 Klipper가 시작되지 않습니다. 버리려면 Klipper를 재시작하세요.'
   The results say why.: '결과 화면에 사유가 표시됩니다.'
   The right RFID reader in this CFS unit may need service: '이 CFS 유닛의 오른쪽 RFID 리더기 점검이 필요할 수 있습니다'
+  The ring is made for 1.75 mm filament.: '이 링은 1.75 mm 필라멘트용입니다.'
+  The ring needs filament in the toolhead. Load it first.: '링을 출력하려면 툴헤드에 필라멘트가 있어야 합니다. 먼저 로드하세요.'
+  The ring print failed.: '링 출력에 실패했습니다.'
+  The ring print was canceled.: '링 출력이 취소되었습니다.'
+  The ring prints with 0.4 and 0.6 mm nozzles only.: '링은 0.4 및 0.6 mm 노즐로만 출력합니다.'
+  The ring turns skew correction off. If yours loads only when Klipper starts, restart Klipper afterward.: '링 출력 시 틀어짐 보정이 꺼집니다. 보정이 Klipper 시작 시에만 로드된다면 출력 후 Klipper를 재시작하세요.'
+  The ring was not printed: '링이 출력되지 않았습니다'
   The running step stops at once and the printer restarts, which also drops the results of the steps that finished.: '실행 중인 단계가 즉시 중지되고 프린터가 재시작되며, 완료된 단계의 결과도 모두 초기화됩니다.'
   The running step stops at once and the printer restarts.: '실행 중인 단계가 즉시 중지되고 프린터가 재시작됩니다.'
   The running step stops. The steps that finished keep their results.: '실행 중인 단계가 중지됩니다. 이미 완료된 단계의 결과는 유지됩니다.'
@@ -6037,8 +6377,17 @@ translations:
   "The spool was added, but the lane didn't take it: {}.": '스풀은 추가되었지만 레인에 적용되지 않았습니다: {}.'
   The spool's record was saved, but a different spool is here now.: '스풀 기록은 저장되었지만 지금은 다른 스풀이 있습니다.'
   "The spool's record was saved, but not the lane: {}.": '스풀 기록은 저장되었지만 레인은 저장되지 않았습니다: {}.'
+  The start macro already calls the helper. Nothing was changed.: "시작 매크로가 이미 도우미를 호출합니다. 아무것도 변경하지 않았습니다."
+  The start macro has no spot HelixScreen can be sure of.: "시작 매크로에 HelixScreen이 확신할 수 있는 위치가 없습니다."
+  The start macro is defined outside the config folder.: "시작 매크로가 설정 폴더 밖에 정의되어 있습니다."
   The step didn't finish: '단계가 완료되지 않았습니다'
   The subnet mask is not valid. Use a form such as 255.255.255.0 or 24.: '서브넷 마스크가 올바르지 않습니다. 255.255.255.0 또는 24 형식으로 입력하세요.'
+  ? 'The tag on {} belongs to Spoolman spool #{}. Move it to spool #{}? If not, the printer goes back to the old spool the next time it reads the tag.'
+  : '{}의 태그는 Spoolman 스풀 #{}의 것입니다. 스풀 #{}(으)로 옮길까요? 옮기지 않으면 다음에 태그를 읽을 때 이전 스풀로 돌아갑니다.'
+  'The tag on {} belongs to spool #{}. Move it to spool #{}?': '{}의 태그는 스풀 #{}의 것입니다. 스풀 #{}(으)로 옮길까요?'
+  The tag reader sets pressure advance on this printer, so a value saved to the spool would not be used.: '이 프린터에서는 태그 리더가 프레셔 어드밴스를 설정하므로 스풀에 저장한 값은 사용되지 않습니다.'
+  'The tag was not moved: the spool or the tag changed': '태그를 옮기지 못했습니다: 스풀 또는 태그가 변경되었습니다'
+  'The tag was not remembered: the spool changed': '태그를 저장하지 못했습니다: 스풀이 변경되었습니다'
   The temperature was changed elsewhere.: '다른 곳에서 온도가 변경되었습니다.'
   The tensioners pull each belt to its target: '텐셔너가 각 벨트를 목표 장력까지 당깁니다'
   The test tower is not in the printer's config yet.: '테스트 타워가 아직 프린터 구성에 설정되어 있지 않습니다.'
@@ -6094,6 +6443,7 @@ translations:
   The unload finishes on its own, but the plate will not move.: '언로드는 자동으로 완료되지만 플레이트는 이동하지 않습니다.'
   The update ended, but the printer still offers it. Check the printer before using it.: '업데이트가 종료되었으나 프린터에 여전히 동일한 업데이트가 표시됩니다. 사용하기 전에 프린터 상태를 확인하세요.'
   The update failed: '업데이트 실패'
+  The updater couldn't download or verify the release. Try again later.: '업데이터가 릴리스를 다운로드하거나 확인하지 못했습니다. 나중에 다시 시도하세요.'
   The updater couldn't join WiFi. Try again when it's back.: '업데이터가 WiFi에 연결하지 못했습니다. WiFi가 돌아오면 다시 시도하세요.'
   The updater stopped. Try the update again.: '업데이터가 중지되었습니다. 업데이트를 다시 시도하세요.'
   The weight was saved on the lane, but not in the spool registry.: '무게가 레인에는 저장되었지만 스풀 레지스트리에는 저장되지 않았습니다.'
@@ -6118,11 +6468,14 @@ translations:
   ? There is not enough free memory to run this test. Klipper's analysis would run out of memory and leave the printer stuck until it is power-cycled.
   : '이 테스트를 실행하기에 여유 메모리가 부족합니다. Klipper 분석 중 메모리가 부족해져 전원을 껐다 켜기 전까지 프린터가 멈출 수 있습니다.'
   Thermocouple reader fault: '열전대 리더 오류'
+  These differ by more than 0.10 mm. Take one more.: '차이가 0.10 mm를 초과합니다. 한 번 더 측정하세요.'
   These readings aren't repeatable, so tuning can't be steered. Check the mechanics first.: '측정값이 일정하게 반복되지 않아 튜닝 방향을 잡을 수 없습니다. 먼저 기구부를 점검하세요.'
   'These tools have a different filament grade loaded:': '다음 툴에 다른 등급의 필라멘트가 로드되어 있습니다:'
   'These tools have incompatible materials loaded:': '다음 툴에 호환되지 않는 재질이 로드되어 있습니다:'
   'These tools have no filament loaded:': '다음 툴에 로드된 필라멘트가 없습니다:'
   'These tools have no matching filament loaded:': '다음 툴에 일치하는 필라멘트가 로드되어 있지 않습니다:'
+  These would explain the result. Saving restarts Klipper.: '결과와 맞는 익스트루더입니다. 저장하면 Klipper가 재시작됩니다.'
+  Third: '세 번째'
   This .3mf has no sliced plate to print.: '이 .3mf 파일에는 출력할 슬라이싱된 플레이트가 없습니다.'
   This .3mf has to be converted to G-code before it can be queued. Print it from here instead.: '이 .3mf 파일은 대기열에 추가하기 전에 G-code로 변환해야 합니다. 대신 여기에서 바로 출력하세요.'
   The printer's tools changed. Reopen the Tool Map.: "프린터의 툴이 변경되었습니다. 툴 맵을 다시 여세요."
@@ -6132,6 +6485,7 @@ translations:
   ? 'The probe read as triggered before it started moving: it did not retract, the nozzle is touching the bed, or its signal is inverted.'
   : '이동을 시작하기 전에 프로브가 이미 트리거된 상태로 감지되었습니다: 핀이 올라가지 않았거나, 노즐이 베드에 닿아 있거나, 신호가 반전되어 있습니다.'
   The probe was already triggered before the move started.: '이동을 시작하기 전에 프로브가 이미 트리거되어 있었습니다.'
+  The printer's firmware does not allow tuning it: "프린터 펌웨어에서 튜닝을 허용하지 않습니다"
   The printer's firmware sets this nozzle size: '프린터 펌웨어에서 이 노즐 크기를 설정합니다'
   The printer's map changed: "프린터의 맵이 변경되었습니다"
   The printer's motors are calibrated. The switch is saved on the printer.: '프린터의 모터가 보정되었습니다. 스위치는 프린터에 저장됩니다.'
@@ -6156,6 +6510,8 @@ translations:
   This calibration cannot run on this printer.: '이 프린터에서는 이 보정을 실행할 수 없습니다.'
   This calibration is not available on this printer: '이 프린터에서는 이 보정을 사용할 수 없습니다'
   This calibration uses the paper friction method to set your Z-offset.: '이 보정은 종이 마찰 방식을 사용하여 Z 오프셋을 설정합니다.'
+  "This camera sends %s video, which HelixScreen can't play, so it shows snapshots.": "이 카메라는 HelixScreen에서 재생할 수 없는 %s 영상을 보내므로 스냅샷으로 표시됩니다."
+  "This camera's video type isn't supported, so it shows snapshots.": "이 카메라의 영상 형식은 지원되지 않으므로 스냅샷으로 표시됩니다."
   This cannot be undone.: '이 작업은 되돌릴 수 없습니다.'
   This channel offers v{}, older than the installed v{}. Anything added since then will be removed.: '이 채널에서는 현재 설치된 v{1}보다 이전 버전인 v{0}을(를) 제공합니다. 해당 버전 이후 추가된 기능은 제거됩니다.'
   This check reads the accelerometer directly, so HelixScreen must run on the printer's own computer.: '이 점검은 가속도계를 직접 읽으므로 HelixScreen이 프린터 본체 컴퓨터에서 실행되어야 합니다.'
@@ -6188,6 +6544,7 @@ translations:
   ? "This file won't capture timelapse frames. Layer mode takes a frame only when the file runs this line at each layer change, and your slicer did not add it:\nTIMELAPSE_TAKE_FRAME\nHyperlapse takes frames on a timer instead."
   : "이 파일에서는 타임랩스 프레임이 캡처되지 않습니다. 레이어 모드는 레이어 변경 시마다 파일에서 아래 명령이 실행될 때만 촬영하지만 슬라이서가 이를 추가하지 않았습니다:\nTIMELAPSE_TAKE_FRAME\n대신 하이퍼랩스를 사용하면 타이머 간격으로 프레임을 촬영합니다."
   This firmware can only switch slots by loading them: '이 펌웨어는 슬롯을 로드하는 방식으로만 전환할 수 있습니다'
+  'The filament system still reports an error: {}. Print anyway?': "필라멘트 시스템이 아직 오류를 보고하고 있습니다: {}. 무시하고 출력할까요?"
   The filament system went away: '필라멘트 시스템 연결이 끊어졌습니다'
   The filament took too long to reach the feeder's sensor.: '필라멘트가 피더 센서에 도달하는 데 시간이 너무 오래 걸렸습니다.'
   The filament went into the toolhead past its feeder. Load it by hand.: '필라멘트가 피더를 지나 툴헤드 안으로 들어갔습니다. 손으로 직접 로드하세요.'
@@ -6197,6 +6554,7 @@ translations:
   ? This installs the HelixScreen helper macros on the printer and adds them to printer.cfg. A print is running, so Klipper restarts after it finishes.
   : '프린터에 HelixScreen 보조 매크로를 설치하고 printer.cfg에 추가합니다. 현재 출력이 진행 중이므로 출력 완료 후 Klipper가 재시작됩니다.'
   This installs the HelixScreen helper macros on the printer, adds them to printer.cfg, and restarts Klipper.: '프린터에 HelixScreen 보조 매크로를 설치하고 printer.cfg에 추가한 뒤 Klipper를 재시작합니다.'
+  This is a lot of skew. Square the gantry first, then measure again.: '틀어짐이 큽니다. 먼저 갠트리 직각을 맞춘 후 다시 측정하세요.'
   ? This is a shell on the machine running this screen, as the user '{}'. Commands typed here run with that user's rights and can change or break the system, including the printer's firmware.
   : '이 화면을 실행 중인 기기의 ''{}'' 사용자 권한 셸입니다. 여기에 입력하는 명령은 해당 사용자 권한으로 실행되며 프린터 펌웨어를 포함한 시스템을 변경하거나 손상시킬 수 있습니다.'
   'This is an emergency stop: the printer halts and Klipper restarts.': '비상 정지 기능입니다: 프린터가 즉시 정지하고 Klipper가 재시작됩니다.'
@@ -6205,9 +6563,11 @@ translations:
   ? This lane still shows as loaded, but its filament is out of the nozzle. Before printing, push it back through the extruder and extrude until it flows.
   : '이 레인은 여전히 로드된 상태로 표시되지만 필라멘트가 노즐에서 빠져 있습니다. 출력하기 전에 익스트루더를 통해 다시 밀어 넣고 필라멘트가 나올 때까지 압출하세요.'
   This light chip controls: '이 조명 칩의 제어 대상'
+  This looks like a {}: "{}(으)로 보입니다"
   This looks like a {}, but it is set up as a {}: '''{0}''처럼 보이지만 현재 ''{1}''(으)로 설정되어 있습니다'
   This may take up to 30 seconds: '최대 30초 정도 소요될 수 있습니다'
   Needs file analysis, which isn't running.: '파일 분석 기능이 필요하지만 현재 실행 중이 아닙니다.'
+  This network allows only WPA3, which this screen may not support. Try a network that allows WPA2.: 이 네트워크는 WPA3만 허용하며, 이 화면은 WPA3를 지원하지 않을 수 있습니다. WPA2를 허용하는 네트워크를 사용해 보세요.
   This nozzle size can't be changed here: '이 노즐 크기는 여기에서 변경할 수 없습니다'
   This one is best: '이 항목이 가장 좋습니다'
   'This one is hands-on. Stay at the printer and watch each strip as it prints: if one goes too low, back off at once.': '이 작업은 직접 확인이 필요합니다. 프린터 곁에서 각 스트립이 출력되는 것을 지켜보고, 너무 낮게 눌리면 즉시 중단하세요.'
@@ -6220,6 +6580,8 @@ translations:
   This print does not report layers, so no layer pause can be scheduled.: '이 출력 파일은 레이어 정보를 제공하지 않으므로 레이어 일시정지를 예약할 수 없습니다.'
   This print needs about %.0fg but the spool has about %.0fg remaining. Start anyway?: '이 출력에는 약 %.0fg이 필요하지만 스풀에 약 %.0fg만 남아 있습니다. 그래도 시작할까요?'
   This print never reports layer {}.: '이 출력 파일에는 {}번 레이어 정보가 없습니다.'
+  ? This print's file could not be read, so its material is unknown. Enter {} mm for it in Settings > Printing > Z Offset by Material.
+  : "이 출력 파일을 읽을 수 없어 재질을 알 수 없습니다. 설정 > 출력 > 재질별 Z 오프셋에서 해당 재질에 {} mm를 입력하세요."
   This printer can record timelapses. Turn recording on or off in the timelapse settings.: '이 프린터는 타임랩스를 녹화할 수 있습니다. 타임랩스 설정에서 녹화를 켜거나 끄세요.'
   This printer cannot calibrate tool offsets automatically: '이 프린터는 툴 오프셋을 자동으로 보정할 수 없습니다'
   This printer cannot stream the sweep to the screen: '이 프린터는 스윕 측정 데이터를 화면으로 스트리밍할 수 없습니다'
@@ -6231,6 +6593,7 @@ translations:
   This printer has no INDX LOAD_FILAMENT macro: '이 프린터에 INDX LOAD_FILAMENT 매크로가 없습니다'
   This printer has no [save_variables] store yet. Update the helper macros to add one, then restart Klipper.: '이 프린터에 아직 [save_variables] 저장소가 없습니다. 보조 매크로를 업데이트하여 추가한 후 Klipper를 재시작하세요.'
   This printer has no automatic unload. Cut the filament at the head and pull it out by hand.: '이 프린터에는 자동 언로드 기능이 없습니다. 헤드에서 필라멘트를 절단한 후 손으로 당겨 빼내세요.'
+  This printer has no nozzle force sensor.: 이 프린터에는 노즐 힘 센서가 없습니다.
   This printer has no such toolhead: '이 프린터에 해당 툴헤드가 없습니다'
   This printer has no timelapse recording: '이 프린터에는 타임랩스 녹화 기능이 없습니다'
   This printer has no timezone, so its clock reads UTC. Pick yours.: '이 프린터에 시간대가 설정되어 있지 않아 UTC 기준으로 표시됩니다. 현지 시간대를 선택하세요.'
@@ -6238,9 +6601,12 @@ translations:
   'This printer keeps the Z offset on its own: nothing to save.': '이 프린터는 Z 오프셋을 자체적으로 유지하므로 별도로 저장할 항목이 없습니다.'
   ? This printer looks like a {} ({}% confidence), but it is set up as a {}. A wrong type applies incorrect pre-print options and presets.
   : '이 프린터는 {0} 모델로 보이지만(신뢰도 {1}%), 현재 {2}(으)로 설정되어 있습니다. 모델이 다르면 잘못된 출력 전 옵션과 프리셋이 적용됩니다.'
+  This printer looks like a {} ({}% confidence). Choosing the model turns on its pre-print options and presets.: "이 프린터는 {} 모델로 보입니다(신뢰도 {}%). 모델을 선택하면 해당 모델의 출력 전 옵션과 프리셋이 켜집니다."
   ? This printer runs a nonlinear pressure advance model, and a classic K tower would overwrite part of it. Use the Nonlinear tuner.
   : '이 프린터는 비선형 프레셔 어드밴스 모델을 사용하므로 일반 K 타워를 실행하면 설정 일부가 덮어씌워집니다. 비선형 튜너를 사용하세요.'
   "This printer's INDX macros are missing: {}": '이 프린터의 INDX 매크로가 누락되었습니다: {}'
+  This printer's Klipper build can't resume a print safely.: "이 프린터의 Klipper 버전은 출력을 안전하게 재개할 수 없습니다."
+  This printer's Klipper build can't start a file partway through, so the print can't be resumed.: "이 프린터의 Klipper 버전은 파일을 중간부터 시작할 수 없어 출력을 재개할 수 없습니다."
   This printer's Moonraker rejected its API key. Check the key in Settings > Connection.: '이 프린터의 Moonraker가 API 키를 거부했습니다. 설정 > 연결에서 키를 확인하세요.'
   This printer's Moonraker requires a login. Add its API key in Settings > Connection.: '이 프린터의 Moonraker는 로그인이 필요합니다. 설정 > 연결에서 API 키를 추가하세요.'
   This printer's Z limits leave no room for the test strips.: '이 프린터의 Z축 이동 한계 내에 테스트 스트립을 출력할 공간이 부족합니다.'
@@ -6248,7 +6614,7 @@ translations:
   This printer's firmware has its own power-loss recovery.: '이 프린터의 펌웨어에는 자체 정전 복구 기능이 포함되어 있습니다.'
   This printer's firmware keeps Moonraker read-only, so the HelixPrint plugin cannot be installed on it.: '이 프린터의 펌웨어가 Moonraker를 읽기 전용으로 유지하므로 HelixPrint 플러그인을 설치할 수 없습니다.'
   This printer's firmware offers updates by itself when one is available.: '이 프린터의 펌웨어는 새 업데이트가 있을 때 자체적으로 업데이트를 제공합니다.'
-  This printer's gantry drops when the power is cut, so a print can't be resumed.: '전원이 차단되면 갠트리가 아래로 처지는 구조이므로 출력을 재개할 수 없습니다.'
+  Cutting the power can tilt this printer's bed or gantry, so a print can't be resumed.: "전원이 차단되면 이 프린터의 베드나 갠트리가 기울어질 수 있으므로 출력을 재개할 수 없습니다."
   This printer's homing override homes Z along with X and Y, so a print can't be resumed.: '이 프린터의 homing_override가 X, Y축과 함께 Z축도 원점 복귀하므로 출력을 재개할 수 없습니다.'
   This printer's homing override sets the Z position when it homes X and Y, so a print can't be resumed.: '이 프린터의 homing_override가 X, Y축 원점 복귀 시 Z 위치를 재설정하므로 출력을 재개할 수 없습니다.'
   This printer's homing override runs commands that may move Z, so a print can't be resumed.: '이 프린터의 homing_override가 Z축을 이동시킬 수 있는 명령을 실행하므로 출력을 재개할 수 없습니다.'
@@ -6271,8 +6637,12 @@ translations:
   This screen can't play videos: '이 화면에서는 동영상을 재생할 수 없습니다'
   This screen can't play videos. Scan the code with your phone to watch the timelapse.: '이 화면에서는 동영상을 재생할 수 없습니다. 휴대폰으로 QR 코드를 스캔해 타임랩스를 시청하세요.'
   This screen goes on once the printer is back.: '프린터가 다시 연결되면 이 화면이 계속 진행됩니다.'
+  This screen uses 2.4 GHz only. If your router steers devices to 5 GHz, turn that off or use a 2.4 GHz network.: 이 화면은 2.4 GHz만 사용합니다. 공유기가 기기를 5 GHz로 유도한다면 해당 기능을 끄거나 2.4 GHz 네트워크를 사용하세요.
   This sets the nozzle size in the printer config.: '프린터 구성에 노즐 크기를 설정합니다.'
+  This skew is saved. Prints run with it.: '이 틀어짐은 저장되었습니다. 출력에 적용됩니다.'
+  This skew is too large to be real. Measure the ring again.: '실제로 있을 수 없을 만큼 큰 틀어짐입니다. 링을 다시 측정하세요.'
   This slot feeds no tool: '이 슬롯은 어떤 툴에도 연결되어 있지 않습니다'
+  This spool is no longer here. Discard, put it back, then edit it.: '이 스풀은 더 이상 여기에 없습니다. 버리고 다시 넣은 뒤 편집하세요.'
   This spool ran out, so the CFS cannot pull the leftover filament back.: '이 스풀이 소진되어 CFS가 남은 필라멘트를 뒤로 되감을 수 없습니다.'
   This spool's details haven't loaded from Spoolman yet. Try Save again.: 'Spoolman에서 이 스풀의 세부 정보를 아직 불러오지 못했습니다. 다시 저장을 시도하세요.'
   This spool's details haven't loaded from Spoolman yet. Try again.: '이 스풀의 세부 정보를 아직 Spoolman에서 불러오지 못했습니다. 다시 시도하세요.'
@@ -6314,6 +6684,9 @@ translations:
   : '이 {0} 장치에는 {1}이(가) 장착된 것으로 보이지만(신뢰도 {2}%), 현재 {3}(으)로 설정되어 있습니다. 프로필이 다르면 잘못된 출력 전 옵션과 프리셋이 적용됩니다.'
   Thorough: '정밀'
   Thread: '스레드'
+  Three dots do not match the others. Check there for a string or a blob, then measure them again, outside and inside.: '점 3개의 값이 다른 곳과 맞지 않습니다. 그 부분에 실 같은 잔여물이나 덩어리가 있는지 확인한 후 외측과 내측을 다시 측정하세요.'
+  Three dots, inside: '점 3개, 내측'
+  Three dots, outside: '점 3개, 외측'
   Three towers, one value each: '타워 3개, 각 타워당 1개 값 측정'
   Thumbnail Only: '썸네일만 표시'
   'Thumbnail: ': '썸네일: '
@@ -6442,24 +6815,24 @@ translations:
   Tools: '툴'
   Tools Used: '사용된 툴'
   'Tools: ': '툴: '
+  'Tools: {}': '툴: {}'
   Top Cover: '상단 커버'
   Total: '합계'
   Total Prints: '총 출력 수'
   'Total print time: {} h': '총 출력 시간: {}시간'
+  Touch: '터치'
   Touch & Input: '터치 및 입력'
   Touch Cal: '터치 보정'
   Touch Calibration: '터치 보정'
   Touch anywhere to test calibration: '보정을 테스트하려면 화면 아무 곳이나 터치하세요'
   Touch anywhere to verify accuracy: '정확도를 확인하려면 화면 아무 곳이나 터치하세요'
   Touch input did not track the new calibration. Your previous settings were kept.: '터치 입력이 새 보정 값을 정상 추적하지 못해 이전 설정이 유지되었습니다.'
-  Touch screen to wake from sleep: '절전 모드를 해제하려면 화면을 터치하세요'
   Touch the target (point %1$d of 3) — touch %2$d of %3$d: '과녁을 터치하세요 (지점 %1$d/3) — 터치 %2$d/%3$d'
   TouchCalibration: 'TouchCalibration'
   Towers print at max_accel, {:.0f} mm/s². Set it to the highest you print with.: Towers print at max_accel, {:.0f} mm/s². Set it to the highest you print with.
   Towers print at max_accel. Set it to the highest you print with.: '타워는 max_accel 속도로 출력됩니다. 실제 출력에 사용하는 최고 가속도로 설정하세요.'
   Trace: '추적선'
   Trigger: '트리거'
-  Track this spool's weight there: '해당 위치에서 이 스풀의 무게 추적'
   Trailing: '잔상 효과'
   Translucent: '반투명'
   'Tried ports {} and {}.': '{} 및 {} 포트를 시도했습니다.'
@@ -6510,7 +6883,8 @@ translations:
   Turn off flow calibration for this print, or use a larger nozzle.: '이 출력에서 유량 보정을 끄거나 더 큰 노즐을 사용하세요.'
   Turn off if the toolhead cannot lap the bed safely. Settle the belts yourself first, for example with motors-sync.: '툴헤드가 베드를 안전하게 왕복할 수 없으면 끄세요. 먼저 motors-sync 등으로 벨트를 직접 안정화하세요.'
   Turn off when idle: '유휴 시 끄기'
-  Turn on the lights your light buttons control: '조명 버튼으로 제어할 조명을 켭니다'
+  Turn on the lights your light buttons control. Off leaves them as they are.: '조명 버튼으로 제어할 조명을 켭니다. 끄면 현재 상태를 그대로 둡니다.'
+  Turn the caliper over. Drop each small jaw into its slot, and rest the beam flat on the two low bars.: '캘리퍼스를 뒤집으세요. 작은 조를 각각 홈에 넣고, 본체를 낮은 막대 두 개 위에 평평하게 올리세요.'
   Turn the chamber light off after the screen sleeps and back on at wake. Idle printer only.: '화면이 절전 모드로 전환되면 챔버 조명을 끄고 깨어날 때 다시 켭니다. 유휴 상태에서만 작동합니다.'
   Turn the extruder heater off after a load or unload finishes: '로드 또는 언로드 완료 후 익스트루더 히터 끄기'
   Turn the nozzle heater off first: '먼저 노즐 히터를 끄세요'
@@ -6523,10 +6897,14 @@ translations:
   Two Tools on One Toolhead: '하나의 툴헤드에 두 개의 툴 장착'
   Two belt paths: '두 개의 벨트 경로'
   Two configuration sections define the same command.: '두 구성 섹션에 동일한 명령이 정의되어 있습니다.'
+  Two dots do not match the others. Check there for a string or a blob, then measure them again, outside and inside.: '점 2개의 값이 다른 곳과 맞지 않습니다. 그 부분에 실 같은 잔여물이나 덩어리가 있는지 확인한 후 외측과 내측을 다시 측정하세요.'
+  Two dots, inside: '점 2개, 내측'
+  Two dots, outside: '점 2개, 외측'
   Two features use the same pin, or a pin is written in a form Klipper does not accept. Klipper's message names the pin.: '두 기능이 동일한 핀을 사용하거나 Klipper에서 허용하지 않는 형식으로 핀이 지정되었습니다. Klipper 메시지에 해당 핀 이름이 표시됩니다.'
   Type: '유형'
   Type to preview input field...: '입력 필드를 미리 보려면 텍스트를 입력하세요...'
   'Type:': '유형:'
+  Typeface of labels and details: '라벨과 세부 정보의 폰트'
   Typical for a {} extruder ({:.2f}-{:.2f}).: Typical for a {} extruder ({:.2f}-{:.2f}).
   UI Scale: 'UI 배율'
   UI Sounds: 'UI 사운드'
@@ -6589,6 +6967,7 @@ translations:
   Unload the filament first. The printer is power cycled halfway through.: '먼저 필라멘트를 언로드하세요. 진행 도중 프린터 전원이 껐다 켜집니다.'
   Unload the filament from the toolhead by hand, then reconnect the Box or restart.: '손으로 툴헤드에서 필라멘트를 언로드한 후 박스를 다시 연결하거나 재시작하세요.'
   Unload the head, or pull the leftover filament out of its feed tube, then load the head again.: '헤드를 언로드하거나 공급 튜브에서 남은 필라멘트를 빼낸 후 헤드를 다시 로드하세요.'
+  Unload the lane first. This needs a loose piece of filament fed by hand.: '먼저 레인을 언로드하세요. 손으로 넣는 필라멘트 조각이 필요합니다.'
   Unload the toolhead by hand, then load again.: '손으로 툴헤드를 언로드한 후 다시 로드하세요.'
   Unload the toolhead first: '먼저 툴헤드를 언로드하세요'
   Unload the toolhead first, then eject the slot.: '먼저 툴헤드를 언로드한 후 슬롯을 배출하세요.'
@@ -6658,6 +7037,11 @@ translations:
   Updating {}: '{} 업데이트 중'
   Upgrade to AFC 1.2.0 or newer for multi-color spools. It also adds filament names, which otherwise need Spoolman.: '멀티 컬러 스풀을 사용하려면 AFC 1.2.0 이상으로 업그레이드하세요. Spoolman 없이 사용할 수 있는 필라멘트 이름 기능도 추가됩니다.'
   Upload: '업로드'
+  'A debug bundle is already being sent.': '디버그 번들을 이미 보내는 중입니다.'
+  'Wait {} seconds before sending another debug bundle.': '다음 디버그 번들을 보내려면 {}초 기다리세요.'
+  'Your screen froze': '화면이 멈췄습니다'
+  'Send a debug bundle to help find out why?': '원인을 찾을 수 있도록 디버그 번들을 보낼까요?'
+  'Send': '보내기'
   Upload Debug Bundle: '디버그 번들 업로드'
   Upload Failed: '업로드 실패'
   Upload files from the slicer or app, and remove the command from the file.: '슬라이서나 앱에서 파일을 다시 업로드하고 파일에서 해당 명령을 제거하세요.'
@@ -6666,6 +7050,7 @@ translations:
   Upload the file again.: '파일을 다시 업로드하세요.'
   Upload the file again. If it happens again, the storage may be failing.: '파일을 다시 업로드하세요. 문제가 반복되면 저장 장치 결함일 수 있습니다.'
   Upload unavailable in this build: '이 빌드에서는 업로드 기능을 사용할 수 없습니다'
+  Uploading...: '업로드 중...'
   Upper belt: '상단 벨트'
   Uptime: '가동 시간'
   Use: '사용'
@@ -6680,13 +7065,13 @@ translations:
   Use Settings Instead: '대신 설정 사용'
   Use This Height: '이 높이 사용'
   Use Unload before Eject: '배출 전 언로드 사용'
+  Use an existing spool?: "기존 스풀을 사용할까요?"
   Use as bypass: '바이패스로 사용'
-  Use existing: '기존 항목 사용'
-  Use existing filament?: '기존 필라멘트를 사용할까요?'
   Use first HID scanner found: '처음 감지된 HID 스캐너 사용'
   Use for Next Load: '다음 로드에 사용'
   Use printer type to select image: '프린터 유형에 따라 이미지 자동 선택'
   Use Scan: '스캔 사용'
+  Use the default: '기본값 사용'
   Use the home layout set on the printer's own screen: '프린터 자체 화면에 설정된 홈 레이아웃 사용'
   User intervention required: '사용자 조치 필요'
   Uses tool T{}, and this printer's last tool is T{}.: '이 파일은 T{0} 툴을 사용하지만, 현재 프린터의 마지막 툴 번호는 T{1}입니다.'
@@ -6736,7 +7121,6 @@ translations:
   Volume {}%: '볼륨 {}%'
   Voron Black and Red: 'Voron 블랙 & 레드'
   WAITING: '대기 중'
-  WEIGHT SYNC: '무게 동기화'
   WIDTH SENSORS: '직경(폭) 센서'
   WLED Preset: 'WLED 프리셋'
   WPA/WPA2: 'WPA/WPA2'
@@ -6774,6 +7158,7 @@ translations:
   Waiting to read the printer's configuration from Klipper.: 'Klipper에서 프린터 구성을 읽어오는 중입니다.'
   Walk away, about {} min: '자리를 비우셔도 됩니다 (약 {}분 소요)'
   Wall Speed Shakes This Printer: '외벽 속도로 인해 프린터 진동 발생'
+  Wall offset: '벽 오프셋'
   Warm: '따뜻함'
   Warm Bed: '베드 예열'
   Warm the bed first: '먼저 베드를 예열하세요'
@@ -6785,6 +7170,7 @@ translations:
   Warnings & errors: '경고 및 오류'
   Watch: '관찰'
   Watch and control this screen from a browser: '브라우저에서 이 화면 보기 및 제어'
+  Watch it on the print status screen. This screen comes back when it ends.: '출력 상태 화면에서 확인하세요. 끝나면 이 화면으로 돌아옵니다.'
   Watch on Your Phone: '휴대폰에서 보기'
   Watch the camera during a print for failed prints: '출력 중 카메라로 출력 실패 여부 감시'
   Watch which motor turns: '어느 모터가 회전하는지 확인하세요'
@@ -6803,6 +7189,7 @@ translations:
   What happens next: '다음 진행 단계'
   What happens when a print ends: '출력이 끝날 때 실행할 동작'
   What it does: '기능 설명'
+  What shows behind the cards: '카드 뒤에 표시되는 내용'
   ? When a slicer uploads and starts a file that moves past this printer's travel, heats past its limits, uses a missing tool or was sliced for another nozzle size, keep the file but do not start it.
   : '슬라이서에서 업로드하고 시작한 파일이 이 프린터의 이동 범위를 벗어나거나, 온도 한계를 초과하거나, 존재하지 않는 툴을 사용하거나, 다른 노즐 크기용으로 슬라이스된 경우 파일을 보관하되 출력을 시작하지 않습니다.'
   When enabled, only the macro runs. When disabled, temperatures are set first, then the macro runs.: '활성화하면 매크로만 실행됩니다. 비활성화하면 먼저 목표 온도를 설정한 후 매크로가 실행됩니다.'
@@ -6811,6 +7198,7 @@ translations:
   When this spool runs out, the print pauses.: '이 스풀이 소진되면 출력이 일시정지됩니다.'
   Where UI sounds play: 'UI 사운드 출력 장치'
   Where sides converge: '양쪽 면이 수렴하는 위치'
+  Where this pressure advance came from: '이 압력 어드밴스의 출처'
   Where to look: '확인할 위치'
   Whether filament is loaded: '필라멘트 로드 여부'
   Which macro switches the ACE path back on: 'ACE 경로를 다시 켜는 매크로'
@@ -6818,6 +7206,7 @@ translations:
   Which macro the Close feeder button sends: '피더 닫기 버튼이 전송하는 매크로'
   Which macro the Open feeder button sends: '피더 열기 버튼이 전송하는 매크로'
   Which one is the tip?: '어떤 모양이 끝부분과 일치하나요?'
+  Which ring do you have?: '어떤 링을 가지고 있나요?'
   While reading a tag, the filament left the inlet sensor.: '태그를 읽는 동안 필라멘트가 입구 센서를 벗어났습니다.'
   While reading a tag, the filament stalled before the sensor while still at the inlet, usually from a bent or kinked tube.: '태그를 읽는 동안 입구에는 필라멘트가 있었지만 센서에 도달하기 전에 멈췄습니다. 주로 튜브가 휘었거나 꺾인 것이 원인입니다.'
   White: '화이트'
@@ -6876,7 +7265,6 @@ translations:
   X: 'X'
   X Axis: 'X축'
   X Offset: 'X 오프셋'
-  X and Y jog feedrate: 'X 및 Y 조그 이송 속도'
   X and Y must be homed before precise homing.: '정밀 원점 복귀를 실행하기 전에 X축과 Y축이 원점 복귀되어 있어야 합니다.'
   X axis: 'X축'
   X axis applied, but Y axis failed: 'X축은 적용되었으나 Y축 적용에 실패했습니다'
@@ -6929,6 +7317,7 @@ translations:
   : '프린터 펌웨어가 HelixScreen 소프트웨어를 관리하므로 HelixPrint 플러그인도 펌웨어에서 제공되어야 합니다. 이 화면에서는 설치할 수 없습니다.'
   Your printer's firmware manages its configuration, so set these values there.: '프린터 펌웨어가 구성을 관리하므로 해당 위치에서 이 값을 설정하세요.'
   Your printer's manual has the parts and lubricant for your model.: '사용 중인 모델에 맞는 부품 및 윤활유 정보는 프린터 설명서를 참조하세요.'
+  Your start macro already sets a Z offset.: "시작 매크로가 이미 Z 오프셋을 설정합니다."
   Your tool map changes have not been applied.: "툴 맵 변경 사항이 적용되지 않았습니다."
   Your usual build plate is on: '기본 빌드 플레이트가 장착됨'
   Your value holds to the top: '설정한 값이 맨 위까지 유지됩니다'
@@ -6949,13 +7338,15 @@ translations:
   Z Probe: 'Z 프로브'
   Z Range: 'Z축 범위'
   Z Tilt Adjust...: 'Z-Tilt 조정...'
+  Z adjustments saved during a print are applied when Eddy NG taps.: '출력 중 저장한 Z 조정값은 Eddy NG가 탭할 때 적용됩니다.'
   Z axis: 'Z축'
   Z can't jog below 0mm: 'Z축은 0mm 아래로 조그 이동할 수 없습니다'
   Z homed before X and Y: 'X 및 Y축보다 먼저 Z축 원점 복귀됨'
   Z homes at a safe spot over the bed, so X and Y have to be homed first.: '베드 위의 안전한 지점에서 Z축 원점 복귀를 수행하므로 X축과 Y축을 먼저 원점 복귀해야 합니다.'
   Z homing was asked for before X and Y were homed.: 'X축과 Y축이 원점 복귀되기 전에 Z축 원점 복귀가 요청되었습니다.'
   Z is at its limit ({}mm): 'Z축이 한계 위치({}mm)에 있습니다'
-  Z jog feedrate: 'Z축 조그 이송 속도'
+  Z is at the end of its travel: 'Z축이 이동 범위의 끝에 있습니다'
+  Z is not measured.: 'Z는 측정하지 않습니다.'
   Z motor: 'Z축 모터'
   Z motor calibration failed: 'Z축 모터 보정 실패'
   Z offset: 'Z 오프셋'
@@ -6963,6 +7354,7 @@ translations:
   Z offset found: 'Z 오프셋 감지됨'
   Z offset not set: 'Z 오프셋 설정되지 않음'
   Z offset now: '현재 Z 오프셋'
+  Z offset, 0.01 mm steps: 'Z 오프셋, 0.01 mm 단위'
   Z probes for bed leveling and mesh generation: '베드 수평 보정 및 메시 생성을 위한 Z 프로브'
   Z tilt: 'Z-Tilt'
   Z {:.2f} mm: Z {:.2f} mm
@@ -6995,6 +7387,8 @@ translations:
   '[{}] was found {} times in the config files printer.cfg loads, expected once': 'printer.cfg가 불러오는 구성 파일에서 [{}] 섹션이 {}번 발견되었습니다 (1번만 정의되어야 함)'
   a newer version: '새 버전'
   a temporary mesh profile '{}': '임시 메시 프로필 ''{}'''
+  about 1.5 hours: '약 1.5시간'
+  about 10 min: '약 10분'
   about 2 min: '약 2분'
   about 4 min: '약 4분'
   about 6 min with heat-up: '예열 포함 약 6분'
@@ -7020,6 +7414,7 @@ translations:
   'bed: distance unknown': '베드: 거리 알 수 없음'
   'bed: distance unknown until the paper drags': '베드: 종이에 마찰이 느껴질 때까지 거리 알 수 없음'
   buffer|Neutral: 'buffer|중립'
+  build plate off: '빌드 플레이트 제거'
   bulge: '부풀어 오름'
   busy: '사용 중'
   by: '제작:'
@@ -7067,6 +7462,7 @@ translations:
   feeder not in automatic mode: '피더가 자동 모드가 아님'
   filament sensor disabled: '필라멘트 센서 비활성화됨'
   from tag: '태그에서 가져옴'
+  full: "미사용"
   gets: '적용 결과:'
   heated bed: '히팅 베드'
   heats: '가열'
@@ -7114,10 +7510,13 @@ translations:
   mm before clog: 'mm 이동 후 막힘 판정'
   'mm:': 'mm:'
   needs: '필요:'
+  needs a caliper: '캘리퍼스 필요'
+  needs a caliper and a marker: '캘리퍼스와 마커 필요'
   needs approval: '승인 필요'
   needs you: '사용자 확인 필요'
   never: '사용 안 함'
   never sleeps: '절전 안 함'
+  no gears: '기어 없음'
   no heat: '가열 없음'
   no restart: '재시작 없음'
   no tone: '신호음 없음'
@@ -7149,6 +7548,8 @@ translations:
   previous measurement: '이전 측정값'
   printer default: '프린터 기본값'
   printer.cfg: 'printer.cfg'
+  printer.cfg could not be read, so the start macro was not checked.: "printer.cfg를 읽을 수 없어 시작 매크로를 확인하지 못했습니다."
+  printer.cfg could not be read. Check the config folder, then try again.: 'printer.cfg를 읽을 수 없습니다. config 폴더를 확인한 후 다시 시도하세요.'
   printer.cfg loads more than {} config files; [{}] was not searched for in all of them: 'printer.cfg가 {}개를 초과하는 구성 파일을 불러오고 있어 모든 파일에서 [{}] 섹션을 검색하지 못했습니다'
   prints: '출력'
   pulling...: '당기는 중...'
@@ -7165,6 +7566,7 @@ translations:
   runs on its own: '자동 실행'
   screwdriver or hex key: '드라이버 또는 육각 렌치'
   set manually: '수동 설정됨'
+  should be {:.2f}: '정상값 {:.2f}'
   similar color: '비슷한 색상'
   sleep {} min: '{}분 후 절전'
   slots): '슬롯)'
@@ -7178,6 +7580,7 @@ translations:
   target {}%: '목표 {}%'
   target {}°: '목표 {}°'
   that place is no longer there: '해당 위치가 더 이상 없습니다'
+  that spool is on another lane now: '해당 스풀은 지금 다른 레인에 있습니다'
   the ACE can't store '%' in a material name: 'ACE는 재질 이름에 ''%'' 문자를 저장할 수 없습니다'
   the ACE can't store an apostrophe in a material name: 'ACE는 재질 이름에 아포스트로피('')를 저장할 수 없습니다'
   the ACE can't store control characters in a material name: 'ACE는 재질 이름에 제어 문자를 저장할 수 없습니다'
@@ -7198,6 +7601,7 @@ translations:
   this week: '이번 주'
   too slow: '너무 느림'
   tool(s): '툴'
+  unknown weight: "무게 모름"
   up {} from start: '시작 위치에서 {} 위로'
   up {} mm from start: '시작 위치에서 {} mm 위로'
   used: '사용됨'
@@ -7212,6 +7616,7 @@ translations:
   was {}: '이전 {}'
   watch each strip, then judge: '각 스트립을 관찰한 후 판별하세요'
   what you turned: '조절한 양'
+  'with:': '다음으로:'
   within one bin: '1단계 오차 이내'
   wpa_supplicant is not running. WiFi features unavailable.: 'wpa_supplicant가 실행 중이 아니므로 WiFi 기능을 사용할 수 없습니다.'
   you have: '현재 보유량:'
@@ -7221,6 +7626,7 @@ translations:
   : '{0}이(가) 열려 있습니다. {1}은(는) 따뜻하게 밀폐된 챔버에서 가장 잘 출력되며, 도어가 열려 있으면 챔버가 식어 수축 변형이나 레이어 갈라짐이 발생할 수 있습니다. 닫고 시작하거나 그래도 진행하세요.'
   ? '{0} is open. {1} prints best in a warm, closed enclosure; an open door cools the chamber and can cause warping or layer splits. Close it, or start anyway.'
   : '{0}이(가) 열려 있습니다. {1}은(는) 따뜻하게 밀폐된 챔버에서 가장 잘 출력되며, 도어가 열려 있으면 챔버가 식어 수축 변형이나 레이어 갈라짐이 발생할 수 있습니다. 닫고 시작하거나 그래도 진행하세요.'
+  '{0} is out of filament. Push new filament into {1}, then tap Load & Resume.': '{0}의 필라멘트가 떨어졌습니다. {1}에 새 필라멘트를 넣은 후 ''로드 후 재개''를 누르세요.'
   '{0} motor, compensation on: {1:.0f} mm/s ({2} of {3})': '{0} 모터, 보정 켜짐: {1:.0f} mm/s ({3} 중 {2})'
   '{0} motor: {1:.0f} mm/s ({2} of {3})': '{0} 모터: {1:.0f} mm/s ({3} 중 {2})'
   ? '{0} resonates much more than {1} at {2:.0f} Hz. That points at a mechanical difference (pulley grub screws, idler bearings, belt tracking), not tension.'
@@ -7239,6 +7645,9 @@ translations:
   '{:.1f} Hz left out: far from the other plucks': '{:.1f} Hz 제외됨: 다른 튕김 측정값과 편차가 큼'
   '{:.1f} to {:.1f} mm': '{:.1f}~{:.1f} mm'
   '{:.1f}% slip': '슬립 {:.1f}%'
+  '{:.2f} mm above the X maximum': 'X 최대 한계보다 {:.2f} mm 초과'
+  '{:.2f} mm below the X minimum': 'X 최소 한계보다 {:.2f} mm 미달'
+  '{:.2f} mm per 100 mm': '100 mm당 {:.2f} mm'
   '{:.2f} mm range': '편차 {:.2f} mm'
   '{} (out of range)': '{} (범위 초과)'
   '{} ({})': '{} ({})'
@@ -7255,6 +7664,8 @@ translations:
   '{} Tools': '툴 {}개'
   '{} accelerometers': '가속도계 {}개'
   '{} already has filament recorded. Load it on its own.': '{}에 이미 필라멘트가 등록되어 있습니다. 따로 로드하세요.'
+  '{} has no material set. Load it on its own to choose one.': '{}에 설정된 재질이 없습니다. 따로 로드하여 선택하세요.'
+  '{} has no material set. Pick what you are loading.': '{}에 설정된 재질이 없습니다. 로드할 재질을 선택하세요.'
   '{} and {}': '{} 및 {}'
   '{} and {} are both mapped here': '{} 및 {} 모두 여기에 매핑되어 있습니다'
   ? '{} and {} would both print from the same toolhead. This printer gives each toolhead one tool number, so one of them would print from a different toolhead than the one shown. Choose a different toolhead for one of them in Filament Mapping.'
@@ -7267,6 +7678,9 @@ translations:
   '{} backup': "{} 백업"
   '{} bands, {} apart. Prints a {:.0f} mm square, {:.0f} mm tall.': '{}개 구간, {} 간격. 가로세로 {:.0f} mm, 높이 {:.0f} mm 사각형을 출력합니다.'
   "{} can't refill automatically": '{}에서 자동 리필을 사용할 수 없습니다'
+  '{} cannot be changed from here. Add these lines yourself.': '{}은(는) 여기서 변경할 수 없습니다. 다음 줄을 직접 추가하세요.'
+  '{} cannot be changed from here. Remove the lines marked HelixScreen yourself.': '{}은(는) 여기서 변경할 수 없습니다. HelixScreen 표시가 있는 줄을 직접 삭제하세요.'
+  '{} cannot be changed from here. Set it by hand, then try again.': '{}은(는) 여기서 변경할 수 없습니다. 직접 설정한 후 다시 시도하세요.'
   '{} cannot be skipped: its name has characters the printer cannot be sent': '{}을(를) 건너뛸 수 없습니다: 이름에 프린터로 전송할 수 없는 문자가 포함되어 있습니다'
   '{} cannot be stored on this printer.': '{}은(는) 이 프린터에 저장할 수 없습니다.'
   '{} changed': '{} 변경됨'
@@ -7313,10 +7727,13 @@ translations:
   '{} firmware updates are managed by its own tools.': '{} 펌웨어 업데이트는 전용 도구에서 관리됩니다.'
   '{} firmware {} is available. Open Settings > System > Firmware Update to install it.': '{0} 펌웨어 {1} 버전을 사용할 수 있습니다. 설정 > 시스템 > 펌웨어 업데이트에서 설치하세요.'
   '{} free of {}': '{1} 중 {0} 사용 가능'
+  '{} gets no line. A file sliced to call it prints without this change.': '{}에는 줄이 추가되지 않습니다. 이를 호출하도록 슬라이스한 파일은 이 변경 없이 출력됩니다.'
+  '{} gets one line. Klipper restarts once, and the old file is restored if it does not come back.': "{}에 한 줄이 추가됩니다. Klipper가 한 번 재시작되며, 돌아오지 않으면 이전 파일이 복원됩니다."
   '{} h': '{}시간'
   '{} h of {} h': '{1}시간 중 {0}시간'
   '{} h {} min': '{}시간 {}분'
   '{} hand feed did not finish': '{} 수동 공급이 완료되지 않았습니다'
+  '{} has filament again. Tap Load & Resume to load it and continue the print.': '{}에 필라멘트가 다시 있습니다. ''로드 후 재개''를 누르면 로드하고 출력을 계속합니다.'
   '{} has no filament': '{}에 필라멘트가 없습니다'
   '{} has no filament type set': '{}에 필라멘트 종류가 설정되지 않았습니다'
   '{} has no hotend': '{}에 핫엔드가 없습니다'
@@ -7336,6 +7753,7 @@ translations:
   '{} is out of the unit.': '{}이(가) 유닛 밖으로 배출되었습니다.'
   '{} is out of {}.': '{1}의 {0}이(가) 소진되었습니다.'
   '{} is over its service limit': '{}이(가) 정비 한도를 초과했습니다'
+  '{} is replaced at each firmware update. Add these lines yourself, and again after each update.': '{}은(는) 펌웨어를 업데이트할 때마다 교체됩니다. 다음 줄을 직접 추가하고, 업데이트할 때마다 다시 추가하세요.'
   '{} is still printing. The print keeps running after you switch.': '{}이(가) 아직 출력 중입니다. 전환 후에도 출력은 계속 진행됩니다.'
   '{} is looser': '{}이(가) 더 느슨합니다'
   '{} is not available on this device. Printing original file.': '이 기기에서는 {}을(를) 사용할 수 없습니다. 원본 파일을 출력합니다.'
@@ -7369,6 +7787,8 @@ translations:
   '{} missing': '{} 누락됨'
   '{} mm above last time': '이전보다 {} mm 높음'
   '{} mm below last time': '이전보다 {} mm 낮음'
+  '{} mm ring': '{} mm 링'
+  '{} mm was extruded. Measure from the same point to the mark.': '{} mm를 압출했습니다. 같은 지점에서 표시까지 측정하세요.'
   '{} more taps to {} beta features': '베타 기능을 {1}하려면 {0}번 더 누르세요'
   '{} needs a check: INDX does not know whether it is seated on the head. Check it by hand.': '{} 확인 필요: INDX가 헤드에 안착되었는지 알 수 없습니다. 직접 확인하세요.'
   '{} needs the HelixPrint plugin. Printing original file.': '{} 기능을 사용하려면 HelixPrint 플러그인이 필요합니다. 원본 파일을 출력합니다.'
@@ -7416,6 +7836,7 @@ translations:
   '{} steps · {} min': '{}단계 · {}분'
   '{} stopped': '{} 중지됨'
   '{} is no longer connected. A cycle already running continues on the dryer.': '{} 연결이 끊어졌습니다. 이미 실행 중인 주기는 건조기에서 계속 진행됩니다.'
+  '{} strips, {} mm apart': '스트립 {}개, 간격 {} mm'
   '{} target set to {}°C': '{0} 목표 온도가 {1}°C(으)로 설정됨'
   '{} temperature reading failed': '{} 온도 읽기 실패'
   '{} things left to confirm': '확인할 항목 {}개 남음'
@@ -7437,6 +7858,14 @@ translations:
   '{} — response timed out': '{} — 응답 시간 초과'
   '{} → {}: no filament loaded.': '{} → {}: 로드된 필라멘트가 없습니다.'
   "{}'s nozzle is still heating": '{}의 노즐이 아직 가열 중입니다'
+  '{}, add after the line "{}":': '{}, "{}" 줄 뒤에 추가:'
+  '{}, add as its first line:': '{}, 첫 번째 줄로 추가:'
+  '{}, add at the end:': '{}, 끝에 추가:'
+  '{}, add at the start:': '{}, 시작 부분에 추가:'
+  '{}, add before it starts printing:': '{}, 출력 시작 전에 추가:'
+  '{}, in the macro {}:': "{}, 매크로 {}:"
+  '{}, remove:': '{}, 삭제:'
+  '{}, replace:': '{}, 교체:'
   '{}, {}': '{}, {}'
   '{}. Your config could not be put back: {}': "{}. 설정을 되돌리지 못했습니다: {}"
   '{}. Your config was put back, but Klipper did not come back ready. Restart it from the printer.': "{}. 설정을 되돌렸지만 Klipper가 준비 상태로 돌아오지 않았습니다. 프린터에서 다시 시작하세요."
@@ -7444,10 +7873,12 @@ translations:
   '{}. Your config was put back, but the restart did not go through. Restart Klipper from the printer.': "{}. 설정을 되돌렸지만 재시작이 완료되지 않았습니다. 프린터에서 Klipper를 다시 시작하세요."
   '{}. Your config was put back.': "{}. 설정을 되돌렸습니다."
   '{}/{} · needs you': '{}/{} · 사용자 확인 필요'
+  '{}: new, {}': '{}: 새 항목, {}'
   '{}: the second change was not saved': '{}: 두 번째 변경이 저장되지 않았습니다'
   "{}: the tag names Spoolman spool #{}, which doesn't exist": '{0}: 태그에 지정된 Spoolman 스풀 #{1}이(가) 존재하지 않습니다'
   '{}: {}': '{}: {}'
   '{}: {} at {}°C': '{}: {} ({}°C)'
+  '{}: {} becomes {}': '{}: {}에서 {}(으)로 변경'
   '{}:{:02} elapsed': '{}:{:02} 경과'
   '{}% left': '{}% 남음'
   '{0} is mounted. With one shared probe, calibrate with {1}. Continue with {0}?': '현재 {0}이(가) 장착되어 있습니다. 단일 공유 프로브를 사용하는 경우 {1}(으)로 보정해야 합니다. {0}(으)로 계속 진행할까요?'
@@ -7456,11 +7887,60 @@ translations:
   'Recycled': '재활용'
   '{}×{} points · saved as "{}"': '{}×{}개 지점 · "{}"(으)로 저장됨'
   ~{:.1f} Hz / turn: ~{:.1f} Hz / turn
+  ~{} prep time: 준비 시간 약 {}
   RUNNING: '실행 중'
   NOT AVAILABLE HERE: '여기에서 사용 불가'
+  The plugin couldn't install its Klipper module.: 플러그인이 Klipper 모듈을 설치하지 못했습니다.
+  The plugin couldn't remove its Klipper module.: 플러그인이 Klipper 모듈을 제거하지 못했습니다.
   The plugin didn't say why.: '플러그인에서 사유를 보고하지 않았습니다.'
   '• Below 100%: the extruder pulls less than the gear feeds.': '• 100% 미만: 익스트루더가 기어 공급량보다 적게 당깁니다.'
   • It never means the nozzle over-extrudes.: '• 노즐 과압출을 뜻하지는 않습니다.'
+  · changed: '· 변경됨'
+  ±{:.2f} mm. Too small to tell from the measuring error.: '±{:.2f} mm. 측정 오차와 구별하기에는 너무 작습니다.'
   '• Amber: the reading disagrees with where the filament should be.': '• 호박색: 측정값이 필라멘트의 예상 위치와 다릅니다.'
   '• Disabled: ignored until switched back on, and the firmware remembers it.': '• 비활성화됨: 다시 켤 때까지 무시되며 이 설정은 펌웨어에 저장됩니다.'
   '• Homing: a homing move is seeking this sensor.': '• 호밍: 호밍 동작이 이 센서를 찾고 있습니다.'
+  'Bed plate': '빌드 플레이트'
+  'Warns if a file is for another plate': '다른 플레이트용으로 슬라이싱된 파일을 경고합니다'
+  'Warn about another printer''s files': '다른 프린터용 파일 경고'
+  'Says when a file was sliced for a different printer model': '다른 프린터 모델용으로 슬라이싱된 파일을 알려 줍니다'
+  'Smooth PEI': '매끄러운 PEI'
+  'Textured PEI': '텍스처 PEI'
+  'Smooth Cool': '매끄러운 쿨'
+  'Smooth Cool Plate': '매끄러운 쿨 플레이트'
+  'Textured Cool': '텍스처 쿨'
+  'Textured Cool Plate': '텍스처 쿨 플레이트'
+  'SuperTack': 'SuperTack'
+  'Engineering': '엔지니어링'
+  'Engineering Plate': '엔지니어링 플레이트'
+  'Sliced for Another Plate': '다른 플레이트용 파일'
+  'Sliced for {0}. {1} is on the printer.': '{0}용 파일입니다. 프린터: {1}.'
+  'As sliced, the bed is {0}.': '파일의 베드 온도는 {0}입니다.'
+  'As sliced, the bed is {0} for the first layer, then {1}.': '파일의 베드 온도는 첫 레이어 {0}, 이후 {1}입니다.'
+  'For {0}, it is {1}.': '{0}: {1}.'
+  'For {0}, it is {1} for the first layer, then {2}.': '{0}: 첫 레이어 {1}, 이후 {2}.'
+  'Use {0}': '{0} 사용'
+  'Use {0} / {1}': '{0} / {1} 사용'
+  '{0} Is On': '{0} 장착됨'
+  'The bed temperature could not be changed, so nothing was started.': '베드 온도를 변경할 수 없어 아무것도 시작하지 않았습니다.'
+  'Smooth PEI Plate (High Temp)': '매끄러운 PEI 플레이트 (고온)'
+  'Smooth PEI Plate': '매끄러운 PEI 플레이트'
+  'Textured PEI Plate': '텍스처 PEI 플레이트'
+  'SuperTack Plate': 'SuperTack 플레이트'
+  '{0} needs {1}.': '{0}: {1} 필요.'
+  '{0} needs {1} for the first layer, then {2}.': '{0}: 첫 레이어 {1}, 이후 {2} 필요.'
+  'HelixScreen can''t change this file.': 'HelixScreen에서 이 파일을 변경할 수 없습니다.'
+  'HelixScreen can''t change this file: {0} may set its own bed temperature.': 'HelixScreen에서 이 파일을 변경할 수 없습니다. {0}에서 자체 베드 온도를 설정할 수 있습니다.'
+  'HelixScreen can''t change this file: the filament mapping already rewrites it.': 'HelixScreen에서 이 파일을 변경할 수 없습니다. 필라멘트 매핑이 이미 파일을 다시 씁니다.'
+  'HelixScreen can''t change this file: its filaments need different bed temperatures.': 'HelixScreen에서 이 파일을 변경할 수 없습니다. 필라멘트마다 필요한 베드 온도가 다릅니다.'
+  'HelixScreen can''t change this file: that is past the bed''s maximum.': 'HelixScreen에서 이 파일을 변경할 수 없습니다. 베드의 최대 온도를 초과합니다.'
+  'Bed plate setting is now {0}, for later prints too.': '빌드 플레이트 설정: {0}. 이후 출력에도 적용됩니다.'
+  'Install the HelixPrint plugin to change it here.': '여기서 변경하려면 HelixPrint 플러그인을 설치하세요.'
+  'Still reading this file. Try again in a moment.': '파일을 읽는 중입니다. 잠시 후 다시 시도하세요.'
+  'Can''t tell which tool {} is for, so it was not run': '{}의 대상 툴을 알 수 없어 실행하지 않았습니다'
+  Camera Settings: 카메라 설정
+  Toolhead Presets: 툴헤드 프리셋
+  Pause Queue: 대기열 일시정지
+  Start Queue: 대기열 시작
+  ? The printer homes and moves the plate away from the nozzle. Some spools soften and deform in the heat. Nothing moves from this screen until you confirm the spools are off the bed. Prints and macros sent from a computer are not blocked.
+  : 프린터가 원점 복귀 후 플레이트를 노즐에서 멀리 이동합니다. 일부 스풀은 열에 물러져 변형될 수 있습니다. 베드에서 스풀을 내렸음을 확인할 때까지 이 화면에서는 모터가 움직이지 않습니다. 컴퓨터에서 보낸 출력과 매크로는 차단되지 않습니다.

@@ -48,7 +48,7 @@ using namespace helix;
 // Default OS-level link probe: true when the kernel reports a wireless iface
 // with an up link. Overridable in tests via WiFiManagerTestAccess.
 std::function<bool()> WiFiManager::os_link_probe_ = []() {
-    return helix::ui::wifi::probe_os_wifi_link().has_link;
+    return helix::ui::wifi::current_os_wifi_link().has_link;
 };
 
 bool WiFiManager::os_link_up() {
@@ -1008,6 +1008,10 @@ std::string WiFiManager::netdev_name() {
     return iface ? iface->netdev : std::string();
 }
 
+bool WiFiManager::radio_known_24ghz_only() {
+    return backend_ && backend_->radio_known_24ghz_only();
+}
+
 bool WiFiManager::supports_5ghz() {
     if (!backend_)
         return false;
@@ -1186,6 +1190,10 @@ bool WiFiManager::has_hardware() {
     return (backend_ != nullptr);
 }
 
+bool WiFiManager::is_backend_running() const {
+    return backend_ && backend_->is_running();
+}
+
 bool WiFiManager::is_enabled() {
     if (!backend_)
         return false;
@@ -1334,14 +1342,19 @@ void WiFiManager::set_enabled_async(bool enabled, helix::LifetimeToken token,
         [this, enabled, answer]() -> helix::Callback<void()> {
             WiFiError result = apply_radio_enabled(enabled);
             const bool success = result.success();
-            const bool actual = backend_->is_running() && backend_->is_radio_enabled();
+            const bool running = backend_->is_running();
+            const bool actual = running && backend_->is_radio_enabled();
             const bool wired_fallback = has_non_wifi_fallback();
-            return [enabled, result, wired_fallback, success, actual, answer]() {
+            // A switch-on whose backend did not start reached no radio.
+            const bool unstarted = enabled && !success && !running;
+            return [enabled, result, wired_fallback, success, actual, unstarted, answer]() {
                 report_radio_result(enabled, result, wired_fallback);
                 // Ahead of the caller's callback, so a caller that saves in
                 // that callback flushes this write with it rather than
                 // costing a second save.
-                persist_radio_expectation(enabled, success, actual);
+                if (!unstarted) {
+                    persist_radio_expectation(enabled, success, actual);
+                }
                 answer(success, actual);
             };
         },

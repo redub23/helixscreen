@@ -11,8 +11,15 @@
 #include "ui_guided_device_flow.h"
 #include "ui_ipv4_revert_retry.h"
 #include "ui_keyboard_manager.h"
+#include "ui_modal.h"
 #include "ui_nav_manager.h"
+#include "ui_next_tick.h"
+#include "ui_overlay_temp_graph.h"
+#include "ui_panel_ams.h"
+#include "ui_panel_ams_overview.h"
+#include "ui_panel_motion.h"
 #include "ui_panel_print_select.h"
+#include "ui_presentation_gate.h"
 #include "ui_touch_calibration_overlay.h"
 #include "ui_update_notify_modal.h"
 #include "ui_volume_hud.h"
@@ -21,6 +28,7 @@
 #include "ui_wizard_touch_calibration.h"
 
 #include "ams_backend.h"
+#include "ams_state.h"
 #include "app_globals.h"
 #include "application.h"
 #include "audio_settings_manager.h"
@@ -29,9 +37,14 @@
 #include "core/data_root_resolver.h"
 #include "core/error_reporting.h"
 #include "core/http_executor.h"
+#include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "display_manager.h"
+#include "first_run_tour.h"
+#include "freeze_report.h"
+#include "hold_repeat_timer.h"
 #include "input_device_scanner.h"
+#include "logging_init.h"
 #include "lvgl_log_handler.h"
 #include "main_loop_heartbeat.h"
 #include "memory_monitor.h"
@@ -39,6 +52,8 @@
 #include "memory_utils.h"
 #include "moonraker_api.h"
 #include "moonraker_manager.h"
+#include "overlay_prewarm.h"
+#include "overlay_retention.h"
 #include "printer_capabilities_state.h"
 #include "printer_state.h"
 #include "refresh_period_hold.h"
@@ -49,11 +64,13 @@
 #include "system/crash_history.h"
 #include "system/telemetry_manager.h"
 #include "system/update_checker.h"
+#include "touch_calibration_wrapper.h"
 #include "translation_loader.h"
 #include "volume_key_reader.h"
 #include "wifi_link_monitor.h"
 #include "wifi_manager.h"
 #include "wizard_config_paths.h"
+#include "wizard_step_logic.h"
 #include "xml_hot_reloader.h"
 #include "xml_registration.h"
 #if HELIX_ENABLE_SCREENSAVER
@@ -62,8 +79,15 @@
 
 #include "helix-xml/src/xml/lv_xml_translation.h"
 #include "lvgl.h"
+#include "lvgl/src/misc/lv_event_private.h" // an event descriptor's filter has no getter
 
-#include <lvgl/src/misc/cache/instance/lv_image_cache.h>
+#ifdef __ANDROID__
+#include "system/android_jni.h"
+
+#include <SDL.h>
+#include <cstring>
+#endif
+
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -72,6 +96,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unistd.h>
 
 #include "hv/json.hpp"
 
@@ -150,6 +175,11 @@ bool Application::run_wizard() {
     bool wizard_required =
         (m_args.force_wizard || m_config->is_wizard_required()) && !m_args.skip_wizard;
 
+    // A restart the Appearance page asked for reopens the wizard after that page. The
+    // value is read and cleared here whether or not the wizard runs, so a crash cannot
+    // loop on it and a later wizard run never inherits it.
+    const auto resume_step = helix::wizard_take_resume_step(m_config, wizard_required);
+
     if (!wizard_required) {
         return false;
     }
@@ -198,7 +228,12 @@ bool Application::run_wizard() {
     }
 
     // Determine initial wizard step (step 0 = touch calibration, auto-skipped if not needed)
-    int initial_step = (m_args.wizard_step >= 0) ? m_args.wizard_step : 0;
+    int initial_step = helix::wizard_initial_step(m_args.wizard_step, resume_step);
+
+    if (resume_step && m_args.wizard_step < 0) {
+        spdlog::info("[Application] Wizard resumes at step {} after a restart",
+                     helix::wizard::to_string(*resume_step));
+    }
 
     // If step 0 was explicitly requested, force-show touch calibration (for visual testing)
     if (m_args.wizard_step == 0) {
@@ -248,6 +283,147 @@ bool Application::run_wizard() {
     return true;
 }
 
+namespace {
+
+/// An emergency stop is never taken from the finger on it: the E-stop buttons,
+/// the confirmation dialog's, and the Stop and Abort buttons of calibrations,
+/// several of which send M112.
+bool is_estop_control(lv_obj_t* pressed) {
+    if (ModalStack::instance().top_component_name() == "estop_confirmation_dialog") {
+        return true;
+    }
+    const char* name = lv_obj_get_name(pressed);
+    if (!name) {
+        return false;
+    }
+    for (const char* estop : {"nav_btn_estop", "estop_tile_button", "advanced_estop_btn",
+                              "player_estop_fab", "abort_estop_btn", "btn_emergency_stop",
+                              "btn_abort", "btn_cal_routine_stop", "tool_cal_stop_btn"}) {
+        if (std::strcmp(name, estop) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether holding still on @p pressed means something of its own, so the hold to
+/// recalibrate leaves the press alone: a repeating jog, a keyboard or stepper that
+/// repeats, or a slider or arc (ending its press would send the value).
+bool widget_owns_hold(lv_obj_t* pressed, uint32_t press_start) {
+    if (!pressed) {
+        return false;
+    }
+    if (helix::HoldRepeatTimer::held_since(press_start) || is_estop_control(pressed)) {
+        return true;
+    }
+    if (lv_obj_has_class(pressed, &lv_slider_class) || lv_obj_has_class(pressed, &lv_arc_class) ||
+        lv_obj_has_class(pressed, &lv_buttonmatrix_class)) {
+        return true;
+    }
+    for (uint32_t i = 0; i < lv_obj_get_event_count(pressed); ++i) {
+        const uint32_t filter = lv_obj_get_event_dsc(pressed, i)->filter;
+        if ((filter & ~static_cast<uint32_t>(LV_EVENT_PREPROCESS)) ==
+            LV_EVENT_LONG_PRESSED_REPEAT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What the hold to recalibrate opens on the screen as it is now.
+enum class HoldTarget {
+    Nothing,
+    Overlay,       ///< The Settings touch calibration overlay
+    WizardStep,    ///< The setup wizard's own touch calibration step
+    CancelSession, ///< End a targeted wizard session (no touch step), then the overlay
+};
+
+HoldTarget touch_hold_target(bool has_screen) {
+    DisplayManager* dm = DisplayManager::instance();
+    // The same condition that shows the entry in Settings.
+    if (!has_screen || !dm || !dm->supports_touch_calibration() ||
+        dm->is_touch_calibration_active() ||
+        helix::ui::get_touch_calibration_overlay().is_visible()) {
+        return HoldTarget::Nothing;
+    }
+    // Calibration would open past a PIN, or underneath the busy or abort cover.
+    const helix::ui::AppCovers covers = helix::ui::current_app_covers();
+    if (covers.lock_screen || covers.external_cover || covers.busy || covers.aborting) {
+        return HoldTarget::Nothing;
+    }
+    // Opening closes every dialog.
+    if (helix::ui::dialogs_hold_off_touch_calibration()) {
+        return HoldTarget::Nothing;
+    }
+    if (!is_wizard_active()) {
+        return HoldTarget::Overlay;
+    }
+    // The overlay never opens over the wizard: closing it would hide the wizard.
+    if (ui_wizard_is_navigating()) {
+        return HoldTarget::Nothing;
+    }
+    if (ui_wizard_active_step_subset().empty()) {
+        return HoldTarget::WizardStep;
+    }
+    return get_wizard_cancel_callback() ? HoldTarget::CancelSession : HoldTarget::Nothing;
+}
+
+/// Clear what would cover the calibration: the first-run tour's dim layer, open
+/// dialogs (they sit above every overlay) and the on-screen keyboard.
+void uncover_for_touch_calibration() {
+    helix::tour::FirstRunTour::instance().abandon();
+    Modal::hide_all();
+    KeyboardManager::instance().hide();
+}
+
+} // namespace
+
+void Application::show_touch_calibration(bool close_when_idle) {
+    helix::ui::get_touch_calibration_overlay().show(
+        m_screen,
+        [this](bool success) {
+            if (success && m_config && m_config->get<bool>("/input/force_calibration", false)) {
+                m_config->set<bool>("/input/force_calibration", false);
+                m_config->save();
+                spdlog::info("[Application] Cleared force_calibration config flag after success");
+            }
+        },
+        close_when_idle);
+}
+
+void Application::install_touch_hold_recalibrate() {
+    helix::set_calibration_hold_handler([this](lv_obj_t* pressed, uint32_t press_start) {
+        const HoldTarget target = touch_hold_target(m_screen != nullptr);
+        if (target == HoldTarget::Nothing || widget_owns_hold(pressed, press_start)) {
+            return false;
+        }
+        spdlog::info("[Application] Screen held: opening touch calibration");
+        // This runs inside the input read; the screen changes on the next tick.
+        helix::ui::run_next_tick([this, target]() {
+            if (touch_hold_target(m_screen != nullptr) != target) {
+                return;
+            }
+            uncover_for_touch_calibration();
+            if (target == HoldTarget::Overlay) {
+                show_touch_calibration(/*close_when_idle=*/true);
+            } else if (target == HoldTarget::WizardStep) {
+                // Shown even with a calibration saved; commits as at a first start.
+                if (ui_wizard_request_step(helix::wizard::StepId::TouchCalibration)) {
+                    force_touch_calibration_step(true);
+                }
+            } else if (ui_wizard_cancel_session()) {
+                helix::ui::run_next_tick([this]() {
+                    if (touch_hold_target(m_screen != nullptr) == HoldTarget::Overlay) {
+                        uncover_for_touch_calibration();
+                        show_touch_calibration(/*close_when_idle=*/true);
+                    }
+                });
+            }
+        });
+        return true;
+    });
+}
+
 // Applies one-shot startup actions requested on the command line: force touch
 // calibration (--calibrate-touch / env / config), the --release-notes update
 // modal, and --select-file navigation. (Historically also launched panels/overlays
@@ -263,16 +439,7 @@ void Application::apply_startup_cli_actions() {
     }
 
     if (force_touch_cal) {
-        auto& overlay = helix::ui::get_touch_calibration_overlay();
-        // Completion callback: clear config flag on success if it was set
-        bool clear_config = m_config && m_config->get<bool>("/input/force_calibration", false);
-        overlay.show(m_screen, [this, clear_config](bool success) {
-            if (success && clear_config && m_config) {
-                m_config->set<bool>("/input/force_calibration", false);
-                m_config->save();
-                spdlog::info("[Application] Cleared force_calibration config flag after success");
-            }
-        });
+        show_touch_calibration();
         spdlog::info("[Application] Opened touch calibration overlay (force={})", force_touch_cal);
     }
 
@@ -409,10 +576,125 @@ void Application::init_volume_keys() {
 #endif
 }
 
+#ifdef __ANDROID__
+namespace {
+
+/// HelixActivity's own account of its window. False when the bridge is unavailable.
+bool android_activity_on_screen() {
+    auto* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    jclass cls = env ? helix::android::helix_activity_class(env) : nullptr;
+    jmethodID method = cls ? env->GetStaticMethodID(cls, "isOnScreen", "()Z") : nullptr;
+    const bool shown = method && env->CallStaticBooleanMethod(cls, method) == JNI_TRUE;
+    if (env && env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return shown;
+}
+
+std::string android_activity_state() {
+    auto* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    jclass cls = env ? helix::android::helix_activity_class(env) : nullptr;
+    jmethodID method =
+        cls ? env->GetStaticMethodID(cls, "describeWindowState", "()Ljava/lang/String;") : nullptr;
+    auto text = method ? static_cast<jstring>(env->CallStaticObjectMethod(cls, method)) : nullptr;
+    if (env && env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    std::string state;
+    if (text) {
+        if (const char* chars = env->GetStringUTFChars(text, nullptr)) {
+            state = chars;
+            env->ReleaseStringUTFChars(text, chars);
+        }
+        env->DeleteLocalRef(text);
+    }
+    return state;
+}
+
+} // namespace
+#endif
+
+namespace {
+
+/// Lines of the log ring a freeze report keeps: the last minutes before the freeze.
+constexpr int kFreezeLogLines = 300;
+
+/// The report survives the restart that ends a freeze; the log ring does not.
+void save_freeze(helix::freeze_report::Freeze freeze, bool loop_in_background) {
+#ifdef __ANDROID__
+    freeze.host_state = android_activity_state();
+#endif
+    if (loop_in_background) {
+        freeze.host_state += " loop-thinks=background";
+    }
+    if (const auto stat = helix::read_proc_stat()) {
+        freeze.process_thread.state = stat->state;
+    }
+    freeze.process_thread.wchan = helix::read_main_thread_wchan().value_or("");
+    spdlog::error("[Freeze] {} for {}ms; {}", freeze.what, freeze.stalled_ms, freeze.host_state);
+    // Logged as well, so the live log shows the stack while the app is still stuck.
+    for (size_t i = 0; i < freeze.stack.size(); ++i) {
+        spdlog::error("[Freeze] #{} {}", i, freeze.stack[i]);
+    }
+    freeze.log_tail = helix::logging::tail_ring_buffer(kFreezeLogLines);
+    helix::freeze_report::save(freeze);
+}
+
+} // namespace
+
+#ifdef __ANDROID__
+// The SDL software backend's frame counter; it declares it in no header.
+extern "C" uint32_t lv_sdl_sw_update_times(lv_display_t* display, uint64_t* upload_ns,
+                                           uint64_t* copy_ns, uint64_t* present_ns);
+
+void Application::watch_presented_frames(uint32_t now_ms) {
+    uint64_t upload = 0, copy = 0, present = 0;
+    const uint32_t serial =
+        lv_sdl_sw_update_times(lv_display_get_default(), &upload, &copy, &present);
+    if (serial == m_present_serial) {
+        return;
+    }
+    m_present_serial = serial;
+    // SDL_RenderPresent() returns nothing: the thread's error string is where a failed
+    // eglSwapBuffers or eglMakeCurrent shows. It stays set until cleared.
+    const std::string error = SDL_GetError();
+    const bool failed = error.find("eglSwapBuffers") != std::string::npos ||
+                        error.find("eglMakeCurrent") != std::string::npos ||
+                        error.find("not been made current") != std::string::npos;
+    if (failed) {
+        SDL_ClearError();
+    }
+    const uint32_t failing_ms = m_present_watch.failing_ms(now_ms);
+    if (m_present_watch.frame(failed, now_ms)) {
+        helix::freeze_report::Freeze freeze;
+        freeze.what = "frames not reaching the screen: " + error;
+        freeze.stalled_ms = failing_ms;
+        save_freeze(std::move(freeze), app_backgrounded());
+    }
+}
+
+void Application::restart_presented_frame_watch() {
+    // SDL restores the GL context as the app returns, and an attempt that failed on the
+    // way leaves its error set after the context is good again.
+    SDL_ClearError();
+    m_present_watch.reset();
+}
+#endif
+
+bool Application::host_shows_app() {
+#ifdef __ANDROID__
+    return android_activity_on_screen();
+#else
+    return !app_backgrounded();
+#endif
+}
+
 void Application::report_main_loop_stall(uint32_t stalled_ms) {
     // Android parks the SDL event pump, and with it the main loop, for as long
-    // as the activity is paused: that stall is the platform, not a hang.
-    if (app_backgrounded()) {
+    // as the activity is stopped: that stall is the platform, not a hang.
+    if (!host_shows_app()) {
         // Info, not debug: this lands right under the monitor's "has not ticked"
         // error in a debug bundle and says that line is not a hang.
         spdlog::info("[Application] Main loop stalled {}ms in the background; not a hang",
@@ -437,11 +719,31 @@ void Application::report_main_loop_stall(uint32_t stalled_ms) {
         memory.major_faults = stat->major_faults;
         thread.state = stat->state;
     }
+#ifdef __ANDROID__
+    // The loop runs on SDL's thread there; /proc/self describes Android's UI thread.
+    const int tid = helix::MainLoopHeartbeat::thread_id();
+    const std::string task = fmt::format("/proc/self/task/{}/", tid);
+    const auto loop_stat = helix::read_proc_stat((task + "stat").c_str());
+    thread.state = loop_stat ? loop_stat->state : "";
+    thread.wchan = helix::read_main_thread_wchan((task + "wchan").c_str()).value_or("");
+#else
+    const int tid = getpid(); // the loop runs on the process's first thread
     thread.wchan = helix::read_main_thread_wchan().value_or("");
+#endif
     // Warn, not debug: a debug bundle carries it and shows what the event says about the wait.
     spdlog::warn("[Application] main loop stalled {}ms: state={} wchan={}", stalled_ms,
                  thread.state.empty() ? "unknown" : thread.state,
                  thread.wchan.empty() ? "none" : thread.wchan);
+    helix::freeze_report::Freeze freeze;
+    freeze.what = "main loop stopped";
+    freeze.stalled_ms = stalled_ms;
+    freeze.loop_thread = {thread.state, thread.wchan};
+    // Saved before the stuck thread is signaled, and again with its stack.
+    save_freeze(freeze, app_backgrounded());
+    freeze.stack = helix::freeze_report::capture_stack(tid);
+    if (!freeze.stack.empty()) {
+        save_freeze(std::move(freeze), app_backgrounded());
+    }
     TelemetryManager::instance().record_main_loop_hang(stalled_ms, memory, thread);
     crash_handler::breadcrumb::note("main_loop", "hang");
 }
@@ -466,6 +768,11 @@ void Application::init_monitoring_services() {
     // one guarded call site below.
     {
         uint32_t hang_ms = helix::MainLoopHangDetector::kDefaultThresholdMs;
+#ifdef __ANDROID__
+        // Someone looking at a frozen tablet force-stops it well inside a minute, and
+        // only time with the window on screen counts here.
+        hang_ms = 20000;
+#endif
         if (const char* env = std::getenv("HELIX_HANG_THRESHOLD_SEC")) {
             char* end = nullptr;
             const long secs = std::strtol(env, &end, 10);
@@ -484,22 +791,12 @@ void Application::init_monitoring_services() {
     helix::MemoryMonitor::instance().set_hang_callback(
         [](uint32_t stalled_ms) { Application::report_main_loop_stall(stalled_ms); });
 
-    // Drop LVGL's decoded-image cache on critical pressure. Printer images,
-    // thumbnails, and XML-loaded PNGs live here as full ARGB8888 pixel buffers
-    // (e.g. a 300x300 printer image is ~360KB decoded). Freeing them forces
-    // the next draw to re-decode, which is cheap compared to an OOM kill.
-    // Responder fires on the monitor thread — defer to UI thread via
-    // queue_update: lv_image_cache_drop() reaches into the draw units
-    // (LV_EVENT_INVALIDATE_AREA broadcast) which is not safe off the UI thread.
-    helix::MemoryMonitor::instance().add_pressure_responder([](helix::MemoryPressureLevel level) {
-        if (level >= helix::MemoryPressureLevel::critical) {
-            helix::ui::queue_update("Application::run", []() {
-                spdlog::warn("[Application] Pressure response: dropping LVGL image cache");
-                crash_handler::breadcrumb::note("lvgl_imgcache", "drop");
-                lv_image_cache_drop(nullptr);
-            });
-        }
-    });
+#ifdef __ANDROID__
+    helix::MemoryMonitor::instance().set_app_shown_query(&Application::host_shows_app);
+#endif
+
+    // LVGL's decoded-image cache follows the pressure level from DisplayManager's own
+    // poll (DisplayManager::on_memory_pressure): emptied and held empty from a warning.
 
     // Drop all live G-code viewer state on critical pressure. ParsedGCodeFile
     // + GPU geometry can easily run hundreds of MB; on devices that nominally
@@ -516,6 +813,42 @@ void Application::init_monitoring_services() {
             });
         }
     });
+
+    // Closed overlays keep their trees within a RAM budget, so a reopen skips
+    // the build; warning pressure gives them all back.
+    helix::ui::OverlayRetention::instance().enable();
+
+    // The screens opened most, built in quiet moments after boot so their first
+    // open skips the build. Each step is one screen.
+    auto& prewarm = helix::ui::OverlayPrewarm::instance();
+    prewarm.add("Filament manage view", [] {
+        auto* backend = AmsState::instance().get_backend();
+        if (!backend) {
+            return;
+        }
+        const AmsSystemInfo info = backend->get_system_info();
+        if (info.unit_count() == 0) {
+            return;
+        }
+        // on_closed() leaves the new tree as a close would: setup() starts the sidebar,
+        // which follows every status update until the panel closes. A tree already built
+        // may be on screen in a side band, so it is left alone.
+        if (helix::ui::ams_view_for(info) == helix::ui::AmsView::Overview) {
+            const auto* built = helix::lazy_global_if_exists<AmsOverviewPanel>();
+            if (!built || !built->get_panel()) {
+                get_global_ams_overview_panel().on_closed();
+            }
+        } else {
+            const auto* built = get_existing_ams_panel();
+            if (!built || !built->get_panel()) {
+                get_global_ams_panel().on_closed();
+            }
+        }
+    });
+    prewarm.add("Motion", [] { get_global_motion_panel().prebuild(lv_screen_active()); });
+    prewarm.add("Temperature Graph",
+                [] { get_global_temp_graph_overlay().prebuild(lv_screen_active()); });
+    prewarm.start();
 
     // Return the heap those responders freed to the OS, once per rise to
     // warning or critical. Freed heap stays in glibc's arenas otherwise, so RSS

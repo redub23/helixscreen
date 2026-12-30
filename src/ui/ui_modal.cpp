@@ -9,6 +9,7 @@
 #include "ui_event_safety.h"
 #include "ui_key_nav.h"
 #include "ui_keyboard_manager.h"
+#include "ui_nav.h"
 #if !defined(HELIX_PLATFORM_ESP32)
 #include "ui_markdown.h"
 #endif
@@ -117,9 +118,9 @@ static bool markdown_owns_user_data(const lv_obj_t* obj) {
 }
 
 // Clear user_data on an object tree to prevent stale pointer dispatch.
-// Subclasses that stash `this` there rely on this: ClogDetectionConfigModal
+// Subclasses that stash `this` there rely on this: a Modal
 // walks up looking for the first non-null user_data and casts it to its own type
-// (clog_detection_config_modal.cpp:20), so a slot left set after teardown resolves
+// (see Modal::from_event), so a slot left set after teardown resolves
 // to a freed instance.
 //
 // ui_button and ui_markdown own their slot: each delete handler frees a heap
@@ -288,6 +289,7 @@ void ModalStack::push(lv_obj_t* backdrop, lv_obj_t* dialog, const std::string& c
     const char* usage_id = owner ? owner->telemetry_id() : nullptr;
     stack_.back().usage_id = usage_id ? std::string(usage_id) : component_name;
     TelemetryManager::instance().notify_modal_opened(stack_.back().usage_id);
+    helix::nav::tell_views_dialog_opened();
 }
 
 /// Delete a stack-owned instance, refusing if it managed to re-show itself.
@@ -1158,6 +1160,23 @@ static const char* close_reason_name(ModalCloseReason reason) {
         return "external sweep";
     }
     return "unknown";
+}
+
+int Modal::hide_all() {
+    constexpr int kMaxModalDepth = 16; // a cap, in case something isn't draining
+    int closed = 0;
+    while (!ModalStack::instance().empty() && closed < kMaxModalDepth) {
+        lv_obj_t* top = Modal::get_top();
+        if (!top) {
+            break;
+        }
+        Modal::hide(top, ModalCloseReason::External);
+        ++closed;
+    }
+    if (closed == kMaxModalDepth && !ModalStack::instance().empty()) {
+        spdlog::warn("[Modal] Stack still non-empty after {} dismissals", kMaxModalDepth);
+    }
+    return closed;
 }
 
 void Modal::hide(lv_obj_t* dialog, ModalCloseReason reason) {

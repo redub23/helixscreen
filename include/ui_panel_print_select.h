@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "ui_filament_mapping_modal.h"
+#include "ui_filament_mapping_overlay.h"
 #include "ui_panel_base.h"
 #include "ui_plugin_install_modal.h"
 #include "ui_print_select_card_view.h"
@@ -649,7 +649,7 @@ class PrintSelectPanel : public PanelBase {
     /**
      * @brief Start a queued job through this panel's detail view.
      *
-     * The job queue's single entry point (the job queue modal's row tap, the
+     * The job queue's single entry point (the job queue panel's row tap, the
      * completion screen's "Start next"): guards on can_start_new_print()
      * (warn and leave the job queued when the printer is busy), reads the
      * job's saved option states from the store, and opens the file's detail
@@ -701,7 +701,7 @@ class PrintSelectPanel : public PanelBase {
 
     // Single unified remap entry point. Builds the picker UNIFORMLY for every
     // backend (tool_info from preflight checks, slots from AmsState) and shows
-    // the one shared remap_modal_. Called by on_preflight_remap(), the detail
+    // the one shared FilamentMappingOverlay. Called by on_preflight_remap(), the detail
     // card tap (any non-None backend), and the embedded mapping card tap.
     void open_remap_modal();
     // Strategy-dispatched APPLY for the chosen mappings. The ONLY per-backend
@@ -790,6 +790,7 @@ class PrintSelectPanel : public PanelBase {
 
     /// 1 = the "Recently Printed" banner is up (entered through Library > Recent)
     helix::Subject context_banner_shown_subject_{};
+    helix::Subject listing_failed_subject_{};
 
     /// Can start print subject: 1 = can print, 0 = print in progress (disables button via XML
     /// binding)
@@ -894,14 +895,15 @@ class PrintSelectPanel : public PanelBase {
 
     // Periodic polling timer for file list (fallback when WebSocket notifications are missed)
     lv_timer_t* file_poll_timer_ = nullptr;
-    static constexpr uint32_t kFilePollIntervalMs = 5000; ///< 5s polling fallback
-    /// Single-flight guard for overlapping get_directory RPCs, with a 30s
-    /// self-heal: if a response is silently lost the flag would otherwise wedge
-    /// forever and the panel would stop refreshing. The threshold sits between
-    /// worst-case slow embedded responses (K1C ~5-8s on large dirs) and the RPC
-    /// layer's 60s ceiling (which normally clears the flag via the error
-    /// callback; this is the panel-level safety net). See in_flight_guard.h.
-    helix::InFlightGuard refresh_guard_{std::chrono::milliseconds(30000)};
+    static constexpr uint32_t kFilePollIntervalMs = 5000;        ///< 5s polling fallback
+    static constexpr uint32_t kFilePollFailedIntervalMs = 60000; ///< After a failed listing
+    /// Single-flight guard for overlapping get_directory RPCs of requested_path_,
+    /// with a self-heal for a response that is silently lost. The threshold sits
+    /// above the RPC layer's 60s ceiling, whose error callback normally clears the
+    /// flag: some Moonrakers list a folder on their event loop, where a second
+    /// request for a slow folder only adds to the wait. See in_flight_guard.h.
+    helix::InFlightGuard refresh_guard_{std::chrono::milliseconds(75000)};
+    std::string requested_path_; ///< Folder of the listing refresh_guard_ covers
 
     std::unique_ptr<helix::ui::PrintSelectCardView> card_view_;
     std::unique_ptr<helix::ui::PrintSelectListView> list_view_;
@@ -920,13 +922,6 @@ class PrintSelectPanel : public PanelBase {
     void cancel_archive_reads();
 
     std::unique_ptr<helix::ui::PrintStartController> print_controller_;
-
-    // THE single tool-remap picker for every backend. Embedded so its lifecycle
-    // follows the panel; ModalStack manages the on-screen dialog. Reused across
-    // all remap invocations (AFC/CFS/Happy Hare/AD5X-IFS native, ACE gcode
-    // rewrite, Snapmaker U1 native). open_remap_modal() configures it; the apply
-    // strategy lives in apply_remap().
-    helix::ui::FilamentMappingModal remap_modal_;
 
     helix::ui::PrintSelectFileSorter file_sorter_;
 
@@ -1081,6 +1076,9 @@ class PrintSelectPanel : public PanelBase {
 
     void hide_context_banner();
 
+    /// Shows or clears the failed-listing line, and polls slowly after a failure.
+    void note_listing_result(bool ok);
+
     /**
      * @brief Publish whether file_list_ is empty; XML bindings swap the empty state in
      */
@@ -1157,6 +1155,9 @@ class PrintSelectPanel : public PanelBase {
     [[nodiscard]] std::string selected_scan_key() const;
 
     /// True, after a toast, when every object is picked and nothing would print.
+    /// A start that bypasses the Print button (the mapping page's rewrite-and-print) asks the
+    /// same question the button does; true when it refused and told the user.
+    bool refuse_start_while_printer_busy();
     bool refuse_start_with_every_object_picked();
 
     /// post_job @p filename (Moonraker-relative) with the detail view's options.

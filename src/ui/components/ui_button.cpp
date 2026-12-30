@@ -595,7 +595,7 @@ void button_style_changed_cb(lv_event_t* e) {
 void button_clicked_sound_cb(lv_event_t* e) {
     auto* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
     if (helix::ui::obj_has_flags(btn, LV_OBJ_FLAG_USER_4))
-        return; // Suppressed (e.g., sound preview buttons)
+        return; // click_sound="false": the button's action makes its own sound
     SoundManager::instance().play("button_tap");
 }
 
@@ -1306,6 +1306,9 @@ void ui_button_apply(lv_xml_parser_state_t* state, const char** attrs) {
 
     void* item = lv_xml_state_get_item(state);
     lv_obj_t* btn = static_cast<lv_obj_t*>(item);
+    if (const char* first_touch = lv_xml_get_value_of(attrs, "first_touch")) {
+        lv_obj_set_first_touch(btn, lv_xml_to_bool(first_touch));
+    }
     UiButtonData* data = static_cast<UiButtonData*>(lv_obj_get_user_data(btn));
     if (data && data->magic == UiButtonData::kMagic) {
         // icon_position="top" or layout="column" with style_min_width="content"
@@ -1389,7 +1392,12 @@ void ui_button_apply(lv_xml_parser_state_t* state, const char** attrs) {
                     // layout in ui_button_create().
                     // Clear any centering on the label (it was centered when text-only)
                     lv_obj_set_align(data->label, LV_ALIGN_DEFAULT);
-                    lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                    // The XML's own main-axis placement, already applied, wins.
+                    const lv_flex_align_t main_place =
+                        lv_xml_get_value_of(attrs, "style_flex_main_place")
+                            ? lv_obj_get_style_flex_main_place(btn, LV_PART_MAIN)
+                            : LV_FLEX_ALIGN_CENTER;
+                    lv_obj_set_flex_align(btn, main_place, LV_FLEX_ALIGN_CENTER,
                                           LV_FLEX_ALIGN_CENTER);
 
                     if (data->icon_vertical) {
@@ -1641,6 +1649,11 @@ void ui_button_apply(lv_xml_parser_state_t* state, const char** attrs) {
             spdlog::warn("[ui_button] stacked_subject '{}' {}", stacked_subject,
                          subject ? "has no stacked_if_eq" : "not found");
         }
+    }
+
+    const char* click_sound = lv_xml_get_value_of(attrs, "click_sound");
+    if (click_sound && strcmp(click_sound, "false") == 0) {
+        helix::ui::obj_set_flags(btn, LV_OBJ_FLAG_USER_4, true);
     }
 
     if (data && data->magic == UiButtonData::kMagic) {

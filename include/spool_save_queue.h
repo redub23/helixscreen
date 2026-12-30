@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,11 @@ class SpoolSaveQueue {
     void save_to_spoolman(const std::shared_ptr<Run>& run, SpoolmanSlotSaver::LinkIntent intent);
     /// List the tracker's spools before adding one: an earlier try may have made it already.
     void add_to_spoolman(const std::shared_ptr<Run>& run);
+    /// Asks whether the new spool should be one of @p spools that no lane holds, else adds it.
+    void offer_existing_or_create(const std::shared_ptr<Run>& run,
+                                  const std::vector<SpoolInfo>& spools);
+    /// Takes @p spool into the lane in place of the new spool the change would have made.
+    void use_existing_spool(const std::shared_ptr<Run>& run, const SpoolInfo& spool);
     /// The spool an earlier, unanswered try of @p run made, if @p spools has it. Also notes the
     /// newest spool there is, for the try that follows.
     [[nodiscard]] std::optional<SpoolInfo> lost_spool(const std::shared_ptr<Run>& run,
@@ -128,9 +134,11 @@ enum class SavedPart {
                                             const std::string& suggestion = {},
                                             SavedPart saved = SavedPart::None);
 
-/// Ask whether a linked spool whose filament changed is updated or unlinked. Exactly one of
-/// the three runs, editor open or not. @p registry words it for the printer's own registry.
-bool ask_different_filament(bool registry, std::function<void()> on_update,
-                            std::function<void()> on_unlink, std::function<void()> on_dismiss);
+/// Ask whether a linked spool whose filament changed is updated or unlinked. At most one of the
+/// three runs, and none once @p owner_token expires. @p registry words it for the printer's own
+/// registry. Returns the dialog, or nullptr when it did not show.
+lv_obj_t* ask_different_filament(bool registry, std::function<void()> on_update,
+                                 std::function<void()> on_unlink, std::function<void()> on_dismiss,
+                                 std::optional<helix::LifetimeToken> owner_token);
 
 } // namespace helix::ui

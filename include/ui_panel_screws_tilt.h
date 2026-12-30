@@ -157,7 +157,7 @@ class ScrewsTiltPanel : public OverlayBase {
     void handle_done_clicked();
     void handle_retry_clicked();
 
-    /// Open the share modal: full result set as text + QR for a phone.
+    /// Open the share panel: full result set as text + QR for a phone.
     void handle_share_clicked();
 
     /// What a state holds: PROBING moves the machine; RESULTS waits on the user
@@ -261,9 +261,12 @@ class ScrewsTiltPanel : public OverlayBase {
     helix::Subject intro_thread_{};      ///< screw_thread as configured ("CW-M3")
     helix::Subject intro_caption_{};
     helix::Subject intro_time_{};
+    helix::Subject intro_plate_off_{};    ///< 1 when the probing needs the build plate off the bed
+    helix::Subject intro_step_nums_[3]{}; ///< numbers of the three steps, after the plate step
     char intro_thread_buf_[24] = {};
     char intro_caption_buf_[128] = {};
     char intro_time_buf_[96] = {};
+    char intro_step_num_bufs_[3][4] = {};
 
     // Screw data
     std::vector<ScrewTiltResult> screw_results_;

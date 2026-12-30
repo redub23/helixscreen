@@ -34,10 +34,6 @@ class WiFiManagerTestAccess {
     /// already true when a state observer's refresh runs
     /// (prestonbrown/helixscreen#1059). When the manager's backend is not
     /// the mock, this is the raw handler call.
-    static size_t state_observer_count(WiFiManager& wm) {
-        std::lock_guard<std::mutex> lock(wm.state_observers_mutex_);
-        return wm.state_observers_.size();
-    }
     static void fire_connected(WiFiManager& wm, const std::string& data = "") {
         if (auto* mock = dynamic_cast<WifiBackendMock*>(wm.backend_.get())) {
             mock->set_connected_state(true, "TestSSID", "192.168.1.100", 75);
@@ -120,7 +116,7 @@ class WiFiManagerTestAccess {
     }
     static void reset_os_link_probe() {
         WiFiManager::os_link_probe_ = []() {
-            return helix::ui::wifi::probe_os_wifi_link().has_link;
+            return helix::ui::wifi::current_os_wifi_link().has_link;
         };
     }
     static bool os_link_up() {

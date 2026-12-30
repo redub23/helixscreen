@@ -219,7 +219,12 @@ class TuningSession : public tuning::BandedSession {
 inline constexpr const char* kMoonrakerNamespace = "helix-screen";
 inline constexpr const char* kMoonrakerKey = "pressure_advance";
 
-/// One tuned result, as published.
+inline constexpr const char* kSourceTuned = "tuned";
+
+/// The `source` of a K the printer measured with `provider_id`'s procedure.
+std::string measured_source(const std::string& provider_id);
+
+/// One result, as published.
 struct SavedK {
     float k = 0.0f;
     std::string extruder;
@@ -231,6 +236,9 @@ struct SavedK {
     std::string filament_name;
     /// ISO 8601 UTC.
     std::string updated;
+    /// How the value was found: kSourceTuned for a tower the user judged,
+    /// measured_source(provider id) for a printer that measured it.
+    std::string source = kSourceTuned;
 };
 
 /// `existing` (the key's current value, or null) with `saved` recorded as the
@@ -248,14 +256,5 @@ struct SpoolOnExtruder {
 /// the active extruder (a single hotend, or lanes into one).
 std::string extruder_for_spool(int spool_id, const std::vector<SpoolOnExtruder>& mounted,
                                const std::string& active_extruder);
-
-/// Whether a spool activation should apply its saved K. Never mid-print: a
-/// slicer that sets PA in its start gcode has already spoken, and an AMS swap
-/// during a print must not override it. Never on an extruder running a
-/// nonlinear model: a saved K is a classic value, and ADVANCE= there would set
-/// linear_advance to it. Never while @p owned_elsewhere: something else on the printer
-/// (a spool tag reader's override) sets PA for the spools it reads.
-bool should_auto_apply_on_activation(bool printing, bool nonlinear_model,
-                                     std::optional<float> saved_k, bool owned_elsewhere);
 
 } // namespace helix::pa

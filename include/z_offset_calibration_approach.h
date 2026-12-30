@@ -13,6 +13,7 @@
 // Pure: no LVGL, no I/O.
 
 #include "axis_move.h"
+#include "json_fwd.h"
 #include "printer_detector.h"
 #include "printer_motion_state.h"
 #include "printer_profile_state.h"
@@ -56,6 +57,15 @@ struct CalibrationCommand {
     std::string gcode; ///< Empty when the run sends no calibrate command
     ReadingPoint point = ReadingPoint::Nozzle;
 };
+
+/// Whether the screen has no Z offset routine to run for this pairing, so the
+/// owner calibrates from the console and calibration_command() is empty.
+bool console_calibration_only(ZOffsetCalibrationStrategy strategy,
+                              sensors::ProbeSensorType probe_type);
+
+/// Whether configfile's save_config_pending_items hold a z_offset for an Eddy NG
+/// section, which a PROBE_CALIBRATE sent from elsewhere stages.
+bool stages_unreadable_z_offset(const nlohmann::json& pending_items);
 
 /**
  * @brief The calibrate command for @p strategy with the active probe

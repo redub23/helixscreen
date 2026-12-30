@@ -27,7 +27,7 @@ Each tile also says where that calibration stands:
 | **Never run · optional** | Nothing found; worth doing, but not needed for good prints |
 | **Run when needed** | A calibration to run only when you have a reason to, such as a specific print problem |
 
-Only a guided calibration (below) records a **Done** date. A calibration you run from its own tile updates your printer, but its tile keeps showing the value from the configuration.
+A guided calibration (below) and a saved rotation distance record a **Done** date. Any other calibration you run from its own tile updates your printer, but its tile keeps showing the value from the configuration.
 
 The calibration history lives on the printer, so every screen connected to the same printer sees the same dates.
 
@@ -255,6 +255,7 @@ Tune vibration compensation for smoother, faster prints:
 - The shaper chips act as a selector, not a stack of switches: one shaper per axis is selected, the selected chip is what **Save** writes, and tapping the selected chip again keeps it selected
 - Platform-adaptive: full interactive charts on desktop, simplified on embedded hardware
 - Per-axis results shown independently
+- The chart needs HelixScreen running on the printer's own computer, because Klipper saves the measured curve there. On a phone, tablet or separate Pi, a line in the chart's place says so, and the recommendation and comparison table still appear
 
 ### The live chart
 
@@ -281,16 +282,18 @@ View and control your Z probe from **Advanced > Probe Management**. HelixScreen 
 | **Cartographer** | Cartographer | Calibrate, Touch Cal, Scan Cal |
 | **Beacon** | Beacon | Calibrate, Auto-Calibrate |
 | **BTT Eddy / Mellow Fly Eddy** | Eddy Current | Calibrate, Drive Current Cal |
+| **Eddy NG** add-on | Eddy NG | None: the panel names the console command |
 | **BLTouch** | BLTouch | Deploy, Stow, Reset, Self-Test |
-| **Voron Tap** | Voron Tap | — |
 | **Klicky** | Klicky | Deploy, Dock |
-| **Standard probe** | Probe | — |
+| **Standard probe** (including Voron Tap) | Probe | — |
+
+A Voron Tap, on one toolhead or on a tool changer such as StealthChanger, is configured like any other probe, so HelixScreen cannot tell it apart. Calibrate it as a standard probe.
 
 **Universal actions** (all probe types):
 
 | Button | What It Does |
 |--------|--------------|
-| **Accuracy Test** | Runs `PROBE_ACCURACY` to check probe repeatability |
+| **Accuracy Test** | Runs `PROBE_ACCURACY` to check probe repeatability (not offered for Eddy NG where the printer lacks the command, as on Kalico) |
 | **Z-Offset Cal** | Opens the interactive Z-offset calibration panel |
 | **Bed Mesh** | Opens the bed mesh calibration panel |
 
@@ -314,6 +317,8 @@ Interactive panel for dialing in your Z-offset when not printing. The [Z Offset 
 On printers whose firmware keeps the Z-offset itself (FlashForge with ZMOD, for example) there is no result page: HelixScreen applies the offset and the firmware stores it. On the Snapmaker U1 nothing stores it: the firmware re-applies each head's own stored offset whenever that head is picked up, so the result lasts only until the next tool change. With **Save Z-Offset Buttons** off in [Settings > Motion](motion.md#motion-settings), HelixScreen sends nothing to save: Klipper holds the offset until the next config save, and the completion screen says so.
 
 HelixScreen picks the right calibration command for your setup (`PROBE_CALIBRATE`, `Z_ENDSTOP_CALIBRATE`, or `SET_GCODE_OFFSET`) based on your printer's detected probe configuration.
+
+> **Optional macro `_ZOFFSET_CAL_PREPARE`:** on printers that keep the offset with `SET_GCODE_OFFSET`, HelixScreen runs this macro, if you define it, after moving over the plate center and before lowering to Z0.1. Use it if Z=0 after homing is not at the bed, for example to load a bed mesh. The macro must not move X or Y or set the G-code offset itself.
 
 > **Quick access:** A **Z Calibration** button is also available on the Controls panel for one-tap access.
 
@@ -387,6 +392,19 @@ On a Creator 5 Pro running Z-Mod, the printer runs its own tool offset calibrati
 4. Remove the build plate, then tap **OK** to start, or **Cancel** to back out.
 
 The printer measures the chosen tools and keeps the results itself; a tool left out keeps its previous offsets. HelixScreen shows each step of the run as a notification, and when the run finishes it shows every tool's offset from the first tool in X, Y and Z. The first tool is marked *(reference)*, and a tool that was left out is marked *(previous measurement)*: its numbers are the offsets it keeps from an earlier run. The entry appears only when Z-Mod's `CALIBRATE_EXTRUDERS` macro is present, and it is refused while a print is running.
+
+### WonderMaker ZR Ultra and ZR Ultra-S
+
+> Added in 1.2.
+
+On a ZR whose config has the `ZR_CALIBRATE_TOOL_OFFSETS` macro from [wondermaker-zr-ultra-s-fixes](https://github.com/GHswitt/wondermaker-zr-ultra-s-fixes), the printer runs its own tool offset calibration, and the Tool Offsets screen above does not open. Instead:
+
+1. Navigate to **Advanced > Calibration > Tool offsets**, or tap **Tool Offsets** on the Controls panel.
+2. The printer shows its own dialog, **Tool offsets**. Clear the bed, then tap **Start**, or **Cancel** to back out.
+3. The printer homes, heats each nozzle to 200 °C, wipes it, and measures it on the bed and the sensor post. This takes about 20 minutes.
+4. A second dialog lists the new X, Y and Z offsets of every tool from T0, with the change from the saved ones in brackets. Tap **Save** to keep them, or **Discard** to leave the saved offsets as they are.
+
+If the measurement stops with an error, the saved offsets stay unchanged. The printer's stock calibration macros do not bring up this entry.
 
 ### VRTX
 
@@ -510,6 +528,154 @@ Cut the formed end off, then push the filament back into its lane so the unit lo
 **Save** writes the values to the `[AFC_form_tip]` section of `AFC.cfg`, and AFC uses them from the next unload with no restart. If tip forming is turned off in AFC, HelixScreen asks whether to turn it on too. If `AFC.cfg` has no `[AFC_form_tip]` section, HelixScreen shows the lines to add by hand.
 
 Leaving without saving puts AFC's own values back. If you leave while the filament is moving, that happens once the move ends.
+---
+
+## Rotation Distance
+
+Rotation distance tells Klipper how much filament the extruder moves for each turn. When it is off, every print gets too much or too little plastic. This calibration measures it with a caliper. Run it when you build a printer, change the extruder or its gears, or see over- or under-extrusion on every filament.
+
+### What You Need
+
+- A caliper. A ruler is too coarse: being 1 mm off is already 1%
+- A marker
+- A loose piece of filament you can feed by hand, about 60 cm, enough for two runs. If a filament system has a lane loaded, unload it first
+
+The **Rotation distance** tile appears when your Klipper configuration sets a rotation distance for the extruder.
+
+### Measuring
+
+1. Navigate to **Advanced > Calibration > Rotation distance**.
+2. Pick the filament and tap **Start**. The nozzle heats.
+3. Push the filament in by hand. Tap **Load 25 mm** until plastic comes out of the nozzle.
+4. Pick a fixed point where the filament goes in, such as the inlet, the collet or the end of the Bowden tube. Mark the filament about 120 mm from it.
+5. Measure from that point to the mark, tap **Enter distance to mark** and type what the caliper shows. It does not have to be exactly 120.
+6. Tap **Extrude 100 mm**. The printer feeds it slowly, which takes just under two minutes, and the drawing follows the mark. A mark closer than 110 mm feeds less, down to 50 mm, which is less exact. Do not touch the filament.
+7. Measure from the same point to the mark again, tap **Enter remaining distance** and type it. If the mark disappeared into the extruder, tap **The mark went in**.
+
+The nozzle turns off as soon as the filament has been fed, or when you tap **Stop** or go back.
+
+### The Result
+
+The drawing shows where the mark stopped and where it should have stopped, with the gap in red. The gap is drawn larger than it is.
+
+| It says | What to do |
+|---------|------------|
+| **Already accurate** | Nothing. The difference is smaller than a caliper can tell |
+| **Extrudes 1.8% too little** (or too much) | Tap **Save**, or **Run again** first to see whether the result repeats. A save takes effect right away and stays after a restart. On an older Klipper it takes effect at the next Klipper restart, and the screen says so |
+| **Far off: check both distances** | Check the two numbers you typed first. If they are right, the gear ratio in your configuration probably belongs to another extruder. Tap **Fix the gears** and pick your extruder. This restarts Klipper. Then run it again to check it. If your extruder is not listed, tap **None of these** and run it again. When the second run agrees with the first, **Save anyway** appears. It saves the new rotation distance and leaves the gear ratio alone |
+| **The filament hardly moved** | Check that the extruder grips the filament, the nozzle is not clogged, and the motor turns the right way |
+| **Far too much came out** | Tap **Run again**. The next try feeds only 20 mm |
+
+Typed a wrong number? Tap **First distance** or **Remaining** to correct it. There is no need to extrude again.
+
+After you save, check the flow ratios in your slicer. They were tuned with the old value.
+
+---
+
+## Skew and Shrinkage
+
+> Added in 1.2.
+
+A printer whose X and Y are not square makes parts that lean: a square comes out as a slight diamond. This calibration prints a flat ring, walks you through measuring it with a caliper, and corrects the lean in every later print. The same readings show how much your filament shrinks.
+
+### What You Need
+
+- A caliper that reads to 0.01 mm and opens to about 140 mm. The smaller ring needs about 120 mm
+- A 0.4 or 0.6 mm nozzle and 1.75 mm filament
+- A clear bed at least as large as the ring and its tabs, and about an hour and a half for the print
+
+The tile appears when one of the two rings, 112 mm or 92 mm, fits your bed.
+
+### Printing the Ring
+
+1. Navigate to **Advanced > Calibration > Skew and shrinkage**.
+2. Pick the filament. With a filament system you can pick a second color for the letters and dots, which makes them easier to read. **Flow** works as on the [test cube](#test-cube) screen.
+3. Tap **Print the ring**. The screen comes back when the print ends.
+4. Let the ring cool, then take it off. The side with the letter **F** is the front.
+
+Already have a ring? Tap **I have a ring** and pick its size, which is printed beside the **F**.
+
+### Measuring
+
+There are eight places to measure: four outside, then four inside. The drawing shows where the caliper goes, and the dots on the ring tell you which side you are on.
+
+![Measuring the ring: the drawing with the caliper in place, and the two readings to enter](../../images/user/skew-ring-measure.png)
+
+- **Outside:** drop each jaw into the slot between the tabs, and rest the beam on the two tall posts
+- **Inside:** turn the caliper over, drop each small jaw into its slot, and rest the beam on the two low bars
+- Take two readings at each place, and lift the caliper off between them. When they differ by more than 0.10 mm, the screen asks for a third
+- When one direction does not match the others, the screen asks for it again. Look for a string or a blob there first
+
+Your readings are kept if you leave the screen or the printer restarts. Tap **Continue measuring** to go on.
+
+### The Result
+
+| It shows | What it means |
+|----------|---------------|
+| **Skew** | How far the back leans over 100 mm, and to which side. A skew smaller than the measuring error is not offered for saving |
+| **OrcaSlicer filament shrinkage** | The value for your filament's **Shrinkage (XY)** setting in OrcaSlicer. HelixScreen does not change it for you. See [Before You Correct for Shrinkage](#before-you-correct-for-shrinkage) |
+| **Wall offset** | Outsides print large and insides small, or the other way round. This comes from flow, not from skew |
+
+Z is not measured.
+
+### Before You Correct for Shrinkage
+
+Check the model you are about to print. **Shrinkage (XY)** scales every part you slice with that filament profile.
+
+- **Models that already allow for shrinkage**: leave the setting at 100%, or the parts come out too large. Voron parts are made this way, for ABS and ASA.
+- **Models drawn at their exact size**: use the measured value when the fit matters.
+- **Not sure?** Read the model's print instructions, or print one small part and test the fit.
+
+If you print both kinds, keep two filament profiles in your slicer, one with the correction and one without.
+
+### Saving the Skew
+
+Tap **Save skew**. The screen lists every change to your Klipper configuration before it makes one, then restarts Klipper once. It adds:
+
+- the measured skew, as a profile named `helixscreen`
+- one line in your start macro that turns the correction on
+- one line each in your end and cancel macros that turns it off
+
+When a macro cannot be changed from the screen, it shows the lines to add yourself. This happens with a cancel macro that comes with Mainsail or Fluidd, because that file is read-only. To undo it all, tap **Remove** on the first page.
+
+**On COSMOS (Elegoo Centauri Carbon)** the firmware's own macros turn the correction on and off, using a profile named `my_skew_profile`. Saving there writes only that profile and changes no macro. It replaces the skew in a `my_skew_profile` you made yourself, and **Remove** sets that one to zero. Saving is not offered there together with AFC.
+
+**With a filament system**, saving is only offered where its cutter and waste moves are known to work with skew correction. Otherwise you still get the measurements, but nothing is saved.
+
+If the screen says there is a lot of skew, square the gantry first and measure again. Correction is for what is left after that.
+
+---
+
+## Test Cube
+
+> Added in 1.2.
+
+Prints a 25 mm cube with your printer's own start macro and temperatures. Use it to check sizes and print quality, or as a first print after a change. It changes no settings.
+
+### What You Need
+
+- A 0.2, 0.4, 0.6 or 0.8 mm nozzle
+- 1.75 mm filament and a clear bed
+
+### Printing the Cube
+
+1. Open **Calibration** and tap **Test cube**.
+2. Pick the filament. The screen shows the time and how much filament it takes.
+3. Check **Flow**. It starts at the usual value for the material. If your slicer profile for this filament has its own flow ratio, tap **-** or **+** to match it. HelixScreen remembers it for that material (ABS and ASA share one value) and uses it for every test print.
+4. Tap **Print the cube**. The question names the start and end macros it uses, or says that HelixScreen homes and heats by itself.
+5. Clear the bed and tap **Start**.
+
+To print it with your own profile instead, tap **Slice it yourself** and scan the code for the [cube's STL file](../../images/user/test-cube.stl) (0.8 MB).
+
+If the screen says a macro needs a value, give that parameter a default in your start or end macro.
+
+### Reading the Cube
+
+- **X, Y and Z**: let the cube cool, then measure each direction with a caliper. The cube is drawn at 25.00 mm. Filament shrinks as it cools, so ABS and ASA usually come out 0.1 to 0.2 mm short.
+- **Sharp edge to the left of the name**: shows [pressure advance](#pressure-advance). A bulge at the edge means the value is too low, and a rounded or thin edge means it is too high. The sharp edge at the back is where each layer starts, so expect a line there.
+- **Marks on the Z side**: they sit 5, 10, 15 and 20 mm above the bed. Use them to tell at what height a flaw starts.
+- **X or Y off by the same amount**: usually shrinkage or too much filament. Lower **Flow** if the top or the first layers look overfilled. [Skew and Shrinkage](#skew-and-shrinkage) tells the two apart. [Check your models](#before-you-correct-for-shrinkage) before you correct for shrinkage in the slicer.
+
 ---
 
 ## Belt Balance
@@ -695,7 +861,7 @@ A picture of the tower stays on the left of every stage, so you always see where
 | Printing | The tower fills in from the bottom as layers print, with the value at the nozzle beside the layer line |
 | Picking | The finished tower, with the bands you can pick |
 
-1. Open **Advanced > Calibration > Pressure advance tuning**.
+1. Open **Advanced > Calibration > Pressure advance**. On a printer that measures pressure advance, tap **Print a test tower instead** on the screen that opens.
 
    ![Pressure Advance Tuning: material presets, Direct drive or Bowden, the Start K and End K range, and Print Tower](../../images/user/calibration-pa-tuning.png)
    <!-- TODO: new screenshot of the setup stage with the planned tower on the left -->
@@ -794,11 +960,12 @@ Load the filament you print with most, and clear the bed.
    - **Too low: scraped, see-through**: six strips stepping down from 0.25 mm higher to your current offset.
    - **Not sure**: six strips from 0.15 mm higher to 0.15 mm lower.
 
-   Those are the steps for a 0.4 mm nozzle. With a smaller nozzle the strips are thinner, so the passes that go lower than your current offset go less far, in smaller steps (with a 0.2 mm nozzle, **Too high** reaches 0.125 mm lower). No strip ever goes more than 0.25 mm below where you started, or past what your printer's Z axis allows.
+   Under your current offset, the screen says how many strips that answer prints and how far apart. Those are the steps for a 0.4 mm nozzle. With a smaller nozzle the strips are thinner, so the passes that go lower than your current offset go less far, in smaller steps (with a 0.2 mm nozzle, **Too high** reaches 0.125 mm lower). No strip ever goes more than 0.25 mm below where you started, or past what your printer's Z axis allows.
 3. Tap **Start** and confirm **Print the first-layer test?**. The printer heats, homes and runs your start macro on its own (a few minutes).
 4. While the strips print, the screen shows a map of the strips with the one printing lit, the Z offset in effect, and what the next strip does (**Next strip: 0.05 lower**). The first strip is the highest, so the lowest prints last, nearest you.
 
    ![First-Layer Coach printing: the strip map, the offset, Back up one step and Back to start height](../../images/user/calibration-first-layer-coach-printing.png)
+   The two arrow buttons beside the offset move the nozzle 0.01 mm up or down while the strips print. After the first tap the rest of the strips stay at your height instead of stepping down on their own. The strip you adjusted can still be picked, and the buttons stop at the lowest offset the coach allows.
 5. Watch each strip go down. If one looks too low (the nozzle scraping, the plastic thin or see-through), tap:
    - **Back up one step**: back to the previous strip's height, and the descent stops there.
    - **Back to start height**: back to where you started, and the descent stops there.

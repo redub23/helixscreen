@@ -7,6 +7,7 @@
 #include "ui_ams_detail_tray.h"
 #include "ui_ams_device_operations_overlay.h"
 #include "ui_ams_edit_follow_up.h"
+#include "ui_ams_lane_feed_overlay.h"
 #include "ui_ams_lane_pull_out_modal.h"
 #include "ui_ams_lane_spool.h"
 #include "ui_ams_slot.h"
@@ -31,13 +32,16 @@
 #include "buffer_reading.h"
 #include "clog_meter_geometry.h"
 #include "display_numbering.h"
-#include "filament_op_dispatch.h"      // kExternalSpoolSlot: the bypass sentinel
+#include "filament_op_dispatch.h" // kExternalSpoolSlot: the bypass sentinel
+#include "filament_op_execute.h"
 #include "filament_op_slot_resolver.h" // clear_spool_blocked_by_print: the print guard
 #include "filament_tube_stroker.h"
+#include "lane_apply.h"
 #include "notice.h"
 #include "printer_detector.h"
 #include "printer_print_state.h"
 #include "printer_state.h" // PrinterState, complete for get_print_lifecycle()
+#include "settings_manager.h"
 #include "spool_save_queue.h"
 #include "src/ui/filament/ui_filament_path_plan.h"
 #include "theme_manager.h"
@@ -370,23 +374,13 @@ void stagger_spool_rows(helix::ui::WidgetRef slot_widgets[], int count, const Am
 }
 } // namespace
 
-AmsDetailSlotResult ams_detail_create_slots(AmsDetailWidgets& w,
-                                            helix::ui::WidgetRef slot_widgets[], int max_slots,
-                                            int unit_index, lv_event_cb_t click_cb,
-                                            void* user_data) {
-    AmsDetailSlotResult result;
-    s_view_unit = unit_index;
-
-    if (!w.slot_grid)
-        return result;
-
-    // Determine slot count and offset from backend
+namespace {
+/// The lanes @p unit_index's view shows: how many (no more than @p max_slots) and the global
+/// index of the first. 0 lanes with no backend or none to show.
+int view_lane_count(int unit_index, int max_slots, int& slot_offset, helix::AmsSystemInfo& info) {
     int count = 0;
-    int slot_offset = 0;
-    helix::AmsSystemInfo info;
-
-    auto* backend = helix::AmsState::instance().get_backend();
-    if (backend) {
+    slot_offset = 0;
+    if (auto* backend = helix::AmsState::instance().get_backend()) {
         info = backend->get_system_info();
         if (unit_index >= 0 && unit_index < static_cast<int>(info.units.size())) {
             count = info.units[unit_index].slot_count;
@@ -395,14 +389,17 @@ AmsDetailSlotResult ams_detail_create_slots(AmsDetailWidgets& w,
             count = info.total_slots;
         }
     }
-
-    if (count <= 0)
-        return result;
     if (count > max_slots) {
         spdlog::warn("[AmsDetail] Clamping slot_count {} to max {}", count, max_slots);
         count = max_slots;
     }
+    return count;
+}
 
+/// The row @p count lanes of @p unit_index take in the slot container, at the size its width
+/// and the unit's fit give each spool; @p available_width is that width.
+AmsSlotLayout plan_slot_row(const AmsDetailWidgets& w, const helix::AmsSystemInfo& info,
+                            int unit_index, int count, int32_t& available_width) {
     // The row's layout comes from the slot container's width alone, so each slot is made for
     // it: a staggered row's labels stand in their slots from the start.
     // A tray-drawn unit whose selector the path draws (either of its drawings, open or
@@ -413,33 +410,50 @@ AmsDetailSlotResult ams_detail_create_slots(AmsDetailWidgets& w,
                     !drawn && shell && tray::unit_shell_face_art(*shell, count) != nullptr);
     lv_obj_t* slot_area = lv_obj_get_parent(w.slot_grid);
     lv_obj_update_layout(slot_area);
-    int32_t available_width = lv_obj_get_content_width(slot_area);
-    result.layout = helix::ui::ams_detail_slot_layout(available_width, count);
+    available_width = lv_obj_get_content_width(slot_area);
+    return helix::ui::ams_detail_slot_layout(available_width, count);
+}
 
-    // ams_slot_view.xml wires these to each slot's press, release and lost press.
-    lv_xml_register_event_cb(nullptr, "on_ams_detail_slot_pressed", slot_pressed_cb);
-    lv_xml_register_event_cb(nullptr, "on_ams_detail_slot_released", slot_released_cb);
-
+/// The room each label of @p unit_index's row keeps for its remaining line, 0 where the row shows
+/// none: no lane has one, the unit is drawn as itself, the spools stand in two rows, or lines all
+/// that wide would not stand side by side at the lanes' pitch. Taken for the longest reading a
+/// spool gives, so a number that changes changes no layout.
+int32_t remaining_line_room(const helix::AmsSystemInfo& info, int unit_index, int slot_offset,
+                            lv_obj_t* any_slot, int count, const AmsSlotLayout& layout) {
+    if (layout.spool_rows > 1 || !any_slot)
+        return 0;
+    int32_t room = 0;
     for (int i = 0; i < count; ++i) {
-        lv_obj_t* slot = static_cast<lv_obj_t*>(lv_xml_create(w.slot_grid, "ams_slot", nullptr));
-        if (!slot) {
-            spdlog::error("[AmsDetail] Failed to create ams_slot for index {}", i);
+        const helix::SlotInfo* slot = info.get_slot_global(slot_offset + i);
+        const std::string text = slot ? slot->remaining_lane_text() : std::string();
+        if (text.empty())
             continue;
-        }
-
-        int global_index = i + slot_offset;
-        ui_ams_slot_set_index(slot, global_index);
-        ui_ams_slot_set_layout_info(slot, i, count, 0, result.layout.spool_rows);
-
-        slot_widgets[i] = slot;
-        lv_obj_set_user_data(slot, reinterpret_cast<void*>(static_cast<intptr_t>(global_index)));
-        lv_obj_add_event_cb(slot, click_cb, LV_EVENT_CLICKED, user_data);
+        const char* longest = text.back() == 'm' ? "000m" : "0000 g";
+        room = std::max({room, helix::ui::ams_slot_remaining_width(any_slot, text.c_str()),
+                         helix::ui::ams_slot_remaining_width(any_slot, longest)});
     }
+    const int32_t pitch = layout.slot_width - layout.overlap;
+    if (room == 0 || room > pitch - theme_manager_get_spacing("space_xs") ||
+        unit_view_draws_art(info, unit_index, count))
+        return 0;
+    return room;
+}
 
-    result.slot_count = count;
+/// Lays the row's @p count slots out to @p layout: each one's place in the row, spools, label
+/// rows, widths, tap bands and the row's place in its container. @p remaining_w is the room its
+/// labels keep for their remaining lines (remaining_line_room()). Fills in @p layout's label rows.
+void size_slot_row(AmsDetailWidgets& w, helix::ui::WidgetRef slot_widgets[], int count,
+                   int32_t available_width, int32_t remaining_w, AmsSlotLayout& layout) {
+    s_tray.remaining_w = remaining_w;
+    for (int i = 0; i < count; ++i) {
+        if (!slot_widgets[i])
+            continue;
+        helix::ui::ams_slot_show_remaining(slot_widgets[i], remaining_w > 0);
+        ui_ams_slot_set_layout_info(slot_widgets[i], i, count, 0, layout.spool_rows);
+    }
     helix::ui::ams_detail_sync_slot_states(slot_widgets, count);
 
-    lv_obj_set_style_pad_column(w.slot_grid, result.layout.overlap > 0 ? -result.layout.overlap : 0,
+    lv_obj_set_style_pad_column(w.slot_grid, layout.overlap > 0 ? -layout.overlap : 0,
                                 LV_PART_MAIN);
 
     // A drawn unit's labels stand above it, each centered over its own spool with a short
@@ -460,34 +474,113 @@ AmsDetailSlotResult ams_detail_create_slots(AmsDetailWidgets& w,
         }
         // A unit with every lane empty keeps one row's height, so it stands the same size as
         // a filled one and does not grow when its lanes empty.
-        result.layout.label_rows =
-            std::max(count > 0 ? 1 : 0, over_lane_label_rows(slot_widgets, count, result.layout,
+        layout.label_rows =
+            std::max(count > 0 ? 1 : 0, over_lane_label_rows(slot_widgets, count, layout,
                                                              lv_obj_get_parent(w.slot_grid)));
         for (int i = 0; i < count; ++i) {
-            if (slot_widgets[i])
-                ui_ams_slot_set_layout_info(slot_widgets[i], i, count, result.layout.label_rows);
+            if (!slot_widgets[i])
+                continue;
+            // Counting the label rows gives the remaining lines up where they would cost one.
+            helix::ui::ams_slot_show_remaining(slot_widgets[i], s_tray.remaining_w > 0);
+            ui_ams_slot_set_layout_info(slot_widgets[i], i, count, layout.label_rows);
         }
     }
 
     // Center the row (and the box around it) in the slot container
-    lv_obj_set_style_pad_left(w.slot_grid, result.layout.centering_offset, LV_PART_MAIN);
-    size_lane_row(w, result.layout);
+    lv_obj_set_style_pad_left(w.slot_grid, layout.centering_offset, LV_PART_MAIN);
+    size_lane_row(w, layout);
 
     for (int i = 0; i < count; ++i) {
         if (slot_widgets[i]) {
-            lv_obj_set_width(slot_widgets[i], result.layout.slot_width);
+            lv_obj_set_width(slot_widgets[i], layout.slot_width);
             helix::ui::ams_slot_set_hit_band(slot_widgets[i],
-                                             helix::ui::ams_slot_hit_band(result.layout, i, count));
+                                             helix::ui::ams_slot_hit_band(layout, i, count));
         }
     }
-    stagger_spool_rows(slot_widgets, count, result.layout,
+    stagger_spool_rows(slot_widgets, count, layout,
                        helix::ui::ams_detail_spool_size(available_width, count));
+}
+} // namespace
+
+AmsDetailSlotResult ams_detail_create_slots(AmsDetailWidgets& w,
+                                            helix::ui::WidgetRef slot_widgets[], int max_slots,
+                                            int unit_index, lv_event_cb_t click_cb,
+                                            void* user_data) {
+    AmsDetailSlotResult result;
+    s_view_unit = unit_index;
+
+    if (!w.slot_grid)
+        return result;
+
+    int slot_offset = 0;
+    helix::AmsSystemInfo info;
+    const int count = view_lane_count(unit_index, max_slots, slot_offset, info);
+    if (count <= 0)
+        return result;
+
+    int32_t available_width = 0;
+    result.layout = plan_slot_row(w, info, unit_index, count, available_width);
+
+    // ams_slot_view.xml wires these to each slot's press, release and lost press.
+    lv_xml_register_event_cb(nullptr, "on_ams_detail_slot_pressed", slot_pressed_cb);
+    lv_xml_register_event_cb(nullptr, "on_ams_detail_slot_released", slot_released_cb);
+
+    for (int i = 0; i < count; ++i) {
+        lv_obj_t* slot = static_cast<lv_obj_t*>(lv_xml_create(w.slot_grid, "ams_slot", nullptr));
+        if (!slot) {
+            spdlog::error("[AmsDetail] Failed to create ams_slot for index {}", i);
+            continue;
+        }
+
+        int global_index = i + slot_offset;
+        ui_ams_slot_set_index(slot, global_index);
+        slot_widgets[i] = slot;
+        lv_obj_set_user_data(slot, reinterpret_cast<void*>(static_cast<intptr_t>(global_index)));
+        lv_obj_add_event_cb(slot, click_cb, LV_EVENT_CLICKED, user_data);
+    }
+
+    result.slot_count = count;
+    size_slot_row(
+        w, slot_widgets, count, available_width,
+        remaining_line_room(info, unit_index, slot_offset, slot_widgets[0], count, result.layout),
+        result.layout);
 
     spdlog::debug("[AmsDetail] Created {} slots (offset={}, width={}, overlap={}, center_pad={}, "
                   "scrolling width={})",
                   count, slot_offset, result.layout.slot_width, result.layout.overlap,
                   result.layout.centering_offset, result.layout.content_width);
 
+    return result;
+}
+
+AmsDetailSlotResult helix::ui::ams_detail_resize_slots(AmsDetailWidgets& w,
+                                                       helix::ui::WidgetRef slot_widgets[],
+                                                       int slot_count, int unit_index) {
+    AmsDetailSlotResult result;
+    if (!w.slot_grid || slot_count <= 0 || unit_index != s_view_unit)
+        return result;
+    int slot_offset = 0;
+    helix::AmsSystemInfo info;
+    if (view_lane_count(unit_index, INT32_MAX, slot_offset, info) != slot_count)
+        return result;
+    for (int i = 0; i < slot_count; ++i) {
+        if (!slot_widgets[i] || lv_obj_get_parent(slot_widgets[i]) != w.slot_grid)
+            return result;
+    }
+    int32_t available_width = 0;
+    result.layout = plan_slot_row(w, info, unit_index, slot_count, available_width);
+    // Two spool rows stagger slots made for them (stagger_spool_rows()): such a row is made new.
+    if (result.layout.spool_rows > 1)
+        return {};
+
+    result.slot_count = slot_count;
+    size_slot_row(w, slot_widgets, slot_count, available_width,
+                  remaining_line_room(info, unit_index, slot_offset, slot_widgets[0], slot_count,
+                                      result.layout),
+                  result.layout);
+
+    spdlog::debug("[AmsDetail] Resized {} slots (width={}, overlap={}, center_pad={})", slot_count,
+                  result.layout.slot_width, result.layout.overlap, result.layout.centering_offset);
     return result;
 }
 
@@ -636,13 +729,6 @@ void show_unit_view_art_spools(lv_obj_t* container, const helix::ui::WidgetRef s
         lv_obj_t* slot = slot_widgets[i];
         if (!slot)
             continue;
-        // The measured remaining length stands on a tray's front, which the art has not got:
-        // over the drawing it would fall on the lane numbers.
-        if (lv_obj_t* remaining = lv_obj_find_by_name(slot, "lane_remaining")) {
-            // DECLARATIVE_OK: as the spool below, per drawn lane
-            lv_obj_set_style_opa(remaining, art_draws_spools ? LV_OPA_TRANSP : LV_OPA_COVER,
-                                 LV_PART_MAIN);
-        }
         if (lv_obj_t* spool = lv_obj_find_by_name(slot, "lane_spool")) {
             // DECLARATIVE_OK: the art draws this lane's spool; the slot stays its tap target
             lv_obj_set_style_opa(spool, art_draws_spools ? LV_OPA_TRANSP : LV_OPA_COVER,
@@ -1150,6 +1236,9 @@ void lay_out_tray(AmsDetailWidgets& w, const helix::ui::WidgetRef slot_widgets[]
         return;
     s_tray.valid = false;
     s_tray.leader_count = 0;
+    // The compact badge form belongs to the labels' layout, which lays it out again below.
+    for (int i = 0; i < slot_count; ++i)
+        ui_ams_slot_set_tool_compact(slot_widgets[i].get(), false);
     if (unit_index != s_tray.unit_index)
         s_tray.pressed_lane = -1;
     lv_obj_t* container = lv_obj_get_parent(w.slot_grid);
@@ -1286,14 +1375,23 @@ bool helix::ui::ams_detail_lay_out_unit(AmsDetailWidgets& w,
                                         const helix::ui::WidgetRef slot_widgets[], int slot_count,
                                         int unit_index, lv_obj_t* canvas, int& passes,
                                         const std::function<void()>& relayout) {
-    ams_detail_update_tray(w, slot_widgets, slot_count, unit_index);
-    if (!helix::ui::ams_detail_sync_lane_entry(canvas, w.slot_grid) ||
-        passes >= helix::ui::kAmsDetailMaxRelayoutPasses)
-        return false;
-    ++passes;
-    relayout();
-    --passes;
-    return true;
+    bool relaid = false;
+    {
+        // The drawing is flattened once, when the outermost pass ends, at the size the passes
+        // settle at: each flat image decodes every layer, seconds on a slow board.
+        const helix::ui::UnitArtFlattenHold hold;
+        ams_detail_update_tray(w, slot_widgets, slot_count, unit_index);
+        if (helix::ui::ams_detail_sync_lane_entry(canvas, w.slot_grid) &&
+            passes < helix::ui::kAmsDetailMaxRelayoutPasses) {
+            ++passes;
+            relayout();
+            --passes;
+            relaid = true;
+        }
+    }
+    // The pill stands clear of the drawing's outline, read from its flat image.
+    update_env_pill();
+    return relaid;
 }
 
 bool ams_detail_setup_path_canvas(lv_obj_t* canvas, lv_obj_t* slot_grid, int unit_index) {
@@ -1749,24 +1847,20 @@ AmsError start_slot_clear(int slot, SlotClear& clear) {
     // PRE-WIPE info is passed as `original` because the commit's unlink
     // arm keys off original.spoolman_id.
     clear.original = backend->get_slot_info(slot);
-    SlotInfo& cleared = clear.cleared = clear.original;
-    cleared.material.clear();
-    cleared.color_rgb = kAmsDefaultSlotColor;
-    cleared.color_name.clear();
-    cleared.multi_color_hexes.clear();
-    cleared.color_mode.clear();
-    cleared.brand.clear();
-    // The catalog pick names a product of the material cleared above.
-    cleared.catalog_id.clear();
-    cleared.product_name.clear();
-    // Drops spoolman_id AND the filament/vendor handles: left behind,
-    // they feed a later repoint comparison against a spool this lane is
-    // no longer linked to.
-    cleared.clear_spoolman_link();
-    cleared.remaining_weight_g = -1;
-    cleared.total_weight_g = -1;
-    return AmsState::instance().commit_slot_edit(slot, clear.original, cleared);
+    clear.cleared = clear.original;
+    helix::ams::blank_slot_filament(
+        clear.cleared,
+        helix::ams::KeptOnClear{.material = false, .color = false, .temperatures = false});
+    return AmsState::instance().commit_slot_edit(slot, clear.original, clear.cleared);
 }
+
+namespace {
+void notify_slot_cleared(int slot) {
+    const AmsBackend* backend = AmsState::instance().get_backend();
+    NOTIFY_INFO(lv_tr("{} spool cleared"),
+                active_tool_lane_label(helix::lane_noun_for(*backend, slot), slot));
+}
+} // namespace
 
 void finish_slot_clear(const SlotClear& clear) {
     AmsBackend* backend = AmsState::instance().get_backend();
@@ -1786,11 +1880,10 @@ void finish_slot_clear(const SlotClear& clear) {
     // of it. Backends whose firmware keeps its own per-slot profile
     // clear that here too.
     backend->clear_slot_override(clear.slot);
-    NOTIFY_INFO(lv_tr("{} spool cleared"),
-                active_tool_lane_label(helix::lane_noun_for(*backend, clear.slot), clear.slot));
+    notify_slot_cleared(clear.slot);
 }
 
-bool clear_slot_spool(int slot) {
+bool clear_slot_spool(int slot, bool record_only) {
     if (const std::string refusal = clear_slot_refusal(slot); !refusal.empty()) {
         NOTIFY_WARNING("{}", refusal);
         return false;
@@ -1810,9 +1903,12 @@ bool clear_slot_spool(int slot) {
         return true;
     }
     SlotClear clear;
-    const AmsError error = start_slot_clear(slot, clear);
+    const AmsError error =
+        record_only ? AmsState::instance().drop_slot_record(slot) : start_slot_clear(slot, clear);
     const bool cleared = error.success() || error.partially_applied;
-    if (cleared) {
+    if (cleared && record_only) {
+        notify_slot_cleared(slot);
+    } else if (cleared) {
         finish_slot_clear(clear);
     }
     if (!error.success()) {
@@ -1830,6 +1926,7 @@ bool ams_dispatch_backend_action(AmsContextMenu::MenuAction action, int slot, lv
     case MenuAction::RECOVER_POSITION:
     case MenuAction::CHECK_GATE:
     case MenuAction::PRELOAD:
+    case MenuAction::FEED_FILAMENT:
     case MenuAction::LOAD_MEASURED:
     case MenuAction::CLEAR_SPOOL:
     case MenuAction::MOUNT:
@@ -1938,10 +2035,23 @@ bool ams_dispatch_backend_action(AmsContextMenu::MenuAction action, int slot, lv
         break;
     }
 
+    case MenuAction::FEED_FILAMENT:
+        AmsLaneFeedOverlay::show_for(slot, std::move(load_back));
+        break;
+
     case MenuAction::LOAD_MEASURED: {
-        AmsError error = backend->load_filament_measured(slot);
-        if (error.result != AmsResult::SUCCESS) {
-            notify_ams_error(error, lv_tr("Load failed"));
+        auto measured = [slot]() {
+            AmsBackend* live = AmsState::instance().get_backend();
+            if (!live) {
+                return;
+            }
+            AmsError error = live->load_filament_measured(slot);
+            if (error.result != AmsResult::SUCCESS) {
+                notify_ams_error(error, lv_tr("Load failed"));
+            }
+        };
+        if (!helix::ui::ask_load_material(backend, slot, measured)) {
+            measured();
         }
         break;
     }
@@ -1978,6 +2088,8 @@ struct InsertOfferSnapshot {
 struct InsertOffer {
     InsertOfferSnapshot shown;
     std::chrono::steady_clock::time_point asked_at;
+    std::string firmware_material; ///< Empty for an insert
+    std::function<void()> same_spool;
 };
 
 /// A flapping gate sensor reports an insert on every rising edge, so the same
@@ -2002,13 +2114,41 @@ void clear_if_lane_unchanged(int slot) {
         return;
     }
     const InsertOfferSnapshot shown = it->second.shown;
+    const bool record_only = !it->second.firmware_material.empty();
     offers.erase(it);
     auto* backend = helix::AmsState::instance().get_backend();
     if (!backend || !(InsertOfferSnapshot::of(backend->get_slot_info(slot)) == shown)) {
         spdlog::debug("[AMS] Slot {} changed since the same-spool notice; Clear ignored", slot);
         return;
     }
+    if (record_only) {
+        (void)clear_slot_spool(slot, record_only);
+        return;
+    }
     ams_dispatch_backend_action(AmsContextMenu::MenuAction::CLEAR_SPOOL, slot, nullptr);
+}
+
+/// The notice's X: the lane still holds the spool its record describes.
+void keep_lane_record(int slot) {
+    auto& offers = insert_offers();
+    const auto it = offers.find(slot);
+    // An insert's answer is remembered by the offer itself, for its quiet time.
+    if (it == offers.end() || it->second.firmware_material.empty()) {
+        return;
+    }
+    const auto same_spool = std::move(it->second.same_spool);
+    offers.erase(it);
+    if (same_spool) {
+        same_spool();
+    }
+}
+
+void on_insert_offer_clear(void* user_data) {
+    clear_if_lane_unchanged(static_cast<int>(reinterpret_cast<intptr_t>(user_data)));
+}
+
+void on_insert_offer_closed(void* user_data) {
+    keep_lane_record(static_cast<int>(reinterpret_cast<intptr_t>(user_data)));
 }
 
 } // namespace
@@ -2034,10 +2174,15 @@ bool insert_prompt_claimed(int slot) {
     return insert_prompt_claims().count(slot) != 0;
 }
 
-void offer_clear_after_unverified_insert(int slot) {
+void offer_clear_after_unverified_insert(int slot, const std::string& firmware_material,
+                                         std::function<void()> same_spool) {
     if (insert_prompt_claimed(slot)) {
         spdlog::debug("[AMS] Slot {} insert belongs to the slot editor; no same-spool notice",
                       slot);
+        return;
+    }
+    // Only the plain insert question has a switch: a changed material is a warning.
+    if (firmware_material.empty() && !SettingsManager::instance().get_ams_ask_same_spool()) {
         return;
     }
     auto* backend = helix::AmsState::instance().get_backend();
@@ -2055,29 +2200,38 @@ void offer_clear_after_unverified_insert(int slot) {
     const auto snapshot = InsertOfferSnapshot::of(info);
     const auto now = std::chrono::steady_clock::now();
     auto& offers = insert_offers();
-    if (const auto it = offers.find(slot); it != offers.end() && it->second.shown == snapshot &&
-                                           now - it->second.asked_at < kInsertOfferQuiet) {
+    const auto it = offers.find(slot);
+    // An insert has its question already while one about a changed material is open.
+    if (it != offers.end() && it->second.shown == snapshot &&
+        (firmware_material.empty() || it->second.firmware_material == firmware_material) &&
+        now - it->second.asked_at < kInsertOfferQuiet) {
         spdlog::debug("[AMS] Slot {} same-spool notice already asked; not re-raised", slot);
         return;
     }
-    offers[slot] = {snapshot, now};
+    // The slot rides in user_data by value: the toast can outlive any object
+    // that could own it, and the dispatch re-checks every guard at tap time.
+    void* const lane = reinterpret_cast<void*>(static_cast<intptr_t>(slot));
+    if (it != offers.end() && it->second.firmware_material.empty() && !firmware_material.empty()) {
+        // An identical notice only restarts the open one, which would keep the
+        // insert's dismiss timer.
+        ToastManager::instance().hide(on_insert_offer_clear, lane);
+    }
+    offers[slot] = {snapshot, now, firmware_material, std::move(same_spool)};
     const std::string message =
         fmt::format(lv_tr("Same spool in {}? Tap Clear if it is a new one."),
                     active_tool_lane_label(helix::lane_noun_for(*backend, slot), slot));
-    // The slot rides in user_data by value: the toast can outlive any object
-    // that could own it, and the dispatch re-checks every guard at tap time.
+    // A changed material can be days old when someone reaches the screen, so
+    // that question waits; an insert has its user standing at the printer.
     ToastManager::instance().show_with_action(
-        ToastSeverity::INFO, message.c_str(), lv_tr("Clear"),
-        [](void* user_data) {
-            clear_if_lane_unchanged(static_cast<int>(reinterpret_cast<intptr_t>(user_data)));
-        },
-        reinterpret_cast<void*>(static_cast<intptr_t>(slot)), 10000);
+        ToastSeverity::INFO, message.c_str(), lv_tr("Clear"), on_insert_offer_clear, lane,
+        firmware_material.empty() ? 10000 : 0, on_insert_offer_closed);
 }
 
 namespace {
 const UiRequestRegistration s_insert_offer_registration{
-    UiRequestKind::OfferClearAfterUnverifiedInsert,
-    [](const UiRequest& request) { offer_clear_after_unverified_insert(request.slot); }};
+    UiRequestKind::OfferClearAfterUnverifiedInsert, [](const UiRequest& request) {
+        offer_clear_after_unverified_insert(request.slot, request.text, request.declined);
+    }};
 } // namespace
 
 } // namespace ui

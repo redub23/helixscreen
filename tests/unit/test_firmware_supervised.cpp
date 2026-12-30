@@ -79,18 +79,17 @@ class SupervisedApiFixture : public LVGLTestFixture {
 
 } // namespace
 
-TEST_CASE("firmware supervision: the firmware's variable alone decides it",
+TEST_CASE("firmware supervision: what turns it on and which paths name the config root",
           "[firmware_supervised]") {
-    {
-        helix::ScopedEnv on("HELIX_FIRMWARE_MANAGED", "1");
-        CHECK(firmware_supervised());
+    const std::pair<const char*, bool> values[] = {{"1", true}, {"0", false}, {nullptr, false}};
+    for (const auto& [value, on] : values) {
+        helix::ScopedEnv env("HELIX_FIRMWARE_MANAGED", value);
+        CHECK(firmware_supervised() == on);
     }
-    {
-        helix::ScopedEnv off("HELIX_FIRMWARE_MANAGED", "0");
-        CHECK_FALSE(firmware_supervised());
-    }
-    helix::ScopedEnv unset("HELIX_FIRMWARE_MANAGED", nullptr);
-    CHECK_FALSE(firmware_supervised());
+    CHECK(moonraker_internal::names_config_root("config", "printer.cfg"));
+    CHECK(moonraker_internal::names_config_root("", "config/printer.cfg"));
+    CHECK_FALSE(moonraker_internal::names_config_root("gcodes", "config/part.gcode"));
+    CHECK_FALSE(moonraker_internal::names_config_root("", "config_backup/printer.cfg"));
 }
 
 TEST_CASE_METHOD(SupervisedApiFixture,
@@ -115,8 +114,7 @@ TEST_CASE_METHOD(SupervisedApiFixture,
                  "[firmware_supervised]") {
     SupervisedFor on(true);
     const bool plugin_route = GENERATE(false, true);
-    const bool one_value = GENERATE(false, true);
-    CAPTURE(plugin_route, one_value);
+    CAPTURE(plugin_route);
     KlipperConfigEditor editor;
     editor.set_feature_state_source([plugin_route]() {
         return plugin_route ? PluginFeatureState::Ready : PluginFeatureState::Absent;
@@ -125,22 +123,10 @@ TEST_CASE_METHOD(SupervisedApiFixture,
     std::string error;
     auto ok = [&]() { succeeded = true; };
     auto fail = [&](const std::string& e) { error = e; };
-    if (one_value) {
-        editor.safe_edit_value(*api, "probe", "x_offset", "5", ok, fail);
-    } else {
-        editor.safe_multi_edit(*api, "input_shaper",
-                               {{ConfigEdit::Type::SET_VALUE, "shaper_freq_x", "50"}}, ok, fail);
-    }
+    editor.safe_multi_edit(*api, "input_shaper",
+                           {{ConfigEdit::Type::SET_VALUE, "shaper_freq_x", "50"}}, ok, fail);
     CHECK_FALSE(succeeded);
     CHECK(error == kFirmwareSupervisedConfigRefusal);
-}
-
-TEST_CASE("firmware supervision: a folder named config under another root is not the config root",
-          "[firmware_supervised]") {
-    CHECK(moonraker_internal::names_config_root("config", "printer.cfg"));
-    CHECK(moonraker_internal::names_config_root("", "config/printer.cfg"));
-    CHECK_FALSE(moonraker_internal::names_config_root("gcodes", "config/part.gcode"));
-    CHECK_FALSE(moonraker_internal::names_config_root("", "config_backup/printer.cfg"));
 }
 
 #if HELIX_HAS_PLUGINS

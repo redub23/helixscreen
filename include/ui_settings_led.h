@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include "ui_dropdown_subjects.h"
+
 #include "core/observer_guard.h"
 #include "core/static_panel_registry.h"
 #include "core/subject.h"
@@ -46,6 +48,11 @@ const std::vector<LedStateRow>& led_state_rows();
 /// The action types a state may take now, in the dropdown's order: off and brightness
 /// always; color, effect, WLED preset and macro where the devices it applies to can.
 std::vector<std::string> led_action_types();
+
+/// What a state does, as its row shows it. A color on lights that have none only sets their
+/// brightness, so it reads as brightness there.
+helix::led::LedStateAction led_shown_action(const std::string& state_key,
+                                            const std::vector<std::string>& types);
 
 /// The dropdown's English label for an action type ("" for none).
 const char* led_action_label(const std::string& type);
@@ -229,8 +236,7 @@ class LedSettingsOverlay : public OverlayBase {
         "led_macro_draft_preset_text", helix::xml::IndexedSubjectPool::Type::String};
     /// Detected LED macros plus "Custom...", one per line: every macro field's options.
     helix::Subject macro_field_options_{};
-    char macro_field_options_buf_[2048]{};
-    helix::Subject macro_count_{};
+    helix::ui::SizedOptions macro_field_options_buf_;
     helix::Subject macro_discovered_count_{};
     /// Automatic LED Control's rows (led_auto_state_row.xml), one slot per
     /// kStateRows entry: the action dropdown's row, which controls show, and
@@ -255,7 +261,7 @@ class LedSettingsOverlay : public OverlayBase {
     char auto_effect_options_buf_[2048]{};
     helix::Subject auto_effect_count_{};
     helix::Subject auto_macro_options_{};
-    char auto_macro_options_buf_[2048]{};
+    helix::ui::SizedOptions auto_macro_options_buf_;
     helix::Subject auto_macro_count_{};
     std::vector<std::string> action_type_options_; // Maps dropdown index to action type string
     int editing_macro_index_ = -1;                 // -1 = no macro device being edited

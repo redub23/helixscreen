@@ -59,6 +59,7 @@
 #include "stepper_resonance_calibration.h"
 #include "system/crash_handler.h"
 #include "timelapse_state.h"
+#include "tool_heaters.h"
 #include "unit_conversions.h"
 #include "z_offset_persistence.h"
 
@@ -431,6 +432,10 @@ void PrinterState::apply_klippy_status(const json& webhooks, double eventtime,
     if (network_state().apply_webhooks(webhooks, eventtime, from_cached_snapshot, frame_epoch)) {
         calibration_state().reset_klippy_volatile();
     }
+}
+
+void PrinterState::mark_status_unproven() {
+    print_state().mark_status_unproven();
 }
 
 void PrinterState::update_from_status(const json& state, double eventtime,
@@ -1169,4 +1174,8 @@ void PrinterState::apply_dynamic_options() {
 void PrinterState::set_active_printer_name(const std::string& name) {
     lv_subject_set_string(&active_printer_name_, name.c_str());
     spdlog::debug("[PrinterState] Active printer name set to: '{}'", name);
+}
+
+std::string PrinterState::fan_command(const std::string& fan, double speed_percent) const {
+    return helix::tool_heaters::fan_command(*discovery_, fan, speed_percent);
 }

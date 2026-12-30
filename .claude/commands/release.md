@@ -50,12 +50,17 @@ All of these must pass. If ANY fails, STOP and tell the user why.
 commits CI ran on for the last 30 pushes to `$BRANCH`, newest first, and prints the first
 one still on `origin/$BRANCH` whose push-triggered runs have all completed as `success` or
 `skipped`, with `Build` and `Code Quality` (the two that run on every push) among them as
-`success`. A run still in progress, failed or cancelled disqualifies the commit. When the
+`success`. A run still in progress, failed or cancelled disqualifies the commit, except
+`Apple Builds` (macOS and iOS), which only prints a note when it failed. When the
 newest push has only cancelled runs, it exits 3 and prints `gh run rerun <id>` for each:
 rerun them and resolve again once they finish (`--walk-past-cancelled` takes an older
 commit instead); path-filtered workflows such as `XML Lint` count when they ran. `--require` changes
 the required set, `--depth` the window. The release then never waits on the tip: it ships
 what CI has already proven, and whatever landed since rides the next release.
+
+**Fill the release caches now**, so they are ready at the tag about 90 minutes later:
+`gh workflow run ccache-warm.yml --ref main`. It saves them only when started by hand; a
+tag without it builds the heavy platforms cold.
 
 Show the user `RELEASE_SHA`, its subject, and the `RELEASE_SHA..origin/$BRANCH` list, so
 it is clear what this release does NOT contain. If that list holds something the user
@@ -189,7 +194,7 @@ durations; logs are in `build/land-gate/`.
 - A missing `.venv` is `make venv-setup`, not a reason to skip the UI step.
 
 On a release line without `make land-gate`, run `make test-all` and
-`.venv/bin/python -m pytest tests/ui/ -v --ignore=tests/ui/test_screens.py -m "not slow"`
+`.venv/bin/python -m pytest tests/ui/ -v -m "not slow"`
 instead, and `make regen-xml-schema && make lint-xml` for the schema.
 
 ### Release-only builds

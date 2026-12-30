@@ -7,6 +7,7 @@
 #include "json_utils.h"
 #include "macro_param_cache.h"
 #include "printer_discovery.h"
+#include "tool_heaters.h"
 #include "zmod_color_status.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -144,6 +145,16 @@ struct Provider {
     /// feed_gcode and unload_gcode mount a docked head themselves: each one is a
     /// tool change, which a paused print must not get.
     bool feed_mounts_head;
+    /// Homing initializes [toolchanger], and a swap homes first.
+    bool homing_initializes = false;
+    /// Status object of a feeder with one channel per lane, and how to read it out of
+    /// a status frame; nullptr for a machine without one.
+    const char* lane_feed_object = nullptr;
+    std::optional<LaneFeedReading> (*read_lane_feed)(const nlohmann::json& status) = nullptr;
+    /// Its maker and its slicer profile call the tools by their G-code names.
+    bool labeled_by_gcode = false;
+    /// ToolCommands::remaps_tool_gcode.
+    bool remaps_tool_gcode = false;
 };
 
 // MedusaHC
@@ -389,6 +400,20 @@ std::string zr_clean_gcode(const PrinterDiscovery& hw) {
     return hw.has_macro("WIPE_NOZZLE") ? "WIPE_NOZZLE" : "";
 }
 
+// Sovol M1D: a fixed head plus a dock of nozzles, on klipper-toolchanger. _T_INNER, the
+// macro under its T<n>, homes, parks the other carriage and picks the nozzle up;
+// SELECT_TOOL alone only moves the bookkeeping and leaves the old nozzle on the carriage.
+// T<n> goes through the print's nozzle map first, so T3 can pick up nozzle 5. MAP=0 names
+// the nozzle itself, and stock firmware without a map ignores it. Nothing unmounts to an
+// empty carriage. Its homing_override ends in INITIALIZE_TOOLCHANGER.
+bool m1d_detect(const PrinterDiscovery& hw) {
+    return tool_heaters::is_sovol_m1d(hw) && hw.has_tool_changer() && hw.has_macro("_T_INNER");
+}
+
+constexpr const char* kM1dFeederObject = "auxiliary_feed";
+
+std::optional<LaneFeedReading> m1d_read_lane_feed(const nlohmann::json& status);
+
 const std::vector<Provider>& providers() {
     static const std::vector<Provider> table = {
         // T<n> and DROP_TOOL swap tools on every MedusaHC, with or without
@@ -417,6 +442,29 @@ const std::vector<Provider>& providers() {
          /*resume_min_nozzle_c=*/0, zr_clean_gcode, /*resume_command=*/nullptr,
          /*toolchanger_is_a_view=*/true, ToolheadStyle::AUTO, zr_unload_gcode,
          /*feed_mounts_head=*/true},
+        {"Sovol M1D",
+         m1d_detect,
+         /*status_objects=*/nullptr,
+         nullptr,
+         nullptr,
+         "_T_INNER MAP=0 T=",
+         /*unselect_gcode=*/nullptr,
+         /*owns_swap=*/true,
+         nullptr,
+         nullptr,
+         /*feeds_through_mount=*/false,
+         /*resume_min_nozzle_c=*/0,
+         nullptr,
+         /*resume_command=*/nullptr,
+         /*toolchanger_is_a_view=*/false,
+         ToolheadStyle::AUTO,
+         /*unload_gcode=*/nullptr,
+         /*feed_mounts_head=*/false,
+         /*homing_initializes=*/true,
+         kM1dFeederObject,
+         m1d_read_lane_feed,
+         /*labeled_by_gcode=*/true,
+         /*remaps_tool_gcode=*/true},
     };
     return table;
 }
@@ -493,6 +541,44 @@ void set_dock(std::vector<std::optional<bool>>& docks, int index, bool seated) {
         docks.resize(static_cast<size_t>(index) + 1);
     }
     docks[static_cast<size_t>(index)] = seated;
+}
+
+/// Sovol's feeder serves T1-T6 from channels 1-6; the fixed head T0 has no channel.
+/// `nozzle_to_channel` is keyed by nozzle number, which is the tool number, and
+/// `switch_states` lists the channels in order.
+std::optional<LaneFeedReading> m1d_read_lane_feed(const nlohmann::json& status) {
+    const auto* feed = helix::json_util::find_object(status, kM1dFeederObject);
+    if (feed == nullptr) {
+        return std::nullopt;
+    }
+    LaneFeedReading r;
+    if (const auto* map = helix::json_util::find_object(*feed, "nozzle_to_channel")) {
+        r.tool_channels.emplace();
+        for (const auto& [nozzle, channel] : map->items()) {
+            const auto tool = helix::text_io::parse_leading<int>(nozzle);
+            if (tool && channel.is_number_integer()) {
+                r.tool_channels->emplace(*tool, channel.get<int>());
+            }
+        }
+    }
+    if (const auto* switches = helix::json_util::find_array(*feed, "switch_states")) {
+        r.channel_filament.emplace();
+        int channel = 0;
+        for (const auto& closed : *switches) {
+            ++channel;
+            if (closed.is_boolean()) {
+                r.channel_filament->emplace(channel, closed.get<bool>());
+            }
+        }
+    }
+    r.channel = int_field(*feed, "current_channel");
+    r.loading = bool_field(*feed, "loading");
+    r.unloading = bool_field(*feed, "unloading");
+    // The object also carries pulse counts that change several times a second in a print.
+    if (!r.tool_channels && !r.channel_filament && !r.channel && !r.loading && !r.unloading) {
+        return std::nullopt;
+    }
+    return r;
 }
 
 /// Read the [medusahc] object.
@@ -604,7 +690,9 @@ bool tools_named_by_gcode(const std::vector<std::string>& tool_names) {
 }
 
 helix::ui::ToolNumberStyle tool_number_style(const PrinterDiscovery& hw) {
-    if (hw.has_tool_changer() && !present(hw) && tools_named_by_gcode(hw.tool_names())) {
+    const Provider* p = match(hw);
+    if (hw.has_tool_changer() && (!p || p->labeled_by_gcode) &&
+        tools_named_by_gcode(hw.tool_names())) {
         return helix::ui::ToolNumberStyle::Gcode;
     }
     return helix::ui::ToolNumberStyle::Physical;
@@ -934,6 +1022,16 @@ bool resume_rule_in_force(const ResumeRule& rule) {
            MacroParamCache::instance().macro_runs("RESUME", rule.command);
 }
 
+std::vector<std::string> fixed_head_extruders(const PrinterDiscovery& hw) {
+    if (hw.has_tool_changer() || hw.tool_objects_reported() || present(hw)) {
+        return {};
+    }
+    // The order ToolState::init_tools() numbers the same extruders in.
+    std::vector<std::string> extruders = hw.tool_extruder_names();
+    std::sort(extruders.begin(), extruders.end());
+    return extruders;
+}
+
 ToolCommands resolve_tool_commands(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
     // klipper-toolchanger present means SELECT_TOOL/UNSELECT_TOOL exist and are
@@ -953,6 +1051,8 @@ ToolCommands resolve_tool_commands(const PrinterDiscovery& hw) {
     c.select_prefix = (p && p->select_prefix) ? p->select_prefix : "T";
     c.unselect = (p && p->unselect_gcode) ? p->unselect_gcode(hw) : "";
     c.initialize_available = hw.has_tool_changer() && !(p && p->toolchanger_is_a_view);
+    c.homing_initializes = p && p->homing_initializes;
+    c.remaps_tool_gcode = p && p->remaps_tool_gcode;
     return c;
 }
 
@@ -1057,7 +1157,20 @@ std::vector<std::string> feeder_macro_candidates(const PrinterDiscovery& hw) {
 
 std::vector<std::string> required_status_objects(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
-    return p && p->status_objects ? p->status_objects(hw) : std::vector<std::string>{};
+    std::vector<std::string> objects =
+        p && p->status_objects ? p->status_objects(hw) : std::vector<std::string>{};
+    if (resolve_lane_feed(hw).present) {
+        objects.emplace_back(p->lane_feed_object);
+    }
+    return objects;
+}
+
+LaneFeed resolve_lane_feed(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    if (!p || !p->read_lane_feed || !printer_has_object(hw, p->lane_feed_object)) {
+        return {};
+    }
+    return LaneFeed{true, p->name, p->read_lane_feed};
 }
 
 ToolFeed resolve_tool_feed(const PrinterDiscovery& hw) {

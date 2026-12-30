@@ -13,6 +13,7 @@
 // No LVGL.
 
 #include "calibration_catalog.h"
+#include "json_fwd.h"
 
 #include <array>
 #include <cstddef>
@@ -38,6 +39,9 @@ enum class RoutineOp : uint8_t {
     PositionedGcode,
     Prompt,     ///< ask the owner to do something by hand, then wait for their tap
     PowerCycle, ///< ask for a power cycle and pick up again once the printer is back
+    /// SAVE_CONFIG, done once Klipper is back from the restart it causes. Reached
+    /// only when every action before it finished, so a failed run saves nothing.
+    SaveConfig,
 };
 
 /// The picture beside a routine's instruction. The values are
@@ -48,6 +52,43 @@ enum class RoutineArt : uint8_t {
     Power = 2, ///< the printer's power switch
 };
 
+/// How a command's own console lines say how far along it is: a line that
+/// begins with `prefix` and a number places the command between `start` and
+/// `end` on one axis, and a line that begins with `done_prefix` says it is
+/// finished. The range is read from the printer's config when it is there.
+struct ProgressSource {
+    /// Without Klipper's "// " prefix. The number follows it directly.
+    const char* prefix;
+    const char* done_prefix;
+    /// Where the printer's config keeps the range's two ends: a section and
+    /// the keys in it. Their values are numbers on the same axis as the lines.
+    const char* section;
+    const char* start_key;
+    const char* end_key;
+    /// The ends when the config does not give them.
+    double start_fallback;
+    double end_fallback;
+};
+
+/// The two ends of a ProgressSource's range, as numbers on the lines' axis.
+struct ProgressRange {
+    double start = 0.0;
+    double end = 0.0;
+};
+
+/// @p source's range from the printer's config (IMoonrakerAPI::query_configfile's
+/// answer, section -> key -> value as text or number); each end the config
+/// does not give is the source's fallback.
+[[nodiscard]] ProgressRange progress_range(const ProgressSource& source,
+                                           const nlohmann::json& config);
+
+/// How far through its command @p line says the printer is, 0 to 1: a line
+/// that begins with the source's prefix and a number is that number's place in
+/// @p range, clamped; its done_prefix line is 1. nullopt for any other line,
+/// or while the range has no length.
+[[nodiscard]] std::optional<double>
+progress_fraction(const ProgressSource& source, std::string_view line, const ProgressRange& range);
+
 /// One action of a routine. Every string is untranslated English except
 /// `waits_reply` and `done_reply`, the firmware's own words; the screen passes
 /// the rest through lv_tr().
@@ -56,7 +97,7 @@ struct RoutineAction {
     /// Gcode and PositionedGcode: the command. Prompt: what the owner does.
     /// PowerCycle: what the owner does to cycle the power.
     const char* text = "";
-    /// Gcode and PositionedGcode: the step line while the command runs.
+    /// Gcode, PositionedGcode and SaveConfig: the step line while the command runs.
     const char* phase = "";
     /// Prompt and PowerCycle: the picture beside the instruction.
     RoutineArt art = RoutineArt::None;
@@ -73,11 +114,16 @@ struct RoutineAction {
     const char* done_reply = "";
     /// PowerCycle: what the screen says once the printer is back.
     const char* back_prompt = "";
+    /// Gcode: the console lines that say how far the command has got; null
+    /// when the screen can only count finished actions.
+    const ProgressSource* progress = nullptr;
 };
 
 [[nodiscard]] constexpr RoutineAction routine_gcode(const char* command, const char* phase,
-                                                    uint32_t timeout_ms = 0) {
-    return {RoutineOp::Gcode, command, phase, RoutineArt::None, "", timeout_ms, "", "", ""};
+                                                    uint32_t timeout_ms = 0,
+                                                    const ProgressSource* progress = nullptr) {
+    return {RoutineOp::Gcode, command, phase, RoutineArt::None, "", timeout_ms, "", "", "",
+            progress};
 }
 [[nodiscard]] constexpr RoutineAction
 routine_positioned_gcode(const char* command, const char* phase, uint32_t timeout_ms,
@@ -90,21 +136,32 @@ routine_positioned_gcode(const char* command, const char* phase, uint32_t timeou
             timeout_ms,
             waits_reply,
             done_reply,
-            ""};
+            "",
+            nullptr};
 }
 [[nodiscard]] constexpr RoutineAction routine_prompt(RoutineArt art, const char* text,
                                                      const char* button) {
-    return {RoutineOp::Prompt, text, "", art, button, 0, "", "", ""};
+    return {RoutineOp::Prompt, text, "", art, button, 0, "", "", "", nullptr};
 }
 [[nodiscard]] constexpr RoutineAction routine_power_cycle(const char* hint, const char* back_prompt,
                                                           const char* button) {
-    return {RoutineOp::PowerCycle, hint, "", RoutineArt::Power, button, 0, "", "", back_prompt};
+    return {RoutineOp::PowerCycle, hint,   "", RoutineArt::Power, button, 0, "", "",
+            back_prompt,           nullptr};
+}
+
+[[nodiscard]] constexpr RoutineAction routine_save_config(const char* phase) {
+    return {
+        RoutineOp::SaveConfig, "SAVE_CONFIG", phase, RoutineArt::None, "", 0, "", "", "", nullptr};
 }
 
 /// Whether a console @p line is exactly the firmware's reply @p reply, once
 /// Klipper's "// " respond_info prefix and trailing spaces are set aside, so
 /// "...axes=Z" never matches a line for Z1. An empty @p reply matches nothing.
 [[nodiscard]] bool firmware_reply_is(std::string_view line, std::string_view reply);
+
+/// A console @p line as the firmware worded it: without Klipper's "// "
+/// respond_info prefix and trailing spaces.
+[[nodiscard]] std::string firmware_reply_text(std::string_view line);
 
 /// Whether a console @p line from the firmware is the reply @p reply
 /// (RoutineAction::waits_reply): it begins with it once Klipper's "// "
@@ -150,10 +207,12 @@ struct RoutineInfo {
     PrereqSet prereqs;
 };
 
-/// Every routine, in run order. The catalog runs them ahead of its own steps.
+/// Every routine with a catalog step of its own, in run order. The catalog runs them ahead of its
+/// own steps.
 [[nodiscard]] const std::array<RoutineInfo, kRoutineCount>& routine_infos();
 
-/// The routine @p id, or nullptr for an id that is not a routine.
+/// The routine @p id, or nullptr for an id that is not a routine. Also knows
+/// "input_shaper", the catalog's own step, for firmware_measures_shapers().
 [[nodiscard]] const RoutineInfo* routine_info(std::string_view id);
 
 /// Whether a K2's firmware offers CALIBRATE_CUT_POS, as a gcode_macro (stock) or
@@ -163,7 +222,14 @@ struct RoutineInfo {
 /// device menu's Calibrate Cutter button.
 [[nodiscard]] bool k2_cutter_calibration_available(const PrinterDiscovery& hw);
 
-/// The routines this printer's firmware offers, in routine_infos() order.
+/// Whether only the firmware's own routine measures this printer's input shapers:
+/// its heads sit on separate carriages, each with its own accelerometer and its own
+/// saved shapers, which HelixScreen's X/Y test and [input_shaper] save know nothing
+/// about. True also when the routine itself is missing (find_routine() says).
+[[nodiscard]] bool firmware_measures_shapers(const PrinterDiscovery& hw);
+
+/// The routines this printer's firmware offers, in routine_infos() order, then its
+/// input shaper routine.
 [[nodiscard]] std::vector<Routine> available_routines(const PrinterDiscovery& hw);
 
 /// The ids of available_routines(), for CatalogInputs::routines.

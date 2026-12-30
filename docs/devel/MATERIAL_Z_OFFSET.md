@@ -145,8 +145,16 @@ refuses anything ending in `SAVE_CONFIG` while a job holds the machine.
   has run since Klipper started (`apply_count > 0`). Before then the material is unknown
   and **no save is offered** (`save_withheld()`): with the feature on, the machine-wide
   save is never the fallback, because the start macro would re-apply on top of the fold.
-- **`_START_PRINT_VARS`:** the first filament of the current or last print's file, which is
-  what the slicer passes as `MATERIAL=`.
+- **`_START_PRINT_VARS`:** the `MATERIAL=` on the current or last print's own start call, read
+  from the head of the file (`ActivePrintMediaManager::note_start_material()`,
+  `gcode::print_start_param()`). The metadata's filament list names every filament of the project,
+  printed or not, so its first entry is only the fallback: for a file with no `START_PRINT` or
+  `PRINT_START` call, and a `.3mf` archive. Until the read answers, no save is offered. The
+  read is a window around Moonraker's `gcode_start_byte`, past any thumbnails; when the metadata
+  fails or has no start byte it is the first 200 KB. A read that fails twice, or a first 200 KB
+  that ends before a start call, leaves the material unknown (`material_unreadable()`): Save stays offered for
+  the user's own Z steps, writes nothing, never folds into the probe, and says which value to
+  enter by hand in the Settings overlay.
 - **An empty material** (the slicer passed none) is DEFAULT, for applying and for saving.
 
 `current_save_availability()` asks the same target: with the feature on, the offset is
@@ -164,14 +172,14 @@ machine-wide save restarts Klipper, so a job holding the machine refuses it, in
 restarts nothing, so it goes through. Every Save button (header, Controls, both home-widget
 sizes) is one button guarded by `z_offset_save_motion_blocked`, published beside
 `z_offset_save_available` and 1 only while the route would be refused. The toolhead census
-counts that binding as a guard (`kDerivedGuards` in `tests/unit/test_job_holds_machine.cpp`),
+counts that binding as a guard (`DERIVED` in `scripts/check_toolhead_census.py`),
 so the buttons stay classified exactly as they were with `moves_machine="true"`.
 
 Why not `moves_machine`: that attribute binds the button to `machine_motion_blocked`
 unconditionally, so it would grey a per-material Save during the very print it exists for.
 Two buttons (one guarded, one not) would fork the UI and leave an unguarded path. The derived
 subject keeps one button whose guard is exactly the route's answer, and the census allowlist
-(`kDerivedGuards`, each entry naming its proving test) keeps that form from becoming a
+(`DERIVED`, which names the exact buttons) keeps that form from becoming a
 general escape hatch.
 
 **Primary material for a print the screen starts:** the tool that prints the most by
@@ -209,6 +217,40 @@ on a printer that has none, and an update keeps a section the installed file car
 printer with its own `[save_variables]` keeps it. User steps:
 [PRINT_START_INTEGRATION.md](PRINT_START_INTEGRATION.md#z-offset-and-bed-mesh-by-material).
 
+**The start macro line.** Step 2 is decided from the printer's config files, not from the
+analyzer: `material_zoffset::start_macro::plan()` (`src/printer/material_z_offset_start_macro.cpp`)
+reads macros through `macro_edit` (`include/macro_edit.h`, shared with `skew_save`) and returns
+one of four kinds. `Calls`: the macro already reaches `HELIX_MATERIAL_OFFSET`, directly or
+through a macro it calls (the page then drops step 2, and adding twice is impossible). `Add`:
+the line can be written. `Managed`: `macro_edit::managed_by_firmware()` says the macro's file is
+kept by the firmware, from the config alone (a `*-readonly` folder, or a leading `#` or `;` comment
+saying edits are lost or the file is read-only; never printer.cfg); the app never edits it and
+steps 2 and 3 merge into one slicer line placed after the `PRINT_START` line. That line runs after
+the firmware's own start, so a stored material mesh replaces the printer's fresh mesh, and an
+offset outlives its print until the next one sets one (older files need slicing again, or a
+`SET_GCODE_OFFSET Z=0` ahead of `PRINT_START`). `ByHand`: no macro, a definition outside the config folder, a read-only
+file (or a firmware that refuses config writes), staged `SAVE_CONFIG` values, a start macro that
+sets a Z offset of its own (`OwnZOffset`: any `Z=` that is not a literal zero, `Z_ADJUST=`, or a
+command that stores its result as the offset (`CALIBRATE_Z`, `AUTO_OFFSET_Z`, names with `TAP`,
+`TOUCH`, `Z_OFFSET_APPLY`), in the macro or a macro it calls, checked before `Managed` too), or no certain place.
+
+The place is at the top level of the start macro (never inside a Jinja block), after the last
+unit that homes, levels or probes (`G28`, `QUAD_GANTRY_LEVEL`, `Z_TILT_ADJUST`, `PROBE`), a
+`BED_MESH_CLEAR` or a stored-mesh load, and ahead of a mesh the macro measures, so a fresh
+mesh still replaces the material's stored one while a stored load is replaced by it. It gives
+up (`NoSafePlace`) when a unit both measures a mesh and levels or loads one, when anything levels
+or loads a mesh after the measured one, when the macro sets the Z offset after the spot, when
+it prints before the spot, when no homing is found, when it only wraps another macro, and when
+its Jinja is unbalanced. After the spot only commands known not to touch homing, probing or the
+Z offset may run: a name containing HOME, G28, TOUCH, PROBE, TAP, TILT, LEVEL, CALIBRATE, BEACON,
+CARTOGRAPHER or Z_OFFSET (bar the `BED_MESH` commands), a tool change whose `T<n>` macro sets a Z
+offset, a macro Klipper loaded but no read file defines, and a `RESTORE_GCODE_STATE` of a state
+saved before the spot all refuse. The macro edited is the last definition Klipper reads. The edit runs
+through `settings_apply::SettingApplier` (backup, RESTART through the expected-restart
+announcement, READY check, restore), preceded by `macro_edit_ui.h`'s `when_restart_is_safe()`;
+the panel is `ui_settings_zoffset_start_macro.cpp`. The K-Touch firmware compiles none of this
+and keeps step 2 as text.
+
 The Settings overlay (`ui_settings_material_z_offset.cpp`) shows the setup when no row
 matches (`material_zoffset_status` 0), an update prompt when the macro is there without
 `[save_variables]` (1), and the toggle and rows when ready (2). The setting is per printer,
@@ -226,7 +268,7 @@ Each one is a decision or a gap a reader will otherwise rediscover:
   `HELIX_MATERIAL_OFFSET` last.
 - **The vendor row takes the slicer's material only.** `_START_PRINT_VARS` has no input for
   the screen's most-by-weight pick, so on a multi-material file a screen start applies and
-  saves the first filament. Passing it would mean rewriting the file's `START_PRINT` line.
+  saves the material the slicer passed. Passing it would mean rewriting the file's `START_PRINT` line.
 - **HelixScreen's row needs the macro to have run since Klipper started.** Before
   `apply_count` moves, the material is unknown and the save is withheld; a `PRINT_START` that
   never calls the macro never offers a save while the feature is on.

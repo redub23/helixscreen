@@ -10,6 +10,9 @@ The contract's constants and its "supported" test live in one place,
 `include/openams_api.h`, shared by discovery and the backend, so the printer is claimed
 exactly when the backend can read it.
 
+The backend sits on `AmsEngineBackend` (`include/ams_engine_backend.h`): it plans commands and
+reads status, and the engine sends, shows, ends and takes back.
+
 ## Discovery and precedence
 
 `printer.objects.list` carries names, not status, and a manager that predates the API still
@@ -33,7 +36,7 @@ on its own:
 Printers with no `oams_manager` take the unchanged path: the callback fires at once.
 
 The subscription, from `AmsBackendOpenAms::required_status_objects()`, asks for
-`api_version schema ready commands lanes units groups`. Those
+`api_version schema ready commands lanes units groups devices lanes_by_fps`. Those
 arrays arrive whole on every change, so topology and state never land half-applied.
 
 ## Status model
@@ -112,25 +115,27 @@ disables only its own action**; status and the other actions keep working.
 |--------|--------------|---------------------|
 | Load slot | `<commands.load> GROUP=<group> SLOT=<id>` | Load and tool change refuse with NOT_SUPPORTED |
 | Unload | `<commands.unload> FPS=<lane id>` | `can_unload_from_toolhead()` answers false, so Unload is not offered |
-| Cancel | `OAMSM_LOAD_FILAMENT_CANCEL` | refuses with NOT_SUPPORTED; Abort is disabled |
-| Reset / recover | `OAMSM_CLEAR_ERRORS` | refuses with NOT_SUPPORTED |
+| Cancel | `<commands.cancel>` (`OAMSM_LOAD_FILAMENT_CANCEL`) | refuses with NOT_SUPPORTED; Abort is disabled |
+| Reset / recover | `<commands.reset>` (`OAMSM_CLEAR_ERRORS`), after any unit fault's own clear (§ Unit faults) | refuses with NOT_SUPPORTED when no unit fault can be cleared either |
 
 The command names are the manager's to choose: klipper_openams advertises
 `OPENAMS_LOAD` / `OPENAMS_UNLOAD` (its macros accept and ignore `FPS`), the openams plugin
 advertises `OAMSM_LOAD_TO_TOOLHEAD` / `OAMSM_UNLOAD_FROM_TOOLHEAD`. The parameters are the
 same for both: `SLOT` is the global slot id and `FPS` is `lanes[].id`. A manager that
 advertises no load or unload command shows status and can reset, but cannot load or
-unload. While `ready` is false, every action is refused.
+unload. While `ready` is false, load, unload and tool change are refused; Reset is not.
 
 - **Tool change** resolves group `T<n>` to a slot: the member already loaded, otherwise
   the first member with a spool ready. A group with no ready member is refused before
   anything is sent, rather than failing in `OAMSM_VALIDATE_LOAD`.
 - **Load and unload** stay pending until Moonraker completes the macro call. Completion
-  emits `kEventLoadComplete` or `kEventUnloadComplete`; failure unwinds the pending
-  action and keeps the reason in `operation_detail` until the next action or
-  `clear_fault()`. The macro's own error reaches the user through the G-code error
-  stream, so the dispatch passes `caller_surfaces_errors=false` and only unwinds. Both
-  callbacks hop to the main thread through the lifetime token.
+  emits `kEventLoadComplete` or `kEventUnloadComplete`. A command Klipper rejects, a Reset
+  included, puts the system in `AmsAction::ERROR` with Klipper's words in `operation_detail`
+  until the next action, a Reset that runs, or `clear_fault()`. A lost printer or a Klipper
+  restart ends the action idle with `operation_stopped` set and no reason. An answer that
+  times out ends nothing: the action stays pending until Klipper has finished the script
+  (`wait_out_script()`), then ends with neither event nor reason. The macro's own error also
+  reaches the user through the G-code error stream (`caller_surfaces_errors=false`).
 - **Unload** names the lane the loaded slot sits on (`FPS=<lane id>`), so it empties the
   lane the user acted on even with several lanes loaded. A caller naming no loaded slot
   gets the current slot, else the one lane that is loaded.
@@ -144,10 +149,13 @@ unload. While `ready` is false, every action is refused.
   screen runs, `OPENAMS_LOAD` holds Klipper's G-code queue, and the cancel could not run
   until nothing was left to cancel. That case is refused as busy, and the backend's own
   record of the load is left alone. `can_cancel_operation()` answers false in that case,
-  so Device Operations shows Abort disabled rather than offering one that fails. The
+  so Device Operations shows Abort disabled rather than offering one that fails. It answers
+  false too while no lane reads `loading`, since the command would reach nothing. The
   manager's `openams/cancel_load` webhook can interrupt a load, but Moonraker does not
   expose it.
-- **Homing** is the macro's job, so none is added (`skip_homing`).
+- **Homing** is the macro's job, so none is added (`JobPlan::home_first` stays off).
+- **The nozzle** is the macro's to heat. After a load, unload or change that worked, the delayed
+  cooldown turns off the one that slot feeds; after a failure it stays hot for the retry.
 
 ## Unit faults
 
@@ -157,14 +165,16 @@ subscription asks for `devices` and ignores it when absent. A `stop` or `pause` 
 puts the system in `AmsAction::ERROR`, marks the unit's slots (the one bay for a bay
 fault) with a `SlotError`, and fills `operation_detail`, so the overview shows the unit's
 error dot and the sidebar text. `current_error()` (channel B of the AMS error model)
-turns it into the recovery dialog with one **Reset** action. Codes read in plain
+turns it into the recovery dialog with one **Reset** action, or OK alone when there is nothing
+to send. Codes read in plain
 words (`motor_drive_fault`, `motion_timeout`); any other code reads as the unit's own text.
 
 Reset, the recovery dialog and `clear_fault()` send one script: `OAMS_CLEAR_FAULT
 OAMS=<unit id>` for each unit that has a fault advertising `clear_fault`, in unit order,
 then `commands.reset`. A firmware fault is not cleared by `OAMSM_CLEAR_ERRORS`, and while
 it is latched the unit refuses all motion. With no unit fault the script is `commands.reset`
-alone, as before.
+alone. `clear_fault()` also drops a failed operation's ERROR; with no unit fault latched it
+sends nothing.
 
 ## Shared hub
 
@@ -187,13 +197,14 @@ toolhead stay where they are. The group's other units show as chips on either si
 
 ## Slot identity
 
-OpenAMS reports no colour, material or spool identity, so a lane's identity is its
+OpenAMS reports no color, material or spool identity, so a lane's identity is its
 `lane_data` record (`laneN`, 1-based), read at start, after each write of ours and on the
 10 s poll like every lane record (`AmsSubscriptionBackend::refresh_lane_records`):
 
 - **Writer, without `[openams_spoolman]`.** HelixScreen writes the record: `apply_user_edit()`
   goes through `persist_user_record_locked()`, metered
-  weights and Spoolman's details through the shared persist helpers. A record whose `writer`
+  weights and Spoolman's details through the shared persist helpers. The record's temperatures
+  are laid on the slot every frame (`apply_record_temps_locked()`). A record whose `writer`
   names another producer is never overwritten (the store's writer rule).
 - **With `[openams_spoolman]`** (the openams Moonraker component, `moonraker/openams_spoolman/`
   in OpenAMSOrg/openams): it registers `lane_data` as a Moonraker local namespace, which clients
@@ -213,17 +224,19 @@ OpenAMS reports no colour, material or spool identity, so a lane's identity is i
     id fills the rest;
   - **edits** go to `server.openams_spoolman.edit` with `unit` (the manager's unit name, its
     `devices` key), `bay` (0-based) and the fields that moved: `material`, `color_hex`
-    (`rrggbb`), `vendor`, `remaining_weight`, `initial_weight`. A material, colour or vendor
+    (`rrggbb`), `vendor`, `remaining_weight`, `initial_weight`. A material, color or vendor
     change moves that one spool to a matching filament (found or created,
     the component's edit.py, _retarget); the filament other spools share is never edited. The component writes Spoolman
     (creating and linking a spool for an unlinked bay) and notifies its new status, which is
     the echo; its answer acknowledges whatever that summary does not restate
     (`acknowledge_pending()`). Its error (409 no spool, 503 Spoolman offline, a validation
-    message) withdraws the edit with that message, which the spool editor shows inline;
-  - a name, colour name, catalog pick or link change is refused before anything is sent, since
+    message) withdraws the edit with that message, which the spool editor shows inline. An
+    answer that times out withdraws nothing: the edit stands until the status confirms it or
+    the pending edit expires;
+  - a name, color name, catalog pick or link change is refused before anything is sent, since
     the component has nowhere to keep it;
   - **Clear Spool is the component's**: `clear_spool_refusal()` answers "OpenAMS manages this
-    spool's link", so the slot menu greys Clear with that reason, the editor hides its Clear,
+    spool's link", so the slot menu grays Clear with that reason, the editor hides its Clear,
     and the dispatch and `clear_slot_override()` refuse it;
   - metered weights and Spoolman amends are not written: the component owns both.
 - **Clear.** "Clear slot metadata" deletes the record and empties the live slot.
@@ -235,28 +248,33 @@ OpenAMS reports no colour, material or spool identity, so a lane's identity is i
 
 ## Capabilities
 
-| Capability | Behaviour |
+| Capability | Behavior |
 |------------|-----------|
 | Per-slot loaded authority | Yes, from `slots[].loaded` |
 | Tool mapping | Read-only `T<n>` groups; `owns_tool_mapping_table()` is true, edits are NOT_SUPPORTED |
 | Bypass | No |
 | Endless spool | Read-only once the manager is ready: each group of two or more slots is a runout-backup group (`FirmwareManaged`, `src/printer/ams_backend_openams.cpp#get_endless_spool_capabilities`) |
-| Runout surface | No error hook, so the generic runout modal and toast remain (`runtime_config.cpp`) |
+| Runout surface | No runout report of its own, so the generic runout modal and toast remain (`src/settings/runtime_config.cpp#runout_modal_gate`) |
 | Environment sensors | Per unit from `devices.<unit>.environment` (`temp_c`, `rh_pct`), into `AmsUnit::environment`; openams only |
 | Unit hardware | `devices.<unit>.family` (or `capabilities.family`: `ams1`, `ams2`, `ams_ht`, a klipper-mmu device id) into `AmsUnit::model`, which picks the unit art; openams only |
 | Dryer | Per unit, see below; openams only |
-| Filament pressure | Per lane, from `lanes[].pressure` and `set_point`; drawn as the FPS box with bias tint and the buffer slider |
+| Filament pressure | Per lane, from `lanes[].pressure` and `set_point`; drawn as the FPS box with the buffer's tension control |
 
 ## Dryer
 
 A unit offers drying when `devices.<unit>.capabilities.dryer` is true and
-`supported_actions` holds both `dryer_start` and `dryer_stop`; `get_dryer_info(unit)` then
+`supported_actions` holds `dryer_start` or `dryer_stop` (a running cycle withdraws
+`dryer_start`). Start without `dryer_start` is refused with "Dryer already running", stop without
+`dryer_stop` with "Dryer is not running". `get_dryer_info(unit)`
 reports the unit's range (`dryer_target_min_c` / `dryer_target_max_c`), whether it is running
 (any `dryer.state` other than off, idle or fault), its target, the time left, the chamber
 temperature (`telemetry.dryer.chamber_c`) and the fan. The generic environment indicator and
 overlay drive it per unit. Start refuses a target outside the unit's range or a duration
 outside 1 minute - 7 days, sending nothing, and otherwise sends `OAMS_DRYER_START OAMS=<units[].id> TARGET=<C> DURATION=<s>`; stop sends
-`OAMS_DRYER_STOP OAMS=<idx>`. A unit with `dryer_requires_unloaded` (the AMS 2 Pro) refuses
+`OAMS_DRYER_STOP OAMS=<idx>`. The unit reports only the time left, so the length of a cycle is
+what a start of ours asked for, once Klipper has run it, else the most time left seen since the
+cycle began. A stop drops that only once it has run: refused or timed out, the dryer still reads
+as on. A unit with `dryer_requires_unloaded` (the AMS 2 Pro) refuses
 to start while any of its bays is loaded. klipper_openams publishes no `devices`, so it shows
 no climate readout and no dryer.
 
@@ -268,8 +286,9 @@ no climate readout and no dryer.
 supported API claims the printer; a pre-API manager, unknown version or failed query does
 not; AFC keeps it in either object order), the snapshot model, partial updates, and the
 public `load_filament()` / `change_tool()` / `unload_filament()` entry points. It checks
-completion and error callbacks, each missing command, `ready=false`, a multi-slot group,
+the commands sent, each missing command, `ready=false`, a multi-slot group,
 cancel in each state, weight persistence with slot-metadata clearing, and the
-insert notice. `tests/unit/test_discovery_klippy_gate.cpp` drives the real discovery
+insert notice. How an operation, an edit or a dryer cycle ends is the engine's:
+`tests/unit/test_ams_engine_backend.cpp` (`[ams_engine]`). `tests/unit/test_discovery_klippy_gate.cpp` drives the real discovery
 sequence through the claim query, and `tests/unit/test_moonraker_subscription_fields.cpp`
 pins the subscribed fields.

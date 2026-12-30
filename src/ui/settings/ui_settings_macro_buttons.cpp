@@ -5,10 +5,13 @@
 
 #include "ui_callback_helpers.h"
 #include "ui_dropdown_subjects.h"
+#include "ui_panel_print_status.h"
 
 #include "app_globals.h"
 #include "config.h"
+#include "favorite_macro_config.h"
 #include "i_moonraker_api.h"
+#include "paused_more_rows.h"
 #include "printer_discovery.h"
 #include "quick_action_slots.h"
 #include "standard_macros.h"
@@ -45,6 +48,10 @@ void MacroButtonsOverlay::register_callbacks() {
          [](lv_event_t* e) { apply_quick_button_pick(2, event_selected(e)); }},
         {"on_quick_button_4_changed",
          [](lv_event_t* e) { apply_quick_button_pick(3, event_selected(e)); }},
+        {"on_paused_macro_1_changed",
+         [](lv_event_t* e) { apply_paused_macro_pick(0, event_selected(e)); }},
+        {"on_paused_macro_2_changed",
+         [](lv_event_t* e) { apply_paused_macro_pick(1, event_selected(e)); }},
         // Standard macro slot callbacks
         {"on_load_filament_changed",
          [](lv_event_t* e) { set_standard_macro(StandardMacroSlot::LoadFilament, e); }},
@@ -138,23 +145,23 @@ std::string first_entry(const StandardMacroInfo& info) {
 
 constexpr size_t kSlotCount = static_cast<size_t>(StandardMacroSlot::COUNT);
 constexpr size_t kQuickOptionsSize = 512;
-/// One picker's list: the same bound the LED macro lists use. A printer with more
-/// macro names than fit loses whole names from the end of the list, never part of one.
-constexpr size_t kMacroOptionsSize = 2048;
-
 struct MacroChoiceSubjects {
     Subject quick_options{};
     std::unique_ptr<char[]> quick_options_buf;
     std::array<Subject, kQuickButtonKeys.size()> quick_selected{};
+    Subject paused_options{};
+    helix::ui::SizedOptions paused_options_buf;
+    std::array<Subject, kPausedMacroKeys.size()> paused_selected{};
+    /// The paused pickers' macros as last published; entry i + 1 is paused_macros[i].
+    std::vector<std::string> paused_macros;
     std::array<Subject, kSlotCount> slot_options{};
-    std::array<std::unique_ptr<char[]>, kSlotCount> slot_options_buf;
+    /// Each slot's list buffer, sized to the printer's macros.
+    std::array<helix::ui::SizedOptions, kSlotCount> slot_options_buf;
     std::array<Subject, kSlotCount> slot_selected{};
     /// The subjects' registered names.
     std::vector<std::string> names;
     /// The printer's macros as last published; a slot's entry i + 1 is macros[i].
     std::vector<std::string> macros;
-    /// How many of `macros` each slot's list holds.
-    std::array<size_t, kSlotCount> listed{};
 };
 
 WidgetSubjects s_macro_choice_subjects{"MacroChoices", StaticSubjectRegistry::Lifetime::Process};
@@ -165,7 +172,7 @@ MacroChoiceSubjects& macro_choices() {
     s_macro_choice_subjects.ensure_init(
         [] {
             s.names.clear();
-            s.names.reserve(1 + kQuickButtonKeys.size() + 2 * kSlotCount);
+            s.names.reserve(2 + kQuickButtonKeys.size() + kPausedMacroKeys.size() + 2 * kSlotCount);
             auto name = [](std::string n) -> const char* {
                 s.names.push_back(std::move(n));
                 return s.names.back().c_str();
@@ -179,14 +186,22 @@ MacroChoiceSubjects& macro_choices() {
                                        name(fmt::format("macro_quick_{}_selected", i + 1)),
                                        s_macro_choice_subjects);
             }
+            UI_MANAGED_SUBJECT_STRING_N(s.paused_options, s.paused_options_buf.initial(),
+                                        helix::ui::SizedOptions::kInitialCapacity, "",
+                                        name("macro_paused_options"), s_macro_choice_subjects);
+            for (size_t i = 0; i < s.paused_selected.size(); ++i) {
+                UI_MANAGED_SUBJECT_INT(s.paused_selected[i], 0,
+                                       name(fmt::format("macro_paused_{}_selected", i + 1)),
+                                       s_macro_choice_subjects);
+            }
             for (size_t i = 0; i < kSlotCount; ++i) {
                 // Named by slot, so a row binds its slot whatever order StandardMacros keeps.
                 const std::string slot_name =
                     StandardMacros::slot_to_name(static_cast<StandardMacroSlot>(i));
-                s.slot_options_buf[i] = std::make_unique<char[]>(kMacroOptionsSize);
-                UI_MANAGED_SUBJECT_STRING_N(
-                    s.slot_options[i], s.slot_options_buf[i].get(), kMacroOptionsSize, "",
-                    name("macro_slot_" + slot_name + "_options"), s_macro_choice_subjects);
+                UI_MANAGED_SUBJECT_STRING_N(s.slot_options[i], s.slot_options_buf[i].initial(),
+                                            helix::ui::SizedOptions::kInitialCapacity, "",
+                                            name("macro_slot_" + slot_name + "_options"),
+                                            s_macro_choice_subjects);
                 UI_MANAGED_SUBJECT_INT(s.slot_selected[i], 0,
                                        name("macro_slot_" + slot_name + "_selected"),
                                        s_macro_choice_subjects);
@@ -224,26 +239,36 @@ void publish_macro_choices() {
                                     quick_slot_picker_index(kinds[i], stored.value[i], slot_names));
     }
 
+    // Paused menu: "(Empty)", then the macros a picker offers.
+    s.paused_macros.clear();
+    if (IMoonrakerAPI* api = get_moonraker_api()) {
+        s.paused_macros = helix::pickable_macro_names(api->hardware().macros());
+    }
+    std::string paused = lv_tr("(Empty)");
+    for (const auto& macro : s.paused_macros) {
+        paused += "\n" + macro;
+    }
+    s.paused_options_buf.publish(s.paused_options, paused);
+    for (size_t i = 0; i < s.paused_selected.size(); ++i) {
+        const auto it =
+            std::find(s.paused_macros.begin(), s.paused_macros.end(), helix::read_paused_macro(i));
+        helix::ui::publish_selected(
+            s.paused_selected[i],
+            it == s.paused_macros.end() ? 0 : static_cast<int>(it - s.paused_macros.begin()) + 1);
+    }
+
     // Standard slots: the automatic entry, then the printer's macros.
     s.macros = sorted_printer_macros();
     for (size_t i = 0; i < kSlotCount; ++i) {
         const StandardMacroInfo& info =
             StandardMacros::instance().get(static_cast<StandardMacroSlot>(i));
         std::string options = first_entry(info);
-        size_t listed = 0;
         for (const auto& macro : s.macros) {
-            if (options.size() + 1 + macro.size() >= kMacroOptionsSize) {
-                spdlog::warn("[MacroButtons] {} picker lists {} of {} macros: the rest do not fit",
-                             info.slot_name, listed, s.macros.size());
-                break;
-            }
             options += "\n" + macro;
-            ++listed;
         }
-        s.listed[i] = listed;
-        helix::ui::publish_options(s.slot_options[i], options);
+        s.slot_options_buf[i].publish(s.slot_options[i], options);
         int selected = 0; // the automatic entry
-        for (size_t m = 0; m < listed && !info.configured_macro.empty(); ++m) {
+        for (size_t m = 0; m < s.macros.size() && !info.configured_macro.empty(); ++m) {
             if (s.macros[m] == info.configured_macro) {
                 selected = static_cast<int>(m) + 1;
                 break;
@@ -266,10 +291,48 @@ void apply_quick_button_pick(size_t button, int index) {
     publish_macro_choices();
 }
 
+namespace {
+
+void save_paused_macro_name(size_t i, const std::string& macro) {
+    Config* config = Config::get_instance();
+    config->set<std::string>(config->df() + kPausedMacroKeys[i], macro);
+    config->save();
+    spdlog::info("[MacroButtons] Paused menu macro {} set to: {}", i + 1,
+                 macro.empty() ? "(empty)" : macro);
+    publish_macro_choices();
+    if (auto* panel = lazy_global_if_exists<PrintStatusPanel>()) {
+        panel->refresh_paused_more();
+    }
+}
+
+} // namespace
+
+void apply_paused_macro_pick(size_t i, int index) {
+    MacroChoiceSubjects& s = macro_choices();
+    if (i >= kPausedMacroKeys.size() || index < 0 ||
+        static_cast<size_t>(index) > s.paused_macros.size()) {
+        spdlog::warn("[MacroButtons] Pick {} is not in paused macro {}'s list", index, i + 1);
+        publish_macro_choices();
+        return;
+    }
+    save_paused_macro_name(i, index == 0 ? std::string()
+                                         : s.paused_macros[static_cast<size_t>(index) - 1]);
+}
+
+MacroRestore save_paused_macro(size_t i) {
+    if (i >= kPausedMacroKeys.size()) {
+        return nullptr;
+    }
+    return [i, macro = helix::read_paused_macro(i)] {
+        save_paused_macro_name(i, macro);
+        return true;
+    };
+}
+
 void apply_standard_macro_pick(StandardMacroSlot slot, int index) {
     const auto i = static_cast<size_t>(slot);
     MacroChoiceSubjects& s = macro_choices();
-    if (i >= kSlotCount || index < 0 || static_cast<size_t>(index) > s.listed[i]) {
+    if (i >= kSlotCount || index < 0 || static_cast<size_t>(index) > s.macros.size()) {
         spdlog::warn("[MacroButtons] Pick {} is not in slot {}'s list", index, i);
         publish_macro_choices();
         return;

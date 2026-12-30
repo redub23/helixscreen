@@ -39,6 +39,7 @@
 
 #include <climits>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,6 +61,8 @@ inline constexpr int kStripCount = 6;
 inline constexpr int kFineStepMicrons = 25;
 /// No strip goes further below the run's starting offset than this.
 inline constexpr int kMaxDropMicrons = 250;
+/// One hand nudge of the offset while the strips print.
+inline constexpr int kNudgeMicrons = 10;
 
 /// One pass: the offsets its strips print at, relative to the offset the run
 /// starts from, highest first, so the riskiest strip prints last.
@@ -129,9 +132,11 @@ struct Refinement {
 /// the chosen strip's (Session::refine_floor_microns()), or nullopt when the
 /// descent ran to its end. With one, the heights below the pick were seen and
 /// rejected: no shift down is offered, and no strip of the next pass is at or
-/// under it.
+/// under it. A @p descent_stopped by a back-off or a nudge did not run to the
+/// planned end, so it offers no shift down either.
 Refinement refine(const Pass& previous, int chosen_strip, float layer_height_mm,
-                  std::optional<int> floor_relative_microns = std::nullopt);
+                  std::optional<int> floor_relative_microns = std::nullopt,
+                  bool descent_stopped = false);
 
 // The test print
 
@@ -271,7 +276,7 @@ class Session {
     /// @p current_offset_microns. Refuses (false, nothing changes) when the
     /// offset is unknown or the pass has no strips.
     bool start(const Pass& pass, std::optional<int> current_offset_microns,
-               const OffsetLimits& limits = {});
+               const OffsetLimits& limits = {}, float layer_height_mm = 0.2f);
     /// The print reached "printing".
     void on_print_started();
     /// A line from the G-code response stream. True when it was a marker.
@@ -302,8 +307,21 @@ class Session {
     bool back_up_one_step();
     /// Return to the run's starting offset and stop descending. Never lowers
     /// the nozzle: where the start is below what is printing (a pass from
-    /// above), it holds the offset in effect.
-    bool back_to_start();
+    /// above), it holds the offset in effect. With @p leaving (the screen is
+    /// going away) it rejects a height only if none is rejected yet.
+    bool back_to_start(bool leaving = false);
+
+    /// Move the offset by @p delta_microns from what was last asked for, while
+    /// a strip is printing, and stop descending: every later strip prints at
+    /// the offset last set. Not a back-off: the strip stays pickable and is no
+    /// too-low witness. The move stays inside offset_bounds() and no further
+    /// under the start than drop_limit_microns() allows Too high. False
+    /// (nothing sent) outside those strips or at the limit.
+    bool nudge(int delta_microns);
+    /// Whether nudge() would send anything.
+    bool can_nudge(int delta_microns) const {
+        return nudge_target(delta_microns).has_value();
+    }
 
     /// After the print, put the starting offset back while the strips are
     /// judged: the printer keeps the last strip's offset otherwise, and the
@@ -320,11 +338,12 @@ class Session {
         int planned_microns = 0;
         /// What the printer held while the strip printed; nullopt when it never did.
         std::optional<int> printed_microns;
-        /// The user backed off while this strip printed: it is the too-low witness.
+        /// The user backed off while this strip printed: it is a too-low witness.
         bool backed_off = false;
-        /// It may be picked: it printed, at one offset.
+        /// It may be picked: it started extruding and was not backed off on. Its
+        /// offset is the last it printed at.
         bool candidate = false;
-        /// It printed after a back-off, at the height the descent stopped at.
+        /// It printed after the descent stopped, at the height the user set.
         bool held = false;
     };
     std::vector<StripResult> strips() const;
@@ -357,13 +376,18 @@ class Session {
         return asked_;
     }
     std::optional<int> result_microns() const;
-    /// The offset the user backed off on, relative to the picked one: the
-    /// floor refine() keeps the next pass above. nullopt without a back-off or
-    /// a pick.
+    /// The highest offset the user backed off on, relative to the picked one:
+    /// the floor refine() keeps the next pass above. nullopt without a back-off
+    /// or a pick.
     std::optional<int> refine_floor_microns() const;
-    /// 0-based strip the user backed off on.
+    /// The pass to offer after the pick (refine()); nothing before one.
+    Refinement refinement() const;
+    /// The first 0-based strip the user backed off on.
     std::optional<int> backed_off_strip() const {
-        return backed_off_strip_;
+        if (rejected_.empty()) {
+            return std::nullopt;
+        }
+        return rejected_.begin()->first;
     }
     const Pass& pass() const {
         return pass_;
@@ -373,7 +397,10 @@ class Session {
 
   private:
     void on_send(float mm);
-    bool back_off_to(int target_microns, int watching_microns);
+    bool back_off_to(int target_microns, int watching_microns, bool leaving = false);
+    std::optional<int> nudge_target(int delta_microns) const;
+    /// Remember the strip extruding when the user first stops the descent.
+    void take_over();
     /// The offset the strip printing now is at: what the user is looking at.
     int printing_at() const;
     float clamp_mm(float mm) const;
@@ -384,10 +411,22 @@ class Session {
     OffsetLimits limits_;
     int start_ = 0;
     int asked_ = 0;
-    /// A sent adjustment the printer has not reported back yet.
-    bool pending_ = false;
-    std::optional<int> backed_off_strip_;
-    std::optional<int> backed_off_from_;
+    /// Offsets sent that the printer has not reported back yet, oldest first.
+    std::vector<int> unreported_;
+    /// The offset the printer last reported, the start before any report.
+    int last_reported_ = 0;
+    /// The lowest offset the run sent for; a pick above it has a stopped descent
+    /// to respect.
+    int lowest_asked_ = INT_MAX;
+    float layer_height_mm_ = 0.2f;
+    /// 0-based strip extruding when the user stopped the descent.
+    std::optional<int> takeover_strip_;
+    /// The offset rejected on each 0-based strip the user backed off on.
+    std::map<int, int> rejected_;
+    /// A back-off now rejects a height not yet rejected: nothing has been
+    /// backed off since the last nudge or the strip's start.
+    bool fresh_height_ = true;
+    std::optional<int> picked_strip_;
     int printing_strip_ = 0;
     /// The offset the file writes back after its last strip: the one the run
     /// started from before any start macro rebased it.

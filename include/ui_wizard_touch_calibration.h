@@ -51,6 +51,10 @@
  *
  * Wraps TouchCalibrationPanel for wizard integration. Only shown on fbdev
  * displays that need touchscreen calibration.
+ *
+ * It has no idle close, unlike an unasked TouchCalibrationOverlay: it is a page of
+ * setup with no earlier screen to return to, and leaving it on a timer would skip
+ * a step setup still needs.
  */
 class WizardTouchCalibrationStep : public helix::wizard::Step,
                                    public helix::ui::ITouchCalibrationView {
@@ -145,7 +149,10 @@ class WizardTouchCalibrationStep : public helix::wizard::Step,
     friend class WizardTouchCalibrationTestAccess;
 
     lv_obj_t* screen_root_ = nullptr;
-    helix::ui::WidgetRef crosshair_;      // Reparented to screen for absolute positioning
+    helix::ui::WidgetRef crosshair_; // Reparented to screen for absolute positioning
+    /// This step's capture surface, reparented to the screen. Held, not looked up
+    /// by name: a closed Settings recalibration tree on the screen has one too.
+    helix::ui::WidgetRef capture_overlay_;
     lv_obj_t* test_touch_area_ = nullptr; // Touch area for testing calibration
     /// Panel, session, sink resolution, capture, retry and commit. Shared with the
     /// Settings recalibration overlay so neither can drift from the other.

@@ -12,6 +12,7 @@
 #include "plr_wizard.h"
 #include "subject_managed_panel.h"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +31,19 @@ const char* plr_progress_step_text(const std::string& step);
 
 /// True from a successful PlrWizardOverlay::open() until the wizard is dismissed.
 bool plr_wizard_open();
+
+/// Whether an interrupted print is being offered or resumed on this screen:
+/// nothing unrelated may cover it.
+bool plr_resume_on_screen();
+
+/// Called on the main thread each time the user leaves the wizard without a
+/// resumed print: @p failed when it had failed, false when they canceled. An
+/// empty handler clears it.
+void set_plr_wizard_left_handler(std::function<void(bool failed)> handler);
+
+/// The sentence the Failed step shows for a plugin error ("plr_<code>: ..."),
+/// translated. Text that carries no plugin code comes back as it is.
+std::string plr_failure_text(const std::string& error);
 
 /**
  * @brief Guided resume after a power loss, for the HelixPrint plugin's `plr`
@@ -62,7 +76,7 @@ class PlrWizardOverlay : public OverlayBase {
     const char* xml_component() const override {
         return "plr_wizard_overlay";
     }
-    /// Freed on close; each resume starts from a fresh tree.
+    /// Freed on close, or kept; open() resets the session it shows.
     bool destroy_on_close() const override {
         return true;
     }

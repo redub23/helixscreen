@@ -113,6 +113,9 @@ class FilamentCatalog {
     /// A product that states none inherits its type's, which the caller reads.
     static float product_max_flow(const std::string& catalog_id, const std::string& material);
 
+    /// The same for the extrusion multiplier; 0 = the product states none.
+    static float product_flow_ratio(const std::string& catalog_id, const std::string& material);
+
     /// Bumped by every successful user-overlay write; the cache keys off it.
     /// Exposed so tests can assert invalidation rather than infer it.
     static uint64_t user_overlay_generation();
@@ -233,10 +236,6 @@ class FilamentCatalog {
     /// alphabetical. "Generic" appears only when a Generic product exists.
     std::vector<std::string> brands_in_family(const std::string& family) const;
 
-    /// The products @p brand sells in @p family — that brand's lines for that
-    /// material, in sort_for_display() order. Case-insensitive on both arguments.
-    std::vector<const EffectiveFilament*> products_in_family(const std::string& brand,
-                                                             const std::string& family) const;
     std::vector<const EffectiveFilament*> products_for_brand(const std::string& brand) const;
     std::vector<std::string> all_brands() const;
     std::vector<const EffectiveFilament*> all_products() const;

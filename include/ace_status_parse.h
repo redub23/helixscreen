@@ -52,6 +52,10 @@ struct SlotDelta {
     std::optional<uint32_t> color;
     /// See read_slot_material.
     std::optional<std::string> material;
+    /// `source` says no tag and no user set the material and color the entry
+    /// names, so they are GoKlipper's fill-in ("PLA", black) and color and
+    /// material read as unset. False when the entry has no `source`.
+    bool identity_is_default = false;
     /// The driver tool the slot feeds; -1 when the entry names none.
     int tool = -1;
     TagRead tag_read = TagRead::Silent;
@@ -118,6 +122,7 @@ struct ObjectDelta {
     std::optional<int> current_index;
     PathSensors sensors;
     std::optional<int> target_index;
+    std::optional<bool> toolchange_in_progress;
     std::optional<bool> ace_pro_enabled;
     std::optional<int> feed_assist_slot;
     std::optional<bool> endless_spool_enabled;
@@ -153,6 +158,7 @@ struct StatusResponse {
     std::optional<int> manager_current_index;
     PathSensors manager_sensors;
     std::optional<int> manager_target_index;
+    std::optional<bool> manager_toolchange_in_progress;
     /// The bridge's `action`, else the unit's `status`; nullopt when the chosen
     /// field is empty or neither is a string.
     std::optional<AmsAction> action;
@@ -163,5 +169,13 @@ struct StatusResponse {
 };
 
 [[nodiscard]] StatusResponse parse_status_response(const nlohmann::json& data);
+
+/// Whether an ACEPRO driver configured by @p settings (Klipper's
+/// `configfile.settings`) writes lane_data itself. Klipper lists every option a
+/// module reads with the value in force, a default included, so an `[ace]`
+/// section without the sync option is a driver that has no lane sync. Without
+/// the section nothing is known, and the driver counts as writing: its sync is
+/// on by default.
+[[nodiscard]] bool driver_writes_lane_data(const nlohmann::json& settings);
 
 } // namespace helix::ace

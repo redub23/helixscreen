@@ -326,6 +326,7 @@ The printer database (`assets/config/printer_database.json`) is the source of tr
 | `image` | PNG filename in `assets/images/printers/` |
 | `image_variants` | Optional ordered list of alternate images chosen by detected hardware, e.g. `[{"when": {"filament_system": "cfs"}, "image": "creality-k2-cfs.png"}]`. See [Image Lookup](#image-lookup) |
 | `print_start_profile` | Profile for print start phase detection |
+| `test_print` | How HelixScreen starts and ends its own test prints on this printer; see [Test Print Commands](#test-print-commands). Omit it: the printer's macros are read |
 | `heater_power` | Stock heater wattage for the MPC prompt: `{"extruder": {"watts": 60, "source": "<https url>", "confidence": "high"\|"medium"}}`. Only `high` pre-fills; `medium` is a suggestion. Omit a printer rather than guess; omit `heater_bed` for AC beds whose wattage depends on mains voltage. Validated by `[heater_power]` in `tests/unit/test_printer_database_evidence.cpp` |
 | `z_offset_calibration_strategy` | Z-offset calibration approach: `probe_calibrate`, `endstop`, or `firmware_managed` (HelixScreen offers no Save step of its own). Omit to derive it from what holds Z0 (`resolve_z_offset_calibration_strategy()`, `docs/devel/Z_OFFSET_PERSISTENCE.md` § "Picking the calibration strategy"). Separate from *where the value is stored* - see `include/z_offset_persistence.h` |
 | `z_offset_persists` | `false` on a `firmware_managed` printer whose firmware does not persist a `SET_GCODE_OFFSET` adjustment, so Print Tune calls the adjustment temporary instead of auto-saved. Omit (default `true`) when the firmware persists it. An installed persistence provider (`include/z_offset_persistence.h`) counts as persisting whatever this says. |
@@ -336,6 +337,76 @@ The printer database (`assets/config/printer_database.json`) is the source of tr
 | `pre_print_options` | Controllable pre-print operations (bed mesh, QGL, ...) and how each is skipped; see `PRINT_START_INTEGRATION.md` |
 
 The bundled `assets/config/printer_database.json` is schema-checked by the `[printer_database][schema]` test (`tests/unit/test_printer_database_evidence.cpp`): every entry needs non-empty string `id`, `name`, `manufacturer` and `image` fields and a `heuristics` array, ids are unique lowercase slugs (`a-z`, `0-9`, `_`, `-`), and names are unique ignoring case.
+
+### Test Print Commands
+
+HelixScreen prints a few files of its own: the test cube, the skew ring, the pressure advance
+towers, the first-layer test. `choose_print_commands()` (`include/tuning_test_print.h`) decides
+how they start, change filament and end, each from the first source that has it:
+
+1. the printer's `test_print` object
+2. its own start and end macros, with the parameters they read. A `G28` goes first when neither
+   the start macro nor a macro it calls runs one; if any of their text is missing, none is added
+3. homing and heating by itself, with `T<n>` for a filament change
+
+```json
+"test_print": {
+  "start": "PRINT_START BED={bed_temp} HOTEND={nozzle_temp} EXTRUDER={tool}",
+  "filament_change": "T{tool}",
+  "end": "PRINT_END",
+  "confirm": true
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `start` | Commands that home, heat and prime. Separate lines with `\n` |
+| `filament_change` | Commands that change to `{tool}`'s filament |
+| `end` | Commands that finish the print. The heaters and the fan are turned off after them |
+| `confirm` | `false` starts the setting **Confirm test prints** off. Once the user changes it, their choice stands |
+
+Every key is optional. HelixScreen still waits for both temperatures after `start`, so a print
+never begins cold.
+
+| Placeholder | Filled with |
+|---|---|
+| `{nozzle_temp}`, `{bed_temp}` | The print's temperatures, whole °C |
+| `{chamber_temp}` | `0`: a test print heats no chamber |
+| `{tool}` | The 0-based tool whose filament prints, `0` when nothing says |
+| `{material}` | The material, up to the first character a gcode parameter cannot hold |
+| `{x_min}`, `{x_max}`, `{y_min}`, `{y_max}` | The area the print stays inside, mm. The cube and the ring give their own outline, the others the printable bed |
+
+Any other `{...}`, a brace that never closes, or a value of the wrong type refuses the whole
+object with a warning in the log, and the printer's macros are used.
+
+**One set of rules for every test print.** `add_test_print_commands()`
+(`include/pa_tower_start.h`) fills the `MachineSetup` each of them prints from: the commands
+above, the area, the tool, and the material's flow. A new test print starts there; it never
+picks its own start, end, fan, speed limit or flow.
+
+| Rule | Where |
+|---|---|
+| Start, filament change, end | `machine_ready_lines()`, `filament_change_lines()`, `machine_finish_lines()` |
+| Part fan | `fan_percent_for()` |
+| Most the hotend melts | `max_flow::limit_for()` (`docs/devel/MAX_VOLUMETRIC_FLOW.md`) |
+| Flow | `flow_ratio::ratio_for()` (`include/flow_ratio.h`) |
+| Consent | `confirm_test_print()` |
+
+**Flow** is how much filament goes down for each line, a slicer's `filament_flow_ratio`. The
+first source that states one wins: the user's value for the material on this printer (the
+**Flow** row on the test cube and skew ring screens, saved under
+`<printer>/test_print/flow_ratio/<MATERIAL>`), the picked catalog product's, its type's, its
+family's, then 0.98. The product and type values are `flow_ratio` in `assets/filaments.json`,
+OrcaSlicer's own, written by `make regen-filaments`. Generated prints and the prime line pass
+it to `e_per_mm()`; the shipped toolpaths are sliced at 0.98 (`toolpath::kSlicedFlowRatio`) and
+`assemble()` scales their lines, never their retractions. The one exception is the firmware's
+own `PRINT_PA_TOWER`, which works out its extrusion itself.
+
+**A macro parameter nothing fills.** `parse_macro_params()` marks a parameter `required` only when
+the macro surely fails without it: a line that always runs computes with it, with no default and no
+check anywhere, or the macro raises its own error. A test print whose start or
+end macro requires one it cannot fill is refused before it starts, naming the macro and the
+parameter.
 
 ### Heuristic Types
 
@@ -351,9 +422,11 @@ The bundled `assets/config/printer_database.json` is schema-checked by the `[pri
 | `led_match` | Match LED/neopixel names |
 | `mcu_match` | Match MCU chip type |
 | `build_volume_range` | Match X/Y stepper travel from the configfile (not the bed mesh or print area) |
+| `build_volume_required` | Exclude the entry when the printer's known size is outside the window (`min_x` to `max_z`; X and Y printable span, Z height travel). An unreported axis never excludes, nor does size when a `hostname_match` of 90 or more names the model |
+| `build_volume_exclude` | Exclude the entry when every axis the window names is known and inside it |
 | `macro_match` | Match G-code macro names |
 
-Detection scores are combined across multiple heuristics. A confidence of >= 70 is considered high-confidence.
+Detection scores are combined across multiple heuristics. A confidence of >= 85 (`PrinterDetector::kAutosaveMinConfidence`) is saved and preselected; a weaker winner comes with a `shortlist` of its best few machines, which the wizard offers with nothing selected.
 
 ### Image Lookup
 
@@ -458,9 +531,10 @@ The `[printer_manager]` tests fail if a chip has no spec or a spec no chip.
 ### Adding a Shipped Printer Image
 
 1. Place a PNG file in `assets/images/printers/` (e.g., `my-printer.png`)
-2. Run `make gen-printer-images` to create pre-rendered `.bin` variants
-3. Add a printer entry in `assets/config/printer_database.json` with `"image": "my-printer.png"`
-4. The image will appear in both the auto-detect lookup and the shipped images list
+2. Run `.venv/bin/python scripts/palette_png.py assets/images/printers/my-printer.png` to shrink it to 256 colors
+3. Run `make gen-printer-images` to create pre-rendered `.bin` variants
+4. Add a printer entry in `assets/config/printer_database.json` with `"image": "my-printer.png"`
+5. The image will appear in both the auto-detect lookup and the shipped images list
 
 An image for optional hardware (a printer with its filament unit attached) is a variant, not a new entry:
 

@@ -6,6 +6,7 @@
 #include "ams_backend.h"
 #include "ams_dryer.h"
 #include "ams_gate_selector.h"
+#include "ams_loaded_lane_key.h"
 #include "ams_print_routing.h"
 #include "ams_slot_material_codes.h"
 #include "slot_registry.h"
@@ -35,19 +36,13 @@ class AmsBackendMock : public AmsBackend,
                        public IGateSelector,
                        public IDryer,
                        public IPrintRouting,
-                       public helix::ISlotMaterialCodes {
+                       public helix::ISlotMaterialCodes,
+                       public helix::ILoadedLaneKey {
   public:
-    /// The mock keeps whatever an edit gives a slot, colors included, unless
-    /// a test says otherwise (set_stores_multi_color_for_testing()).
+    /// The mock keeps whatever an edit gives a slot, colors included.
     [[nodiscard]] bool stores_multi_color() const override {
-        return stores_multi_color_;
+        return true;
     }
-    /// Test hook: answer stores_multi_color() as an extras-only store does.
-    void set_stores_multi_color_for_testing(bool value) {
-        stores_multi_color_ = value;
-    }
-
-    friend class AmsBackendMockTimingTestAccess;
 
     [[nodiscard]] void* capability(helix::TypeTag tag) override {
         if (tag == helix::type_tag<IGateSelector>()) {
@@ -61,6 +56,9 @@ class AmsBackendMock : public AmsBackend,
         }
         if (tag == helix::type_tag<helix::ISlotMaterialCodes>()) {
             return static_cast<helix::ISlotMaterialCodes*>(this);
+        }
+        if (tag == helix::type_tag<helix::ILoadedLaneKey>()) {
+            return static_cast<helix::ILoadedLaneKey*>(this);
         }
         return AmsBackend::capability(tag);
     }
@@ -103,6 +101,8 @@ class AmsBackendMock : public AmsBackend,
     // State queries
     [[nodiscard]] AmsSystemInfo get_system_info() const override;
     [[nodiscard]] AmsType get_type() const override;
+    /// Named as the backend the mock stands in for names it.
+    [[nodiscard]] std::string loaded_lane_key(int slot, int tool) const override;
     [[nodiscard]] SlotInfo get_slot_info(int slot_index) const override;
     [[nodiscard]] AmsAction get_current_action() const override;
     [[nodiscard]] int get_current_tool() const override;
@@ -128,37 +128,18 @@ class AmsBackendMock : public AmsBackend,
         return extruder_idx;
     }
 
-    /**
-     * @brief Test hook: make get_slot_for_extruder / tracks_consumption_natively() return
-     *        the given value. Test-only setter on the mock, not on a production backend:
-     *        the mock is test infrastructure.
-     */
-    void set_tracks_consumption_natively_for_testing(bool value) {
-        tracks_consumption_natively_ = value;
-    }
-
     /// Test hook: answer firmware_owns_lane_identity() as a box-held backend does.
     void set_firmware_owns_lane_identity_for_testing(bool value) {
         firmware_owns_lane_identity_ = value;
     }
 
-    /// Test hook: answer firmware_lacks_slot_material() for every slot.
-    void set_firmware_lacks_slot_material_for_testing(bool value) {
-        firmware_lacks_slot_material_ = value;
-    }
     [[nodiscard]] bool firmware_lacks_slot_material(int /*slot*/) const override {
-        return firmware_lacks_slot_material_;
+        return false;
     }
 
     /// Test hook: report a virtual bypass, drawn only while engaged, as AFC's is.
     void set_bypass_is_virtual_for_testing(bool value) {
         bypass_is_virtual_ = value;
-    }
-
-    /// Test hook: the firmware reports a bypass position, or stops reporting one.
-    void set_supports_bypass_for_testing(bool value) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        system_info_.supports_bypass = value;
     }
 
     /// Test hook: the toolhead reads filament, or reads none (bypass engaged with nothing fed).
@@ -338,14 +319,6 @@ class AmsBackendMock : public AmsBackend,
     void simulate_error(AmsResult error);
 
     /**
-     * @brief Simulate a paused state (user intervention required)
-     *
-     * Sets the action to PAUSED, which can be resumed with resume().
-     * Used to test UI handling of pause scenarios.
-     */
-    void simulate_pause();
-
-    /**
      * @brief Resume from PAUSED state
      * @return Success, or error if not in PAUSED state
      *
@@ -469,16 +442,6 @@ class AmsBackendMock : public AmsBackend,
     void inject_mock_errors();
 
     /**
-     * @brief Set whether this mock simulates a hardware bypass sensor
-     * @param has_sensor true=hardware sensor (auto-detect), false=virtual (manual toggle)
-     *
-     * When has_sensor is true:
-     * - The bypass button should be disabled in the UI
-     * - Bypass is controlled by the sensor, not user clicks
-     */
-    void set_has_hardware_bypass_sensor(bool has_sensor);
-
-    /**
      * @brief Set environment sensor simulation mode
      * @param mode One of: "passive", "dryer", "emu_dryer", "mixed", "capped",
      *             "configured", "" (auto-detect)
@@ -526,15 +489,6 @@ class AmsBackendMock : public AmsBackend,
     void set_dryer_default_humidity(std::optional<float> pct);
 
     /**
-     * @brief Set dryer simulation speed multiplier
-     * @param speed_x Speed multiplier (default 60 = 1 real second = 1 simulated minute)
-     *
-     * Can also be set via HELIX_MOCK_DRYER_SPEED environment variable.
-     * Set to 1 for real-time, 60 for fast testing (4h = 4min), 3600 for instant.
-     */
-    void set_dryer_speed(int speed_x);
-
-    /**
      * @brief Give the next start_drying() a head start (mock/demo only)
      * @param min Simulated minutes already elapsed when drying begins (clamped to
      *            the session duration). Consumed by the next start_drying() call,
@@ -555,12 +509,6 @@ class AmsBackendMock : public AmsBackend,
      * Timing respects --sim-speed flag with ±20-30% variance.
      */
     void set_realistic_mode(bool enabled);
-
-    /**
-     * @brief Check if realistic mode is enabled
-     * @return true if multi-phase operations are simulated
-     */
-    [[nodiscard]] bool is_realistic_mode() const;
 
     /// Set the hardware model the first unit reports, as a real Happy Hare vendor would, and
     /// the path that unit's lanes take.
@@ -629,8 +577,6 @@ class AmsBackendMock : public AmsBackend,
      */
     [[nodiscard]] std::pair<std::string, std::any> get_last_executed_action() const;
 
-    void clear_last_executed_action();
-
     /**
      * @brief Set tool change progress for testing swap count display
      * @param current Current tool change number (0-based, -1=none yet)
@@ -672,11 +618,6 @@ class AmsBackendMock : public AmsBackend,
     AmsError apply_endless_spool_backup(int slot_index, int backup_slot) override;
 
   private:
-    /**
-     * @brief Initialize mock state with sample data
-     */
-    void init_mock_data();
-
     /// The simulated firmware takes a metered weight onto the slot, as AFC's does.
     void update_slot_weight_impl(int slot_index, float remaining_weight_g, float total_weight_g,
                                  bool persist) override;
@@ -935,12 +876,7 @@ class AmsBackendMock : public AmsBackend,
     bool mock_toolhead_unaccounted_ = false; ///< "unaccounted" scenario staged (gate input)
     std::optional<int> last_unload_slot_;    ///< slot unload_filament() last accepted
 
-    // Test override for native-tracking capability. False in production; tests
-    // flip this to exercise the FilamentConsumptionTracker gating path.
-    bool tracks_consumption_natively_ = false;
     bool firmware_owns_lane_identity_ = false;
-    bool firmware_lacks_slot_material_ = false;
-    bool stores_multi_color_ = true;
     bool bypass_is_virtual_ = false;
 
     // Test override for tool->slot identity mapping. False in production;

@@ -4,15 +4,19 @@
 #include "ui_filament_runout_handler.h"
 
 #include "ui_resume_dispatch.h"
-#include "ui_runout_other_head_modal.h"
+#include "ui_runout_other_head_overlay.h"
 #include "ui_unload_lane_choice.h"
 
 #include "ams_backend.h"
+#include "ams_error.h"
+#include "ams_lane_nouns.h"
 #include "ams_runout_other_head.h"
+#include "ams_runout_reload.h"
 #include "ams_state.h"
 #include "app_globals.h"
 #include "core/observer_factory.h"
 #include "core/update_queue.h"
+#include "display_numbering.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_execute.h"
 #include "filament_sensor_manager.h"
@@ -27,6 +31,7 @@
 #include "runtime_config.h"
 #include "translation_loader.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include <lvgl.h>
@@ -54,20 +59,22 @@ FilamentRunoutHandler::FilamentRunoutHandler(IMoonrakerAPI* api) : api_(api) {
     // A pause's other cause can arrive after the pause did, by which time the
     // guidance may already be up for it.
     helix::non_filament_pause::add_listener(this, [this]() {
-        if (runout_modal_.is_visible()) {
+        if (guidance_up()) {
             spdlog::info("[FilamentRunoutHandler] Pause has a non-filament cause - closing "
                          "runout guidance");
             hide_runout_guidance_modal();
         }
+        end_parked();
     });
     spdlog::debug("[FilamentRunoutHandler] Constructed");
 }
 
 FilamentRunoutHandler::~FilamentRunoutHandler() {
     helix::non_filament_pause::remove_listener(this);
-    if (runout_modal_.is_visible()) {
+    if (guidance_up()) {
         helix::FilamentSensorManager::instance().set_runout_explained(std::nullopt);
     }
+    end_parked();
     stop_watching_for_runout();
     // lifetime_ destructor calls invalidate() automatically
     spdlog::trace("[FilamentRunoutHandler] Destroyed");
@@ -80,7 +87,7 @@ void FilamentRunoutHandler::on_print_state_changed(::PrintState old_state, ::Pri
 
     // A setting a switch to another head changed and could not put back (an
     // app restart mid-switch) goes back at the next print state change.
-    helix::ui::RunoutOtherHeadModal::settle_pending_restore();
+    helix::ui::RunoutOtherHeadOverlay::settle_pending_restore();
 
     // Check for runout condition when entering Paused state
     if (new_state == ::PrintState::Paused) {
@@ -99,6 +106,7 @@ void FilamentRunoutHandler::on_print_state_changed(::PrintState old_state, ::Pri
         runout_lane_ = -1;
         user_took_manual_action_ = false;
         hide_runout_guidance_modal();
+        end_parked();
     }
 }
 
@@ -227,7 +235,7 @@ bool FilamentRunoutHandler::backend_runout_fault_overdue() {
 }
 
 void FilamentRunoutHandler::show_runout_guidance_modal() {
-    if (runout_modal_.is_visible()) {
+    if (guidance_up()) {
         // Already showing
         return;
     }
@@ -254,7 +262,26 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
     // happens on the main thread), so a direct subject set is safe here.
     {
         AmsBackend* backend = AmsState::instance().get_backend();
-        bool autofeed = backend && backend->recovers_filament_on_resume();
+        const int slot = runout_lane_ >= 0 ? runout_lane_
+                         : backend         ? backend->get_current_slot()
+                                           : -1;
+        const int head = backend ? backend->head_for_slot(slot).value_or(slot) : -1;
+        const auto* reloads = backend ? backend->as<IRunoutReload>() : nullptr;
+        const RunoutReload reload = reloads ? reloads->runout_reload(head)
+                                    : backend && backend->recovers_filament_on_resume()
+                                        ? RunoutReload::OnResume
+                                        : RunoutReload::Load;
+        const bool autofeed = reload == RunoutReload::OnResume;
+        const bool by_hand = reload == RunoutReload::ByHand;
+        // The other heads of such a backend load on Resume, so this one says how it differs.
+        if (by_hand || (!autofeed && backend && backend->recovers_filament_on_resume())) {
+            runout_modal_.set_manual_reload_guidance(fmt::format(
+                "{}: {}", active_slot_head_name_label(*backend, slot),
+                by_hand ? lv_tr("Push filament into the toolhead by hand, then tap Resume.")
+                        : lv_tr("Load filament to the toolhead, then tap Resume.")));
+        }
+        // A hand push clears the sensor while the user still needs Purge and Resume.
+        user_took_manual_action_ = by_hand;
         autofeed_context_ = autofeed;
         runout_modal_.set_autofeed_capable(autofeed);
         spdlog::debug("[FilamentRunoutHandler] Runout dialog autofeed_capable={}", autofeed);
@@ -270,6 +297,8 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
             // immediately on show, then keep it in sync via the observer.
             int present =
                 lv_subject_get_int(AmsState::instance().get_active_tool_port_present_subject());
+            port_was_empty_ = present == 0 || (reloads && reloads->feeder_refilled(head));
+            publish_refill_guidance(present == 0);
             runout_modal_.set_resume_blocked(present == 0);
             // AmsState frees the subject in deinit_subjects(); hold its lifetime.
             port_present_observer_ = helix::ui::observe<int>(
@@ -386,7 +415,7 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
             spdlog::info("[FilamentRunoutHandler] User chose another toolhead after a runout "
                          "on head {}",
                          runout_head);
-            RunoutOtherHeadModal::SwitchHooks hooks;
+            RunoutOtherHeadOverlay::SwitchHooks hooks;
             // From the send until the outcome, the dialog says the printer is
             // switching and takes no action.
             hooks.on_sent = [this, token](const std::string& target_name) {
@@ -411,7 +440,16 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
                 switch_target_name_.clear();
                 refresh_from_printer();
             };
-            helix::ui::RunoutOtherHeadModal::show_owned(runout_head, std::move(hooks));
+            // The chooser is a panel, and this dialog steps aside for it.
+            hooks.on_closed = [this, token]() {
+                if (token.expired()) // L081_OK: the chooser closes on the main thread
+                    return;
+                runout_modal_.step_back(lv_screen_active());
+            };
+            if (helix::ui::RunoutOtherHeadOverlay::open_for(runout_head, std::move(hooks))) {
+                spdlog::info("[FilamentRunoutHandler] Guidance steps aside for the chooser");
+                runout_modal_.step_aside();
+            }
         });
     }
 
@@ -424,10 +462,16 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
         end_guidance();
     });
 
+    runout_modal_.set_on_left([this, token]() {
+        if (token.expired())
+            return;
+        park_guidance();
+    });
+
     runout_modal_.set_on_ok_dismiss([token]() {
         if (token.expired())
             return;
-        spdlog::info("[FilamentRunoutHandler] User dismissed runout modal (idle mode)");
+        spdlog::info("[FilamentRunoutHandler] User dismissed runout modal");
         // Just hide the modal - no action needed
     });
 
@@ -475,7 +519,7 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
                 return; // user is managing it in-dialog
             if (self->switch_sent_)
                 return; // the switch's outcome closes it
-            if (!self->runout_modal_.is_visible())
+            if (!self->guidance_up())
                 return;
             spdlog::info(
                 "[FilamentRunoutHandler] Runout cleared externally — auto-closing guidance modal");
@@ -548,13 +592,21 @@ void FilamentRunoutHandler::dispatch_purge() {
 }
 
 void FilamentRunoutHandler::hide_modal() {
-    hide_runout_guidance_modal();
+    // Leaving from the chooser leaves the guidance waiting under it unanswered.
+    const bool left = runout_modal_.is_stepped_aside();
+    // With only the notice up, the runout stays explained by it.
+    if (guidance_up()) {
+        hide_runout_guidance_modal();
+    }
+    if (left) {
+        park_guidance();
+    }
 }
 
 void FilamentRunoutHandler::refresh_from_printer() {
     const int head = other_head_runout_head_;
     const auto facts = printer_facts(head);
-    if (!switch_sent_ && facts && runout_modal_.is_visible() && take_stranded(*facts)) {
+    if (!switch_sent_ && facts && guidance_up() && take_stranded(*facts)) {
         return;
     }
     const bool busy = facts && facts->printer_busy;
@@ -583,7 +635,7 @@ void FilamentRunoutHandler::refresh_from_printer() {
         runout_modal_.set_switch_progress({});
     }
     runout_modal_.set_other_head_offered(!switch_sent_ && head >= 0 &&
-                                         helix::ui::RunoutOtherHeadModal::available(head));
+                                         helix::ui::RunoutOtherHeadOverlay::available(head));
     sync_resume_gate();
 }
 
@@ -606,7 +658,7 @@ bool FilamentRunoutHandler::take_stranded(const helix::runout_other_head::Runout
                  facts.runout_head, onto);
     // The guidance is about the empty head; the print now waits on another.
     hide_runout_guidance_modal();
-    helix::ui::RunoutOtherHeadModal::show_stranded(onto);
+    helix::ui::RunoutOtherHeadOverlay::show_stranded(onto);
     return true;
 }
 
@@ -622,11 +674,40 @@ void FilamentRunoutHandler::sync_resume_gate() {
     // The port reading is the active tool's. Once the printer moved off the
     // runout head, or is busy inside the pause, it describes another head or a
     // moment in between, and the dialog keeps what it said about the runout head.
-    if (!autofeed_context_ || !runout_modal_.is_visible() || !guidance_current()) {
+    if (!autofeed_context_ || !guidance_up() || !guidance_current()) {
         return;
     }
-    runout_modal_.set_resume_blocked(
-        lv_subject_get_int(AmsState::instance().get_active_tool_port_present_subject()) == 0);
+    const bool port_empty =
+        lv_subject_get_int(AmsState::instance().get_active_tool_port_present_subject()) == 0;
+    port_was_empty_ = port_was_empty_ || port_empty;
+    publish_refill_guidance(port_empty);
+    runout_modal_.set_resume_blocked(port_empty);
+}
+
+void FilamentRunoutHandler::publish_refill_guidance(bool port_empty) {
+    AmsBackend* backend = AmsState::instance().get_backend();
+    if (!backend) {
+        return;
+    }
+    const int slot = runout_lane_ >= 0 ? runout_lane_ : backend->get_current_slot();
+    if (slot < 0) {
+        return;
+    }
+    const std::string feeder =
+        AmsErrorHelper::position_label(helix::lane_noun_for(*backend, slot), slot);
+    if (port_empty) {
+        runout_modal_.set_refill_guidance(
+            fmt::format(fmt::runtime(lv_tr("{0} is out of filament. Push new filament into {1}, "
+                                           "then tap Load & Resume.")),
+                        active_slot_head_name_label(*backend, slot), feeder),
+            /*refilled=*/false);
+        return;
+    }
+    runout_modal_.set_refill_guidance(
+        fmt::format(fmt::runtime(lv_tr("{} has filament again. Tap Load & Resume to load it and "
+                                       "continue the print.")),
+                    feeder),
+        /*refilled=*/port_was_empty_);
 }
 
 void FilamentRunoutHandler::hide_runout_guidance_modal() {
@@ -638,7 +719,44 @@ void FilamentRunoutHandler::hide_runout_guidance_modal() {
     end_guidance();
 }
 
+void FilamentRunoutHandler::park_guidance() {
+    auto& sensors = helix::FilamentSensorManager::instance();
+    if (!runout_modal_shown_for_pause_ || !sensors.has_any_runout()) {
+        return;
+    }
+    spdlog::info("[FilamentRunoutHandler] Guidance left unanswered - a notice stays to reopen it");
+    notice_.park(lv_tr("Filament Runout"));
+    // The notice is the account of the runout while it is up.
+    sensors.set_runout_explained(runout_lane_);
+    // The signature moves with every reading. The any-runout subject reads 0 for a runout
+    // that was already there when the app started, until some sensor changes.
+    parked_cleared_observer_ = helix::ui::observe<int>(
+        sensors.get_runout_signature_subject(), this,
+        [](FilamentRunoutHandler* self, int /*signature*/) {
+            if (!helix::FilamentSensorManager::instance().has_any_runout()) {
+                self->end_parked();
+            }
+        },
+        sensors.subjects_lifetime());
+}
+
+void FilamentRunoutHandler::reopen_guidance() {
+    end_parked();
+    show_runout_guidance_modal();
+}
+
+void FilamentRunoutHandler::end_parked() {
+    // The observer lives as long as the mark park_guidance() set, which outlasts a notice
+    // the user closed.
+    if (parked_cleared_observer_) {
+        helix::FilamentSensorManager::instance().set_runout_explained(std::nullopt);
+    }
+    notice_.end();
+    parked_cleared_observer_.reset();
+}
+
 void FilamentRunoutHandler::end_guidance() {
+    runout_modal_.drop_step_aside();
     helix::FilamentSensorManager::instance().set_runout_explained(std::nullopt);
     other_head_offer_timer_.reset();
     stranded_since_.reset();
@@ -653,7 +771,11 @@ void FilamentRunoutHandler::end_guidance() {
     // ungated (the subject is component-scoped and persists across show/hide).
     port_present_observer_.reset();
     autofeed_context_ = false;
+    port_was_empty_ = false;
     runout_modal_.set_resume_blocked(false);
+    runout_modal_.set_manual_reload_guidance({});
+    // The home tile shows this dialog too, with Load, Unload and Purge.
+    runout_modal_.set_autofeed_capable(false);
 }
 
 } // namespace helix::ui

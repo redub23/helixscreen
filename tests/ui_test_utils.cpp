@@ -6,14 +6,9 @@
 #include "ui_modal.h"
 
 #include "core/update_queue.h"
-#include "env_knobs.h"
 #include "lib/lvgl/src/misc/lv_timer_private.h"
-#include "platform_info.h"
 #include "spdlog/spdlog.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -221,6 +216,11 @@ bool click(lv_obj_t* widget) {
         spdlog::error("[UITest] Invalid widget or input device not initialized");
         return false;
     }
+
+    // A real tap lands on a drawn screen, and drawing lays it out first. The test
+    // pump never runs the display refresh timer, so lay out here or a tree no
+    // code has forced a layout on still reads as 0x0 at the origin.
+    lv_obj_update_layout(widget);
 
     // Get widget center coordinates
     int32_t x = lv_obj_get_x(widget) + lv_obj_get_width(widget) / 2;
@@ -648,8 +648,8 @@ void set_test_notification_action_hook(
     g_test_action_hook = std::move(hook);
 }
 
-bool last_shown_toast_has_closed_cb() {
-    return g_shown_toast_closed_cb != nullptr;
+toast_action_callback_t last_shown_toast_closed_cb() {
+    return g_shown_toast_closed_cb;
 }
 
 void set_test_notification_event_hook(std::function<void(const NotificationEvent&)> hook) {

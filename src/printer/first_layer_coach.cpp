@@ -165,8 +165,7 @@ Pass clamp_pass(const Pass& pass, int start_microns, const OffsetLimits& limits)
 
 namespace {
 
-Refinement next_pass(const Pass& previous, int chosen_strip, float layer_height_mm,
-                     bool backed_off) {
+Refinement next_pass(const Pass& previous, int chosen_strip, float layer_height_mm, bool stopped) {
     const int n = static_cast<int>(previous.relative_microns.size());
     const int step = std::max(kFineStepMicrons, previous.step_microns);
     Refinement r;
@@ -178,9 +177,9 @@ Refinement next_pass(const Pass& previous, int chosen_strip, float layer_height_
         r.pass = make_pass(step, (n - 2) * step, n);
         return r;
     }
-    // After a back-off the heights below the pick were seen and rejected:
-    // never offer them again as a shift down.
-    if (chosen_strip == n - 1 && !backed_off) {
+    // A stopped descent did not run to the planned end: the user turned away
+    // from the heights below, so they are no shift down.
+    if (chosen_strip == n - 1 && !stopped) {
         r.kind = NextPass::ShiftDown;
         r.pass = fit_drop(make_pass(step, step, n),
                           drop_limit_microns(Answer::TooHigh, layer_height_mm));
@@ -196,9 +195,9 @@ Refinement next_pass(const Pass& previous, int chosen_strip, float layer_height_
 } // namespace
 
 Refinement refine(const Pass& previous, int chosen_strip, float layer_height_mm,
-                  std::optional<int> floor_relative_microns) {
-    Refinement r =
-        next_pass(previous, chosen_strip, layer_height_mm, floor_relative_microns.has_value());
+                  std::optional<int> floor_relative_microns, bool descent_stopped) {
+    Refinement r = next_pass(previous, chosen_strip, layer_height_mm,
+                             descent_stopped || floor_relative_microns.has_value());
     if (floor_relative_microns && r.kind != NextPass::None) {
         // Every strip stays above the one the user backed off on.
         auto& rel = r.pass.relative_microns;
@@ -221,9 +220,10 @@ float layer_height_mm(const PrintParams& p) {
 bool hold_to_flow_limit(PrintParams& p) {
     const float h = layer_height_mm(p);
     const auto w = static_cast<float>(line_width(p));
-    const bool first = tuning::hold_speed_to_flow(p.first_layer_speed_mm_s, p.max_flow_mm3_s, h, w);
+    const bool first =
+        tuning::hold_speed_to_flow(p.first_layer_speed_mm_s, p.max_flow_mm3_s, h, w, p.flow_ratio);
     const bool second =
-        tuning::hold_speed_to_flow(p.second_layer_speed_mm_s, p.max_flow_mm3_s, h, w);
+        tuning::hold_speed_to_flow(p.second_layer_speed_mm_s, p.max_flow_mm3_s, h, w, p.flow_ratio);
     return first || second;
 }
 
@@ -290,7 +290,7 @@ std::string generate_gcode(const PrintParams& p, const StripLayout& layout) {
     const double h = layer_height_mm(p);
     const double z1 = h;
     const double z2 = 2.0 * h;
-    const double epm = tuning::e_per_mm(w, h, p.filament_diameter_mm);
+    const double epm = tuning::e_per_mm(w, h, p.filament_diameter_mm, p.flow_ratio);
     const double travel_f = kTravelSpeedMmS * 60.0;
     const int count = static_cast<int>(layout.strips.size());
 
@@ -328,8 +328,9 @@ std::string generate_gcode(const PrintParams& p, const StripLayout& layout) {
 
     bool retracted = false;
     if (!p.skip_prime) {
-        for (const auto& l : tuning::prime_line_lines(p.area, static_cast<float>(h), w,
-                                                      p.filament_diameter_mm, p.max_flow_mm3_s)) {
+        for (const auto& l :
+             tuning::prime_line_lines(p.area, static_cast<float>(h), w, p.filament_diameter_mm,
+                                      p.max_flow_mm3_s, p.flow_ratio)) {
             line(l);
         }
         retracted = true;
@@ -482,18 +483,23 @@ int Session::planned_microns(int strip) const {
 }
 
 bool Session::start(const Pass& pass, std::optional<int> current_offset_microns,
-                    const OffsetLimits& limits) {
+                    const OffsetLimits& limits, float layer_height_mm) {
     if (!current_offset_microns || pass.relative_microns.empty()) {
         return false;
     }
     pass_ = pass;
     limits_ = limits;
+    layer_height_mm_ = layer_height_mm;
     start_ = *current_offset_microns;
     file_restore_ = start_;
     asked_ = start_;
-    pending_ = false;
-    backed_off_strip_.reset();
-    backed_off_from_.reset();
+    unreported_.clear();
+    last_reported_ = start_;
+    lowest_asked_ = INT_MAX;
+    takeover_strip_.reset();
+    rejected_.clear();
+    fresh_height_ = true;
+    picked_strip_.reset();
     printing_strip_ = 0;
     tuning::BandPlan plan;
     plan.positions = static_cast<int>(pass_.relative_microns.size());
@@ -506,10 +512,13 @@ void Session::on_send(float mm) {
     const int target = to_microns(mm);
     const int delta = target - asked_;
     asked_ = target;
-    if (delta == 0) {
+    lowest_asked_ = std::min(lowest_asked_, target);
+    // After the print the caller compares the target with the offset shown,
+    // which a nudge racing the file's restore can leave apart from asked_.
+    if (delta == 0 && core_.state() == State::Printing) {
         return;
     }
-    pending_ = true;
+    unreported_.push_back(target);
     if (send_) {
         send_(Adjustment{delta, target});
     }
@@ -550,6 +559,7 @@ void Session::on_print_marker(int strip) {
         strip > static_cast<int>(pass_.relative_microns.size())) {
         return;
     }
+    fresh_height_ = fresh_height_ || strip != printing_strip_;
     printing_strip_ = strip;
 }
 
@@ -562,6 +572,23 @@ void Session::on_offset_reported(int microns) {
         return;
     }
     const int strips = static_cast<int>(pass_.relative_microns.size());
+    // Reports come in the order of the sends, though the printer may merge
+    // some: each settles its own send and those before it.
+    const auto sent = std::find(unreported_.begin(), unreported_.end(), microns);
+    const bool ours = sent != unreported_.end();
+    if (ours) {
+        unreported_.erase(unreported_.begin(), sent + 1);
+    }
+    // Klipper reports only changes: a printer last heard at asked_ can owe a
+    // report for sends it merged away, and never give it.
+    const bool heard_asked = last_reported_ == asked_;
+    last_reported_ = microns;
+    if (ours && !core_.plan_done() && microns != asked_ &&
+        (microns == start_ || microns == file_restore_)) {
+        // A late report of an earlier tap that passed through the start offset:
+        // not the file putting it back.
+        return;
+    }
     if (!core_.plan_done() && printing_strip_ >= strips && microns == file_restore_ &&
         microns != asked_) {
         // The file's restore after the last strip, reported ahead of the done
@@ -572,7 +599,7 @@ void Session::on_offset_reported(int microns) {
         // The file's own restore after its last strip, or anything later: it
         // is what the printer holds, and no strip printed at it.
         asked_ = microns;
-        pending_ = false;
+        unreported_.clear();
     } else if (!core_.last_sent()) {
         // Nothing asked yet: the start macro, a material offset or the firmware
         // set what the printer holds, and the run starts from that.
@@ -581,13 +608,10 @@ void Session::on_offset_reported(int microns) {
             asked_ = microns;
             core_.rebase_original(to_mm(microns));
         }
-    } else if (pending_) {
-        if (microns == asked_) {
-            pending_ = false;
-        }
-    } else if (microns != asked_) {
+    } else if (!ours && (unreported_.empty() || heard_asked) && microns != asked_) {
         // Changed outside the run: later deltas start from it.
         asked_ = microns;
+        unreported_.clear();
     }
     core_.on_value_reported(to_mm(microns));
 }
@@ -597,7 +621,9 @@ void Session::on_print_ended() {
 }
 
 int Session::printing_at() const {
-    if (core_.mode() == Mode::Manual || printing_strip_ < 1) {
+    // Once the next strip's marker is in, what was asked is that strip's.
+    if (printing_strip_ < 1 ||
+        (core_.mode() == Mode::Manual && core_.position() == printing_strip_)) {
         return asked_;
     }
     // What the printer reported while that strip printed, else its plan.
@@ -607,21 +633,28 @@ int Session::printing_at() const {
     return planned_microns(printing_strip_ - 1);
 }
 
-bool Session::back_off_to(int target_microns, int watching_microns) {
+bool Session::back_off_to(int target_microns, int watching_microns, bool leaving) {
     if (core_.state() != State::Printing || core_.plan_done()) {
         return false;
     }
-    if (!backed_off_strip_ && printing_strip_ > 0) {
-        backed_off_strip_ = printing_strip_ - 1;
-        backed_off_from_ = watching_microns;
+    // A repeat that moves nothing, such as leaving the screen at the held
+    // height, rejects nothing.
+    if (printing_strip_ > 0 && fresh_height_ &&
+        (rejected_.empty() || (!leaving && target_microns > asked_))) {
+        const auto [it, added] = rejected_.try_emplace(printing_strip_ - 1, watching_microns);
+        it->second = std::max(it->second, watching_microns);
+        fresh_height_ = false;
     }
+    take_over();
     return core_.hold(to_mm(target_microns));
 }
 
 bool Session::back_up_one_step() {
     const int printing = printing_strip_;
     const int watching = printing_at();
-    int target = watching + pass_.step_microns;
+    // A back-off never lowers what is already set.
+    int target =
+        std::max(watching, core_.mode() == Mode::Manual ? asked_ : watching) + pass_.step_microns;
     if (core_.mode() == Mode::Ramp && printing > 1) {
         target = std::max(planned_microns(printing - 2), watching);
         if (target == watching) {
@@ -631,9 +664,42 @@ bool Session::back_up_one_step() {
     return back_off_to(target, watching);
 }
 
-bool Session::back_to_start() {
+bool Session::back_to_start(bool leaving) {
     const int watching = printing_at();
-    return back_off_to(std::max(start_, watching), watching);
+    const int held = core_.mode() == Mode::Manual ? asked_ : watching;
+    return back_off_to(std::max({start_, watching, held}), watching, leaving);
+}
+
+void Session::take_over() {
+    if (!takeover_strip_ && printing_strip_ > 0) {
+        takeover_strip_ = printing_strip_ - 1;
+    }
+}
+
+std::optional<int> Session::nudge_target(int delta_microns) const {
+    if (core_.state() != State::Printing || core_.plan_done() || printing_strip_ < 1) {
+        return std::nullopt;
+    }
+    const OffsetBounds b = offset_bounds(start_, limits_);
+    const int floor =
+        std::max(b.floor_microns, start_ - drop_limit_microns(Answer::TooHigh, layer_height_mm_));
+    if (delta_microns > 0 && asked_ < b.ceiling_microns) {
+        return std::min(asked_ + delta_microns, b.ceiling_microns);
+    }
+    if (delta_microns < 0 && asked_ > floor) {
+        return std::max(asked_ + delta_microns, floor);
+    }
+    return std::nullopt;
+}
+
+bool Session::nudge(int delta_microns) {
+    const auto target = nudge_target(delta_microns);
+    if (!target) {
+        return false;
+    }
+    take_over();
+    fresh_height_ = true;
+    return core_.hold(to_mm(*target));
 }
 
 std::vector<Session::StripResult> Session::strips() const {
@@ -641,15 +707,16 @@ std::vector<Session::StripResult> Session::strips() const {
     for (int i = 0; i < static_cast<int>(pass_.relative_microns.size()); ++i) {
         StripResult r;
         r.planned_microns = planned_microns(i);
-        r.backed_off = backed_off_strip_ && *backed_off_strip_ == i;
+        const auto rejected = rejected_.find(i);
+        r.backed_off = rejected != rejected_.end();
         if (r.backed_off) {
-            r.printed_microns = backed_off_from_;
+            r.printed_microns = rejected->second;
         } else if (const auto v = core_.value_at(i + 1); v && i < printing_strip_) {
             // Only a strip that started extruding printed: its offset may have
             // gone out and the print ended before it began.
             r.printed_microns = to_microns(*v);
             r.candidate = true;
-            r.held = backed_off_strip_ && i > *backed_off_strip_;
+            r.held = takeover_strip_ && i > *takeover_strip_;
         }
         out.push_back(r);
     }
@@ -681,12 +748,11 @@ std::optional<int> Session::next_change_microns() const {
 }
 
 void Session::restore_start() {
-    if (core_.state() != State::Picking || asked_ == start_) {
+    if (core_.state() != State::Picking) {
         return;
     }
     const int delta = start_ - asked_;
     asked_ = start_;
-    pending_ = true;
     if (send_) {
         send_(Adjustment{delta, start_});
     }
@@ -698,6 +764,7 @@ bool Session::pick_strip(int strip) {
         !all[static_cast<size_t>(strip)].candidate) {
         return false;
     }
+    picked_strip_ = strip;
     return core_.pick_value(to_mm(*all[static_cast<size_t>(strip)].printed_microns));
 }
 
@@ -711,10 +778,22 @@ std::optional<int> Session::result_microns() const {
 
 std::optional<int> Session::refine_floor_microns() const {
     const auto result = result_microns();
-    if (!backed_off_from_ || !result) {
+    if (rejected_.empty() || !result) {
         return std::nullopt;
     }
-    return *backed_off_from_ - *result;
+    int highest = rejected_.begin()->second;
+    for (const auto& [strip, microns] : rejected_) {
+        highest = std::max(highest, microns);
+    }
+    return highest - *result;
+}
+
+Refinement Session::refinement() const {
+    if (!picked_strip_) {
+        return {};
+    }
+    return refine(pass_, *picked_strip_, layer_height_mm_, refine_floor_microns(),
+                  core_.mode() == Mode::Manual && result_microns() > lowest_asked_);
 }
 
 void Session::abandon() {

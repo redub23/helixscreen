@@ -71,13 +71,16 @@ float jog_distance_default(helix::JogMode mode, bool outer) {
 
 using settings::Scope;
 // Row order is SettingsManager::Key. PerPrinter rows follow the active printer.
-static constexpr settings::PersistedSetting SETTINGS[] = {
+static constexpr settings::PersistedSetting kSettings[] = {
     // 0=Auto, 1=Bed Moves, 2=Nozzle Moves
     {"settings_z_movement_style", "z_movement_style", Scope::PerPrinter, false, 0, 0, 2,
      "z_movement_style"},
     // bed_drying::EnclosureStyle: 0=Auto, 1=Enclosed, 2=Open
     {"settings_enclosure_style", "enclosure_style", Scope::PerPrinter, false, 0, 0, 2,
      "enclosure_style"},
+    // build_plate::Plate: 0=Not set, then its plates in order
+    {"settings_build_plate", "build_plate", Scope::PerPrinter, false, 0, 0,
+     static_cast<int>(helix::build_plate::kPlateCount) - 1, "build_plate"},
     // mm/s
     {"settings_extrude_speed", "filament/extrude_speed", Scope::PerPrinter, false, 5, 1, 50,
      "extrude_speed"},
@@ -156,6 +159,8 @@ static constexpr settings::PersistedSetting SETTINGS[] = {
     // Filament systems that run their own cooldown (AFC) want ours off.
     {"filament_auto_cooldown", "filament/auto_cooldown", Scope::PerPrinter, true, 1, 0, 1,
      "filament_auto_cooldown"},
+    {"ams_ask_same_spool", "ams/ask_same_spool", Scope::PerPrinter, true, 1, 0, 1,
+     "ams_ask_same_spool"},
     // #1335. Off: a popup the user did not ask for is opt-in.
     {"filament_auto_open_editor", "filament/auto_open_editor", Scope::PerPrinter, true, 0, 0, 1,
      "filament_auto_open_editor"},
@@ -210,6 +215,9 @@ static constexpr settings::PersistedSetting SETTINGS[] = {
     // On: a tag read opens the lane picker here; off leaves it to another screen.
     {"spool_tag_pick_here", "spool_tags/pick_here", Scope::PerPrinter, true, 1, 0, 1,
      "spool_tag_pick_here"},
+    // On: the file page says when a file names another printer model.
+    {"warn_other_printer_files", "fit/warn_other_printer", Scope::PerPrinter, true, 1, 0, 1,
+     "warn_other_printer_files"},
 };
 
 namespace {
@@ -230,10 +238,10 @@ SettingsManager& SettingsManager::instance() {
 }
 
 settings::TableView SettingsManager::persisted_table() {
-    return {SETTINGS, std::size(SETTINGS)};
+    return {kSettings, std::size(kSettings)};
 }
 
-SettingsManager::SettingsManager() : settings_(SETTINGS) {
+SettingsManager::SettingsManager() : settings_(kSettings) {
     spdlog::trace("[SettingsManager] Constructor");
 }
 
@@ -314,6 +322,7 @@ void SettingsManager::init_subjects() {
         scanner_keymap_ = "qwerty";
     }
     spdlog::info("[SettingsManager] Loaded scanner keymap: {}", scanner_keymap_);
+    scanner_camera_ = config->get<std::string>("/scanner/camera", "");
 
     subjects_initialized_ = true;
 
@@ -400,6 +409,10 @@ void SettingsManager::set_z_movement_style(ZMovementStyle style) {
 void SettingsManager::set_enclosure_style(helix::bed_drying::EnclosureStyle style) {
     settings_.set(Key::EnclosureStyle, static_cast<int>(style));
     get_printer_state().refresh_bed_drying_capability();
+}
+
+void SettingsManager::set_build_plate(helix::build_plate::Plate plate) {
+    settings_.set(Key::BuildPlate, static_cast<int>(plate));
 }
 
 helix::bed_drying::RunRecord SettingsManager::get_bed_drying_record() const {
@@ -529,7 +542,8 @@ std::string SettingsManager::get_toolhead_style_options() {
            "\nBambu Lab\nEnder 3\nXOL\nSnapmaker U1"
            "\nFlashForge AD5\nFlashForge Creator 5\nElegoo Centauri\nArtillery M1"
            "\nQidi\nSovol SV08\nMedusaHC\nSovol Zero"
-           "\nAnycubic Kobra S1\nEVA\nQidi X-3";
+           "\nAnycubic Kobra S1\nEVA\nQidi X-3\nCreality CR-10\nRatRig EVA 3\nRatRig V-Core "
+           "4\nPrusa MK4\nElegoo Neptune 4\nSovol SV06\nSovol SV07\nSovol M1D";
 }
 
 void SettingsManager::on_language_changed() {
@@ -1045,6 +1059,18 @@ void SettingsManager::set_scanner_bt_address(const std::string& address) {
     scanner_bt_address_ = address;
     Config* config = Config::get_instance();
     config->set<std::string>("/scanner/bt_address", address);
+    config->save();
+}
+
+std::string SettingsManager::get_scanner_camera() const {
+    return scanner_camera_;
+}
+
+void SettingsManager::set_scanner_camera(const std::string& webcam_name) {
+    spdlog::info("[SettingsManager] set_scanner_camera('{}')", webcam_name);
+    scanner_camera_ = webcam_name;
+    Config* config = Config::get_instance();
+    config->set<std::string>("/scanner/camera", webcam_name);
     config->save();
 }
 

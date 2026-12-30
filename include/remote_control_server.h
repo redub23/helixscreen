@@ -160,12 +160,14 @@ class RemoteControlServer {
     nlohmann::json handle_list_components(const nlohmann::json& params);
     nlohmann::json handle_list_callbacks(const nlohmann::json& params);
     nlohmann::json handle_perf(const nlohmann::json& params);
+    nlohmann::json handle_motion(const nlohmann::json& params);
     nlohmann::json handle_get_current(const nlohmann::json& params);
     /// Absolute locator for a target, so `cd` can record where it landed.
     nlohmann::json handle_resolve(const nlohmann::json& params);
     nlohmann::json handle_screenshot(const nlohmann::json& params);
     nlohmann::json handle_status(const nlohmann::json& params);
     nlohmann::json handle_demo(const nlohmann::json& params);
+    nlohmann::json handle_open(const nlohmann::json& params);
 
     // Subject and unfreeze handlers
     nlohmann::json handle_get_subject(const nlohmann::json& params);

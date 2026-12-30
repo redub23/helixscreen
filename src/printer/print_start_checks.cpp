@@ -548,6 +548,30 @@ static std::string spoken_list(const std::vector<std::string>& names) {
     return fmt::format(fmt::runtime(lv_tr("{} and {}")), head, names.back());
 }
 
+CheckResult gate_filament_fault(const PrintStartContext& ctx) {
+    if (!ctx.filament_fault) {
+        return pass_result();
+    }
+    // An empty lane the print needs, or filament stranded in the toolhead, is
+    // asked about already, and is usually what the fault is about.
+    if (!ctx.empty_required_lanes.empty()) {
+        return pass_result();
+    }
+    if (!ctx.any_bypass_active &&
+        std::any_of(ctx.toolhead_unaccounted.begin(), ctx.toolhead_unaccounted.end(),
+                    [](const std::optional<bool>& a) { return a.value_or(false); })) {
+        return pass_result();
+    }
+    spdlog::info("[PrintStartController] Filament fault still stands ({}) - asking before the "
+                 "print starts",
+                 *ctx.filament_fault);
+    return warn_result(lv_tr("Filament System Error"),
+                       fmt::format(fmt::runtime(lv_tr("The filament system still reports an "
+                                                      "error: {}. Print anyway?")),
+                                   *ctx.filament_fault),
+                       lv_tr("Print Anyway"));
+}
+
 CheckResult gate_door_open(const PrintStartContext& ctx) {
     const auto material = door_warning_material(ctx.door_check_enabled, !ctx.open_doors.empty(),
                                                 materials_in_print(ctx));
@@ -588,6 +612,95 @@ CheckResult gate_timelapse_frames(const PrintStartContext& ctx) {
     r.alternatives = {{lv_tr("Use Hyperlapse"), GateChoice::TimelapseHyperlapse},
                       {lv_tr("Off for This Print"), GateChoice::TimelapseOff}};
     return as_alert(std::move(r), alerts::Alert::NoTimelapseFrames);
+}
+
+namespace {
+
+/// Why the dialog offers no other bed temperature.
+std::string no_bed_change_text(const build_plate::Check& plate) {
+    using build_plate::NoChange;
+    switch (plate.why) {
+    case NoChange::MacroBed:
+        return fmt::format(fmt::runtime(lv_tr("HelixScreen can't change this file: {0} may set "
+                                              "its own bed temperature.")),
+                           plate.macro);
+    case NoChange::Mapping:
+        return lv_tr("HelixScreen can't change this file: the filament mapping already "
+                     "rewrites it.");
+    case NoChange::FilamentsDiffer:
+        return lv_tr("HelixScreen can't change this file: its filaments need different bed "
+                     "temperatures.");
+    case NoChange::BedLimit:
+        return lv_tr("HelixScreen can't change this file: that is past the bed's maximum.");
+    case NoChange::PluginMissing:
+        return lv_tr("Install the HelixPrint plugin to change it here.");
+    case NoChange::StillReading:
+        return lv_tr("Still reading this file. Try again in a moment.");
+    case NoChange::Other:
+        break;
+    }
+    return lv_tr("HelixScreen can't change this file.");
+}
+
+} // namespace
+
+CheckResult gate_build_plate(const PrintStartContext& ctx) {
+    const build_plate::Check& plate = ctx.plate;
+    if (!plate.other_plate || !plate.temps_differ) {
+        return pass_result();
+    }
+    const std::string on_printer = build_plate::plate_name(plate.on_printer);
+    spdlog::info("[PrintStartController] Sliced for {}, {} is set - showing pre-print warning ({})",
+                 plate.file_plate_name, on_printer,
+                 plate.change ? "bed change offered" : plate.no_change_reason);
+
+    // One number when both targets read the same.
+    const auto shown = [](const build_plate::BedTemps& t) {
+        return std::make_pair(units::format_display_temp(t.first),
+                              units::format_display_temp(t.rest));
+    };
+    std::string body = build_plate::mismatch_text(plate);
+    if (plate.sliced) {
+        const auto [first, rest] = shown(*plate.sliced);
+        body += "\n";
+        body += first == rest
+                    ? fmt::format(fmt::runtime(lv_tr("As sliced, the bed is {0}.")), first)
+                    : fmt::format(fmt::runtime(lv_tr(
+                                      "As sliced, the bed is {0} for the first layer, then {1}.")),
+                                  first, rest);
+    }
+    if (plate.wanted) {
+        const auto [first, rest] = shown(*plate.wanted);
+        const char* one = plate.change ? lv_tr("For {0}, it is {1}.") : lv_tr("{0} needs {1}.");
+        const char* two = plate.change ? lv_tr("For {0}, it is {1} for the first layer, then {2}.")
+                                       : lv_tr("{0} needs {1} for the first layer, then {2}.");
+        body += "\n";
+        body += first == rest ? fmt::format(fmt::runtime(one), on_printer, first)
+                              : fmt::format(fmt::runtime(two), on_printer, first, rest);
+    }
+    if (!plate.change && plate.file_plate) {
+        body += "\n";
+        body += no_bed_change_text(plate);
+    }
+
+    CheckResult r =
+        warn_result(lv_tr("Sliced for Another Plate"), std::move(body), lv_tr("Start Anyway"));
+    r.recommends_alternative = plate.change.has_value();
+    if (plate.change) {
+        const auto [first, rest] = shown(plate.change->temps);
+        r.alternatives.push_back(
+            {first == rest
+                 ? fmt::format(fmt::runtime(lv_tr("Use {0}")), first)
+                 : fmt::format(fmt::runtime(lv_tr("Use {0} / {1}")),
+                               units::to_display_temp_whole(plate.change->temps.first), rest),
+             GateChoice::BedForPlate});
+    }
+    if (plate.file_plate) {
+        r.alternatives.push_back({fmt::format(fmt::runtime(lv_tr("{0} Is On")),
+                                              build_plate::plate_short_name(*plate.file_plate)),
+                                  GateChoice::FilePlateIsOn});
+    }
+    return r;
 }
 
 CheckResult gate_outer_wall_speed(const PrintStartContext& ctx) {
@@ -1173,6 +1286,8 @@ const std::vector<PrintStartGate>& default_print_start_gates() {
         {"printer_stopping_command", gate_printer_stopping_command},
         // Then a file the printer cannot run as sliced.
         {"fit_check", gate_fit_check},
+        // Then a file made for another build plate: its bed temperatures are wrong.
+        {"build_plate", gate_build_plate},
         // Then a file whose materials cannot share one print.
         {"mixed_temperature_materials", gate_mixed_temperature_materials},
         {"insufficient_spool_weight", gate_insufficient_spool_weight},
@@ -1187,6 +1302,10 @@ const std::vector<PrintStartGate>& default_print_start_gates() {
         {"shared_lane_remap", gate_shared_lane_remap},
         {"unresolved_tools", gate_unresolved_tools},
         {"material_compatibility", gate_material_compatibility},
+        // A fault asks after every question about what the file needs from the
+        // filament, so the empty-lane and mapping dialogs come first and a
+        // fault they explain is not asked twice.
+        {"filament_fault", gate_filament_fault},
         // Last: a door is closed in a second, so it is asked after anything
         // that needs the user to think about the file or the filament.
         {"door_open", gate_door_open},

@@ -4,11 +4,13 @@
 #include "filament_op_execute.h"
 
 #include "ui_error_reporting.h"
+#include "ui_filament_catalog_picker.h"
 #include "ui_guided_load_modal.h"
 #include "ui_manual_pull_prompt.h"
 #include "ui_temperature_utils.h"
 
 #include "ams_backend.h"
+#include "ams_load_material.h"
 #include "ams_next_spool.h"
 #include "ams_print_routing.h"
 #include "ams_state.h"
@@ -16,6 +18,7 @@
 #include "ams_unit_link.h"
 #include "app_globals.h"
 #include "core/update_queue.h"
+#include "display_numbering.h"
 #include "filament_macro_profiles.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_heater.h"
@@ -23,6 +26,7 @@
 #include "i_moonraker_client.h"
 #include "lvgl.h"
 #include "moonraker_api.h"
+#include "owed_cleanup.h"
 #include "print_lifecycle_state.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
@@ -93,10 +97,11 @@ BackendCaps read_backend_caps(AmsBackend* backend, AmsSystemInfo& info_out, int 
 }
 
 bool print_blocks_load_now(const AmsBackend* backend, PrinterState& state) {
-    return print_blocks_filament_load(
-        state.print_state().get_print_lifecycle(), backend && backend->filament_ops_self_home(),
-        backend && backend->self_home_skipped_when_homed(), toolhead_is_homed(state),
-        backend && backend->load_unloads_toolhead_now());
+    return print_blocks_filament_load(state.print_state().get_print_lifecycle(),
+                                      backend && backend->paused_refuses_filament_ops(),
+                                      backend && backend->self_home_skipped_when_homed(),
+                                      toolhead_is_homed(state),
+                                      backend && backend->load_unloads_toolhead_now());
 }
 
 FilamentHeadView read_filament_head_view(AmsBackend* backend, PrinterState& state,
@@ -117,7 +122,7 @@ FilamentHeadView read_filament_head_view(AmsBackend* backend, PrinterState& stat
     view.supports_park = usable_tool_park(backend) != nullptr;
     view.system_busy = sys.is_busy();
     view.print_blocks_op = print_blocks_filament_op(state.print_state().get_print_lifecycle(),
-                                                    backend->filament_ops_self_home());
+                                                    backend->paused_refuses_filament_ops());
     view.print_blocks_load = print_blocks_load_now(backend, state);
     if (const AmsError link = unit_link_refusal(*backend); !link.success()) {
         view.link_refusal = link.user_msg;
@@ -212,7 +217,7 @@ OpButtonGating read_external_spool_gating(AmsBackend* backend, PrintState lifecy
         info = backend->get_system_info();
     return compute_op_button_gating(build_external_spool_gating_state(
         read_unload_target_loaded(backend, info, kExternalSpoolSlot), backend && info.is_busy(),
-        lifecycle, backend && backend->filament_ops_self_home()));
+        lifecycle, backend && backend->paused_refuses_filament_ops()));
 }
 
 FilamentOpPlan plan_live_unload(const BackendCaps& caps, int target_slot, bool target_is_loaded) {
@@ -313,6 +318,21 @@ bool needs_prerequisite_home(const FilamentOpPlan& plan, StandardMacroSlot slot,
 
 namespace {
 
+/// The ToolState tool an op on @p slot is for: the head the slot feeds, or the active
+/// tool for an op that names no lane. -1 when the slot feeds no known head.
+int tool_for_slot(AmsBackend* backend, int slot) {
+    const auto& tools = ToolState::instance();
+    if (!backend || slot < 0) {
+        return tools.active_tool_index();
+    }
+    const auto head = backend->head_for_slot(slot);
+    const auto& heads = tools.physical_heads();
+    if (!head || *head < 0 || *head >= static_cast<int>(heads.size())) {
+        return -1;
+    }
+    return heads[static_cast<size_t>(*head)].representative_tool(tools.active_tool_index());
+}
+
 /// Run @p fn through the surface's lifetime wrapper, or directly when it has none.
 void guarded(const FilamentOpSurface& surface, helix::SharedCallback<void()> fn) {
     if (surface.guard) {
@@ -373,6 +393,16 @@ void unwind_async(const FilamentOpSurface& surface, const FilamentOpPlan& plan,
     helix::ui::queue_update("filament_op_execute::unwind_async", [s = surface, plan]() {
         guarded(s, [s, plan]() { s.on_async_failed(plan); });
     });
+}
+
+/// The op's macro was refused for want of a tool, and the user told: the surface
+/// unwinds, and one waiting for the op to run hears that it will not.
+void macro_refused(const FilamentOpSurface& surface, const FilamentOpPlan& plan,
+                   FilamentOpTicket ticket) {
+    unwind_async(surface, plan, ticket);
+    if (surface.on_preheat_ended) {
+        guarded(surface, surface.on_preheat_ended);
+    }
 }
 
 /// The op completed: the heater cools down what it heated, then the surface's
@@ -454,6 +484,9 @@ FilamentOpSurface deferred_surface(const FilamentOpSurface& surface) {
         s.on_async_failed = [guard, hook = surface.on_async_failed](const FilamentOpPlan& plan) {
             guard([hook, plan]() { hook(plan); });
         };
+    }
+    if (surface.on_preheat_ended) {
+        s.on_preheat_ended = [guard, hook = surface.on_preheat_ended]() { guard(hook); };
     }
     // Each hook above carries the guard now, so the dispatch around them need not.
     s.guard = [](helix::SharedCallback<void()> fn) { fn(); };
@@ -562,6 +595,49 @@ void send_after_before_macro(const FilamentOpSurface& surface, const FilamentOpP
 
 // Load
 
+bool ask_load_material(AmsBackend* backend, int slot, std::function<void()> then) {
+    auto* const gate = backend ? backend->as<helix::ILoadMaterial>() : nullptr;
+    if (!gate || !gate->load_needs_material(slot)) {
+        return false;
+    }
+    spdlog::info("[FilamentOp] Slot {} names no material: asking before the load", slot);
+    NOTIFY_INFO(
+        "{}", fmt::format(fmt::runtime(lv_tr("{} has no material set. Pick what you are loading.")),
+                          active_head_label_for_tool(slot, ToolLabelForm::Full)));
+    const uint64_t generation = AmsState::instance().backend_generation();
+    auto& picker = lazy_global<FilamentCatalogPickerOverlay>("LoadMaterialPicker");
+    picker.open(
+        lv_screen_active(), std::nullopt,
+        [slot, generation, then = std::move(then)](const helix::printer::EffectiveFilament& ef) {
+            AmsBackend* live = AmsState::instance().get_backend();
+            auto* const namer = live ? live->as<helix::ILoadMaterial>() : nullptr;
+            if (!namer || AmsState::instance().backend_generation() != generation) {
+                return;
+            }
+            SlotInfo info = live->get_slot_info(slot);
+            info.material = ef.type;
+            info.brand = ef.brand;
+            info.catalog_id = ef.id;
+            info.product_name = ef.name;
+            info.nozzle_temp_min = ef.nozzle_min;
+            info.nozzle_temp_max = ef.nozzle_max;
+            info.nozzle_temp_recommended = ef.nozzle_recommended;
+            if (AmsError err = namer->name_load_material(slot, info);
+                !err.success() && !err.partially_applied) {
+                notify_ams_error(err);
+                return;
+            }
+            if (namer->load_needs_material(slot)) {
+                // The pick cannot go on the load line: asking again would only repeat it.
+                notify_ams_error(AmsErrorHelper::material_not_sendable(ef.type, /*rest_saved=*/true,
+                                                                       /*one_word=*/true));
+                return;
+            }
+            then();
+        });
+    return true;
+}
+
 // backend/slot resolution stays with each caller: a dialog whose only target is
 // the backend's own active slot does not generalize to every surface.
 void execute_filament_load(AmsBackend* backend, int slot, const char* log_tag) {
@@ -583,6 +659,23 @@ void send_restore_after(const std::string& macro_name) {
     api->execute_gcode(
         restore, []() {}, [](const MoonrakerError&) {}, /*timeout_ms=*/0, /*silent=*/false,
         /*on_queued=*/nullptr, /*caller_surfaces_errors=*/false);
+}
+
+/// Why a load through @p macro_name must be refused for the job, or nullptr: a macro that
+/// starts a wizard hands the rest to the guided load, which a printing job refuses
+/// and which a resume running under a paused job would run inside the print.
+const char* guided_load_refusal_now(const std::string& macro_name) {
+    if (!filament_macros::guided_load(macro_name, {})) {
+        return nullptr;
+    }
+    PrinterState& state = get_printer_state();
+    if (!GuidedLoadModal::opens_during(state.print_state().get_print_lifecycle())) {
+        return lv_tr("A print holds the printer.");
+    }
+    // Also a second after an unload or a pause that still parks.
+    return helix::ui::paused_job_busy(state)
+               ? lv_tr("Wait for the current filament operation to finish")
+               : nullptr;
 }
 
 /// Hand the rest of a stock load wizard to the user once its first macro ran.
@@ -671,11 +764,19 @@ void dispatch_load(AmsBackend* backend, int slot, const FilamentOpSurface& surfa
         spdlog::info("{} Using StandardMacros load: {}", log_tag, macro_name);
         const FilamentOpSurface s = surface;
         helix::ui::dispatch_filament_macro(
-            macro_name, surface.param_policy,
+            macro_name, surface.param_policy, tool_for_slot(backend, slot),
             [api, s, plan, ticket, macro_name](const helix::MacroParamResult& result) {
                 // Under ParamPolicy::Prompt this lands whenever the user presses
                 // Run, which can be after the asking surface is gone.
                 guarded(s, [api, s, plan, ticket, macro_name, params = result.params]() {
+                    // The parameter page stays open while the print moves on.
+                    if (const char* refusal = guided_load_refusal_now(macro_name)) {
+                        spdlog::info("{} Load refused: {}", s.log_tag, refusal);
+                        NOTIFY_WARNING("{}", refusal);
+                        macro_refused(s, plan, ticket);
+                        return;
+                    }
+                    helix::OwedCleanup::instance().drop("a new load started");
                     begin(s, plan);
                     send_after_before_macro(
                         s, plan, "load", ticket, [api, s, plan, ticket, macro_name, params]() {
@@ -704,7 +805,8 @@ void dispatch_load(AmsBackend* backend, int slot, const FilamentOpSurface& surfa
                         });
                 });
             },
-            known_values(surface, FilamentMacroOp::Load));
+            known_values(surface, FilamentMacroOp::Load),
+            [&]() { macro_refused(surface, plan, ticket); });
         return;
     }
 
@@ -758,6 +860,31 @@ void execute_filament_load(AmsBackend* backend, int slot, const FilamentOpSurfac
     if (plan.tier == FilamentTier::Refused) {
         // Nothing heats for an op that will not run.
         dispatch_load(backend, slot, surface, plan, 0);
+        return;
+    }
+    if (plan.tier == FilamentTier::Macro &&
+        refuse_macro_without_tool(
+            StandardMacros::instance().get(StandardMacroSlot::LoadFilament).get_macro(),
+            surface.param_policy, tool_for_slot(backend, slot))) {
+        macro_refused(surface, plan, 0);
+        return;
+    }
+    // Refused before the macro heats anything.
+    const char* refusal =
+        plan.tier == FilamentTier::Macro
+            ? guided_load_refusal_now(
+                  StandardMacros::instance().get(StandardMacroSlot::LoadFilament).get_macro())
+            : nullptr;
+    if (refusal) {
+        spdlog::info("{} Load refused: {}", surface.log_tag, refusal);
+        NOTIFY_WARNING("{}", refusal);
+        macro_refused(surface, plan, 0);
+        return;
+    }
+    if (plan.tier == FilamentTier::AmsBackend && plan.ams_call == AmsCall::Load &&
+        ask_load_material(backend, slot, [slot, s = deferred_surface(surface)]() {
+            execute_filament_load(AmsState::instance().get_backend(), slot, at_dispatch(s));
+        })) {
         return;
     }
     helix::usage::count(helix::usage::Action::FilamentLoadUi);
@@ -849,7 +976,7 @@ void dispatch_unload(AmsBackend* backend, int slot, const FilamentOpSurface& sur
         spdlog::info("{} Using StandardMacros unload: {}", log_tag, macro_name);
         const FilamentOpSurface s = surface;
         helix::ui::dispatch_filament_macro(
-            macro_name, surface.param_policy,
+            macro_name, surface.param_policy, tool_for_slot(backend, slot),
             [api, s, plan, ticket, macro_name](const helix::MacroParamResult& result) {
                 guarded(s, [api, s, plan, ticket, macro_name, params = result.params]() {
                     begin(s, plan);
@@ -876,7 +1003,8 @@ void dispatch_unload(AmsBackend* backend, int slot, const FilamentOpSurface& sur
                         });
                 });
             },
-            known_values(surface, FilamentMacroOp::Unload));
+            known_values(surface, FilamentMacroOp::Unload),
+            [&]() { macro_refused(surface, plan, ticket); });
         return;
     }
 
@@ -920,6 +1048,13 @@ void execute_filament_unload(AmsBackend* backend, int slot, bool target_is_loade
     const FilamentOpPlan plan = plan_unload_on(backend, slot, target_is_loaded);
     if (plan.tier == FilamentTier::Refused) {
         dispatch_unload(backend, slot, surface, plan, 0);
+        return;
+    }
+    if (plan.tier == FilamentTier::Macro &&
+        refuse_macro_without_tool(
+            StandardMacros::instance().get(StandardMacroSlot::UnloadFilament).get_macro(),
+            surface.param_policy, tool_for_slot(backend, slot))) {
+        macro_refused(surface, plan, 0);
         return;
     }
     helix::usage::count(helix::usage::Action::FilamentUnloadUi);
@@ -987,7 +1122,7 @@ void dispatch_purge(const char* log_tag, FilamentOpTicket ticket) {
         const std::string macro_name = purge_info.get_macro();
         spdlog::info("{} Using StandardMacros purge: {}", log_tag, macro_name);
         helix::ui::dispatch_filament_macro(
-            macro_name, helix::ui::ParamPolicy::Suppress,
+            macro_name, helix::ui::ParamPolicy::Suppress, ToolState::instance().active_tool_index(),
             [api, log_tag, ticket, purge_failed](const helix::MacroParamResult& result) {
                 run_after_purge_preamble(
                     api, log_tag,
@@ -1005,7 +1140,8 @@ void dispatch_purge(const char* log_tag, FilamentOpTicket ticket) {
                         }
                     },
                     purge_failed);
-            });
+            },
+            {}, [ticket]() { heat_failed(ticket); });
         return;
     }
 
@@ -1028,6 +1164,12 @@ void dispatch_purge(const char* log_tag, FilamentOpTicket ticket) {
 
 void execute_filament_purge(const char* log_tag) {
     if (!get_moonraker_api()) {
+        return;
+    }
+    const auto& purge_macro = StandardMacros::instance().get(StandardMacroSlot::Purge);
+    if (!purge_macro.is_empty() &&
+        refuse_macro_without_tool(purge_macro.get_macro(), ParamPolicy::Suppress,
+                                  ToolState::instance().active_tool_index())) {
         return;
     }
     helix::usage::count(helix::usage::Action::FilamentPurge);

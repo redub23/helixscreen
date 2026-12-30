@@ -121,7 +121,7 @@ HELIX_THEME=gruvbox ./build/bin/helix-screen --test
 HELIX_THEME=dracula ./scripts/screenshot.sh helix-screen dracula-home home
 ```
 
-**Available themes:** `ayu`, `catppuccin`, `chatgpt`, `chatgpt-classic`, `dracula`, `everforest`, `google-drive`, `google-notebooklm`, `gruvbox`, `kanagawa`, `nord`, `onedark`, `rose-pine`, `solarized`, `tokyonight`
+**Available themes:** `ayu`, `bamboo`, `catppuccin`, `chatgpt`, `cupertino`, `dracula`, `ember`, `everforest`, `gruvbox`, `hazard`, `helixscreen`, `kanagawa`, `material-design`, `midnight`, `nord`, `onedark`, `petrol`, `rose-pine`, `solarized`, `tokyonight`, `yami` (the files in `assets/config/themes/defaults/`), and any in the user themes directory
 
 ### `HELIX_TOKEN_TABLE`
 
@@ -441,13 +441,13 @@ HELIX_SCREEN_SIZE=medium
 
 ### `HELIX_IMAGE_CACHE_KB`
 
-Size of LVGL's decoded-image cache. `0` (the built-in default) means no image is ever held between draws: every re-show of a PNG decodes it again. The K1 platform hook exports `2048` because that board measurably gains from caching shipped printer images; the K2 and AD5X measured inside their own run-to-run spread and stay at 0.
+Size of LVGL's decoded-image cache, overriding the memory tier's default. Without a cache every redraw of a PNG decodes it again, once per draw-buffer band inside a masked or transformed layer. A good-tier board (448 MB or more) gets 8 MB, enough for a printer image, a four-lane unit drawing and a page of thumbnails; smaller boards get none. The K1 platform hook exports `2048`, measured on a K1C. Whatever the size, the cache is emptied and held empty while memory pressure is at `warning` or above.
 
 | Property | Value |
 |----------|-------|
-| **Values** | kilobytes of decoded-image cache, at most `65536` (64 MB; larger values are capped with a warning); `0` or unset disables caching |
-| **Default** | `0` (K1 hook: `2048`) |
-| **File** | `src/application/display_manager.cpp#apply_image_cache_env`, exported by `assets/config/platform/hooks-k1.sh` |
+| **Values** | kilobytes of decoded-image cache, at most `65536` (64 MB; larger values are capped with a warning); `0` disables caching |
+| **Default** | `8192` on the good memory tier, `0` below it (K1 hook: `2048`) |
+| **File** | `include/image_cache_env.h#image_cache_budget_bytes`, read in `src/application/display_manager.cpp#image_cache_budget`, exported by `assets/config/platform/hooks-k1.sh` |
 
 ### `HELIX_DPI`
 
@@ -622,6 +622,17 @@ When the period is longer than 33 ms, the main loop's awake sleep cap follows it
 ```bash
 HELIX_REFR_PERIOD_MS=16 ./build/bin/helix-screen --test -vv
 ```
+
+### `HELIX_TOUCH_REFR_PERIOD_MS`
+
+Refresh and animation period while someone touches the screen and until what they moved settles, in milliseconds. Boards with room for it pick their panel's rate themselves (`src/application/frame_pacing.cpp#decide_frame_pacing`); this overrides the choice on any board. `0` turns it off, which also puts touch reads back on LVGL's 33 ms timer. The startup log says what was decided: `[FramePacing] While touched: 16 ms (panel rate; ...)`. A board that cannot keep up (`include/frame_pacing.h#RenderBudget`) goes back to 33 ms for five minutes and tries again, resting twice as long each time, whatever set the period.
+
+| Property | Value |
+|----------|-------|
+| **Values** | Whole milliseconds, `8` to `100`, or `0` for off |
+| **Default** | Unset: the panel's rate on DRM boards with 4 or more cores, off elsewhere and while `HELIX_REFR_PERIOD_MS` is set |
+| **Invalid** | Ignored with a warning |
+| **File** | `include/refresh_timing_env.h`, `src/application/frame_pacing.cpp` |
 
 ### `HELIX_REFR_PERIOD_SCOPE`
 
@@ -2384,7 +2395,7 @@ The Snapmaker U1 restore-stock trigger file. The boot delegate the installer wri
 |----------|-------|
 | **Values** | A file path |
 | **Default** | `/home/lava/printer_data/config/helixscreen-restore-stock` (Moonraker's config root, so Mainsail and Fluidd can create it) |
-| **Files** | `scripts/snapmaker-u1-setup-autostart.sh` (step 4c delegate), `assets/config/platform/hooks-snapmaker-u1.sh` (export), `scripts/lib/installer/u1_stock_ui.sh` (`u1_restore_stock_ui`), `src/platform/u1_stock_screen.cpp` (`restore_stock_screen_offered`) |
+| **Files** | `scripts/snapmaker-u1-setup-autostart.sh` (step 4c delegate), `assets/config/platform/hooks-snapmaker-u1.sh` (export), `scripts/lib/installer/u1_stock_ui.sh` (`u1_restore_stock_ui`), `src/platform/u1_stock_screen.cpp` (`restore_stock_screen_offered`), `src/settings/maker_settings.cpp` (the Settings row) |
 
 Tests also set `HELIX_U1_RESTORE_LOG` and `HELIX_U1_ROOT` (a mock rootfs prefix for the delegate and `u1_restore_stock_ui`); boot runs with none of them set.
 
@@ -2396,7 +2407,7 @@ Marks that `helix-screen` is running under `helix-watchdog`. When an in-app acti
 |----------|-------|
 | **Values** | Any non-empty value (presence is the signal) |
 | **Default** | Unset — an unsupervised process re-execs itself on restart |
-| **Files** | `src/helix_watchdog.cpp` (sets it via `setenv` in the child before `execv`), `src/app_globals.cpp`, `src/update/update_checker.cpp` |
+| **Files** | `src/helix_watchdog.cpp` (sets it via `setenv` in the child before `execv`), `src/app_globals.cpp`, `src/update/update_checker_install.cpp`, `src/update/update_checker_moonraker.cpp` |
 
 Set automatically by the watchdog. You should not need to set it by hand — doing so on a genuinely unsupervised process turns "restart" into "quit and stay dead".
 
@@ -2420,7 +2431,7 @@ Standard systemd variable, set for every unit invocation. HelixScreen uses its p
 |----------|-------|
 | **Values** | Set by systemd (a 128-bit ID); the value is never parsed |
 | **Default** | Unset outside a systemd unit |
-| **Files** | `src/app_globals.cpp` (`app_request_restart_service()`), `src/update/update_checker.cpp` |
+| **Files** | `src/app_globals.cpp` (`app_request_restart_service()`), `src/update/update_checker_install.cpp`, `src/update/update_checker_moonraker.cpp` |
 
 ```
 [App Globals] Running under systemd - quitting for service restart
@@ -2467,6 +2478,8 @@ Exported by the firmware's launch hook; it may also sit in `helixscreen.env`. Wh
 
 Without the variable, two older safety nets still recognise a firmware's own package where they can (`helix::board::firmware_manages_updates()`, today PAXX's `/oem/apps/helixscreen` on a Snapmaker U1): the in-app updater stays off and the HelixPrint plugin is not offered for install. Nothing else keys on the path.
 
+The plugin cannot see the variable, so the firmware also sets `firmware_managed: True` in the `[helix_print]` section of `moonraker.conf`. With it the plugin never edits printer.cfg: the PLR mesh-include `add` and `remove` refuse with `plr_firmware_managed` (403), and the companion sync (the Klipper modules `pa_gauge` and `lane_pa` use) adds no include and repairs no SAVE_CONFIG block (`moonraker-plugin/helix_companions.py#ensure_include`). The app, under `helix::firmware_supervised()`, treats those features as unavailable and hides their switches (`include/helix_plugin_features.h#plugin_feature_edits_printer_cfg`); the firmware's own config has to load the companion sections.
+
 What the firmware provides instead: the HelixPrint plugin (`moonraker-plugin/helix_print.py` from the package, loaded the way it loads its other Moonraker components) with a `[helix_print]` section, the helper macro include if it wants the macro-backed features, and any Spoolman or timelapse configuration.
 
 ### `HELIX_DISABLE_AUTO_UPDATES`
@@ -2487,7 +2500,7 @@ HELIX_DISABLE_AUTO_UPDATES=1
 HELIX_DISABLE_AUTO_UPDATES=0
 ```
 
-While updates are managed externally, the app also leaves Moonraker's `[update_manager helixscreen]` stanza alone whatever its channel: the external updater owns that entry (`src/update/update_checker.cpp#sync_moonraker_channel_for`).
+While updates are managed externally, the app also leaves Moonraker's `[update_manager helixscreen]` stanza alone whatever its channel: the external updater owns that entry (`src/update/update_checker_moonraker.cpp#sync_moonraker_channel_with`).
 
 **Set, it decides in either direction; unset, the platform does.** A truthy value suppresses and a falsy value force-enables, which is how a dev box overrides a platform that defaults to managed without a rebuild. An **empty** value counts as unset, not as falsy — `helixscreen.env` can export one, and reading it as an explicit "no" would silently re-enable self-update on a firmware-managed box.
 
@@ -2652,7 +2665,7 @@ Standard temp-directory variables. All three are consulted, in that order, when 
 |----------|-------|
 | **Values** | Directory paths (empty values are skipped) |
 | **Default** | Unset — the install root and the standard temp locations are still probed |
-| **File** | `src/update/update_checker.cpp` (`UpdateChecker::get_download_path()`) |
+| **File** | `src/update/update_checker_download.cpp` (`UpdateChecker::get_download_path()`) |
 
 **The candidate with the most free space wins — not the first one.** The updater checks every candidate exhaustively so it does not fill a tiny tmpfs or crowd out gcode storage on an embedded device. Setting `TMPDIR` therefore *offers* a location rather than forcing one. Candidates, in the order they are collected:
 
@@ -2662,7 +2675,7 @@ Standard temp-directory variables. All three are consulted, in that order, when 
 4. `/tmp`, `/var/tmp`, `/mnt/tmp`
 5. `/data`, `/mnt/data`, `/usr/data`, `/root`, `/home/root`
 
-Not to be confused with `TMP_DIR` (underscore), the installer's staging variable — `update_checker.cpp` sets that one for `install.sh` and it is always a dot-prefixed subdirectory, never a bare mount point.
+Not to be confused with `TMP_DIR` (underscore), the installer's staging variable — `update_checker_install.cpp` sets that one for `install.sh` and it is always a dot-prefixed subdirectory, never a bare mount point.
 
 ### `PATH`
 
@@ -2672,7 +2685,7 @@ Standard executable search path. HelixScreen does not read it to find its own bi
 |----------|-------|
 | **Values** | Colon-separated directory list |
 | **Default** | If unset or empty in a forked child, it is set to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
-| **File** | `src/update/update_checker.cpp` |
+| **File** | `src/update/update_checker_archive.cpp` |
 
 Systemd services can start with `PATH` cleared entirely. That breaks tools like `tar` and `gunzip`, which spawn their own subprocesses (`gzip`, `sh`) and need a working `PATH` to find them — and it breaks the `execvp()` lookup the updater relies on for BusyBox platforms. The fix is applied in the forked child only, so the parent's environment is untouched.
 
@@ -2746,7 +2759,7 @@ These are set at compile time to enable/disable features:
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `HELIX_BUILD_ROOT` | Absolute directory (a fast separate drive) that holds each new worktree's build output. Setup makes `build/` a symlink to `$HELIX_BUILD_ROOT/<worktree dir name>`, writing a `.helix-build-owner` marker (the worktree path) into it. Setup refuses an existing target that has no marker or names another worktree, and empties only its own; teardown removes the target only when it is exactly `<root>/<worktree dir name>` and the marker names the worktree | Unset: `build/` is a plain directory in the worktree |
+| `HELIX_BUILD_ROOT` | Absolute directory (a fast separate drive) that holds each new worktree's build output. Setup makes `build/` a symlink to `$HELIX_BUILD_ROOT/<worktree dir name>`, writing a `.helix-build-owner` marker (the worktree path) into it. Setup refuses an existing target that has no marker or names another worktree, and empties only its own; teardown removes the target, with or without this variable set, only when it carries the worktree's name and the marker names the worktree | Unset: `build/` is a plain directory in the worktree |
 
 ### Screenshot Script (`scripts/screenshot.sh`)
 
@@ -2829,7 +2842,7 @@ Tells `install.sh` that it was spawned by HelixScreen's in-app update rather tha
 |----------|-------|
 | **Values** | `1` (the installer tests for exactly this) |
 | **Default** | Unset — a normal user-initiated install |
-| **Files** | `src/update/update_checker.cpp` (sets it via `setenv` in the forked child before `execv`), `scripts/lib/installer/common.sh` (`_is_self_update()`) |
+| **Files** | `src/update/update_checker_install.cpp` (sets it via `setenv` in the forked child before `execv`), `scripts/lib/installer/common.sh` (`_is_self_update()`) |
 
 Set automatically — never by hand. Installer modules (`service.sh`, `competing_uis.sh`) branch on `_is_self_update()` to skip `stop_service`/`start_service` on SysV, because the watchdog handles the restart. The same fork also sets `TMP_DIR` to an app-validated staging directory when that directory's parent is writable, otherwise leaving the installer to probe for one.
 
@@ -2841,7 +2854,7 @@ The platform key of the HelixScreen build that spawned `install.sh` for an in-ap
 |----------|-------|
 | **Values** | A platform key from `helix::platform::current_key()` |
 | **Default** | Unset, so a manual install relies on detection alone |
-| **Files** | `src/update/update_checker.cpp` (sets it in the forked child), `scripts/lib/installer/platform.sh` (`platform_hint()`), `scripts/lib/installer/main.sh` (applies and logs it) |
+| **Files** | `src/update/update_checker_install.cpp` (sets it in the forked child), `scripts/lib/installer/platform.sh` (`platform_hint()`), `scripts/lib/installer/main.sh` (applies and logs it) |
 
 Set automatically, never by hand. A platform detection finds always wins, so an Artillery M1 running the `pi` build keeps its `m1` hooks. Only the generic-host keys are taken (`pi` and `pi32` on aarch64, `pi32` on armv7l, `x86` and `x86-desktop` on x86_64); any other key is logged and ignored. An app too old to set it still sets `HELIX_SELF_UPDATE=1`; the installer then takes the build the `--local` package names in its own `<package>/release_info.json`, only `helixscreen-pi.zip` or `helixscreen-pi32.zip`, and only when its `helix-screen` binary's ELF header agrees (`package_build_platform()`).
 
@@ -2867,7 +2880,7 @@ Set by the app's automatic install for `install.sh`: keep the previous install a
 |----------|-------|
 | **Values** | `1`; a file path; a file path |
 | **Default** | Unset |
-| **Files** | `src/update/update_checker.cpp`, `scripts/lib/installer/release.sh` (`_keep_previous_requested`, `cleanup_old_install`, `extract_release`) |
+| **Files** | `src/update/update_checker_install.cpp`, `scripts/lib/installer/release.sh` (`_keep_previous_requested`, `cleanup_old_install`, `extract_release`) |
 
 ---
 

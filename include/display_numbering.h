@@ -50,6 +50,19 @@ enum class LaneNoun : uint8_t {
  */
 std::string tool_label(int gcode_tool);
 
+/// The tools a lane carries with the one in use first, then the rest in the firmware's order.
+std::vector<int> lane_tools_active_first(int active, const std::vector<int>& lane_tools);
+
+/// A multi-tool lane's tools as text, the one in use first: "T2, T0, T20". Empty when the
+/// lane carries fewer than two.
+std::string lane_tools_text(int active, const std::vector<int>& lane_tools);
+
+/// What a lane's tool badge says: tool_label() for one tool; for several, the tool in use and a
+/// count of the rest ("T2 +2"), or with @p compact just the tool in use and a "+" ("T2 +"), for a
+/// lane too tight for the count. The lane's menu lists them all (lane_tools_text()).
+std::string lane_tool_badge_text(int active, const std::vector<int>& lane_tools,
+                                 bool compact = false);
+
 /**
  * @brief The number of the tool at @p index in @p style: "1", or "T0".
  *
@@ -435,6 +448,11 @@ ToolNumberStyle tool_number_style_with_setting(ToolNumberStyle backend_hint);
 /// @brief tool_lane_label() under active_tool_number_style(), with the number the
 /// active backend's lane owns: a lane label on a screen.
 std::string active_tool_lane_label(LaneNoun noun, int index);
+
+/// @brief What a message calls the place a spool sits: "External Spool" for the
+/// external holder (kExternalSpoolSlot), else the lane as active_tool_lane_label()
+/// names it under the active backend's noun for @p slot. Never a bare number.
+std::string active_place_label(int slot);
 
 /// @brief active_tool_lane_label() with a unit name.
 std::string active_tool_lane_label(LaneNoun noun, std::string_view unit_display_name, int index);

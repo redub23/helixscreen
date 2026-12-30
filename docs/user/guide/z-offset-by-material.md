@@ -72,10 +72,16 @@ The section must appear in exactly one file that your `printer.cfg` loads, direc
    gcode:
        G28
        # heat the bed, level the gantry, and so on
-       HELIX_MATERIAL_OFFSET MATERIAL={params.MATERIAL|default("")}
+       HELIX_MATERIAL_OFFSET MATERIAL="{params.MATERIAL|default("")}"
        BED_MESH_CALIBRATE ADAPTIVE=1    ; optional, see "Stored meshes" below
        _HELIX_READY
    ```
+
+   The setup screen reads your config and does one of three things:
+
+   - **Add It for Me.** When `PRINT_START` is in a file you own, tap **Add It for Me**. A panel shows the file and the macro with the new line between its neighbors. **Add the Line** saves a backup, adds the line, restarts Klipper and checks that it came back. If it did not, the file is put back and the panel shows the line to add yourself. Step 2 disappears once the macro calls the helper. It is refused while a print runs or calibration results wait for `SAVE_CONFIG`, and if the file changed since the preview.
+   - **Slicer line instead.** When your firmware keeps `PRINT_START` in a file it replaces at each update (a folder named `klipper-readonly`, or a header saying not to edit the file), HelixScreen never edits it. Steps 2 and 3 become one step: add `HELIX_MATERIAL_OFFSET MATERIAL="{filament_type[initial_extruder]}"` to the slicer's start G-code right after the `PRINT_START` line, then tap **Done**. Two things differ on such a printer. The offset stays until the next print sets one, so a file sliced before you added the line prints with the last material's offset: slice it again, or add `SET_GCODE_OFFSET Z=0` before the `PRINT_START` line. And the line runs after the printer's own start, so a mesh stored for a material replaces the printer's fresh mesh (for example its adaptive mesh).
+   - **By hand.** When the macro cannot be found, is defined outside the config folder, is in a read-only file, sets a Z offset of its own, or has no spot the app can be sure of, the step shows the line to add and says why. The app is sure of a spot only when nothing after it homes, probes, touches the bed, changes tools or restores a saved state.
 
 3. **Pass the material from your slicer.** See the next section.
 
@@ -85,15 +91,15 @@ Your slicer has to tell the printer which material it's printing. Add `MATERIAL=
 
 | Slicer | Add to the start line |
 |---|---|
-| OrcaSlicer | `MATERIAL={filament_type[initial_extruder]}` |
-| PrusaSlicer, SuperSlicer | `MATERIAL={filament_type[initial_extruder]}` |
-| Bambu Studio | `MATERIAL={filament_type[initial_extruder]}` |
-| Cura | `MATERIAL={material_type}` |
+| OrcaSlicer | `MATERIAL="{filament_type[initial_extruder]}"` |
+| PrusaSlicer, SuperSlicer | `MATERIAL="{filament_type[initial_extruder]}"` |
+| Bambu Studio | `MATERIAL="{filament_type[initial_extruder]}"` |
+| Cura | `MATERIAL="{material_type}"` |
 
 A full OrcaSlicer start line looks like this:
 
 ```
-PRINT_START BED_TEMP=[first_layer_bed_temperature] EXTRUDER_TEMP=[first_layer_temperature] MATERIAL={filament_type[initial_extruder]}
+PRINT_START BED_TEMP=[first_layer_bed_temperature] EXTRUDER_TEMP=[first_layer_temperature] MATERIAL="{filament_type[initial_extruder]}"
 ```
 
 The name the slicer sends is the material type of your filament profile (`PLA`, `PETG`, `ABS`, `PETG-CF`...). Upper and lower case don't matter.
@@ -172,7 +178,7 @@ If you never set it, it is 0, which means no offset beyond your probe's own.
 - **Turning it on changes what Save does.** With the setting on, **Save** always writes one material's value and never changes the probe's offset.
 - **Turning it off depends on the printer.** With HelixScreen's macro, switching the setting off also switches the macro off on the printer, so prints stop applying the per-material values and **Save** goes back to the normal machine-wide save. On a printer whose own start macro keeps the table (`_START_PRINT_VARS`, such as the K2), that macro applies its offsets on every print whatever HelixScreen's setting says. There, **Save** with the setting off is refused with a message, because saving the offset into the probe as well would apply it twice. Turn the setting on to save for the print's material, or remove the offsets from your start macro to go back to a single offset.
 - **Screen starts and other starts can pick different materials.** A screen start uses the material printed most by weight; a start from Mainsail, Fluidd or the slicer uses the first filament the slicer names. On a single-material print they are the same.
-- **K2 (`_START_PRINT_VARS`) prints always use the slicer's material.** The K2's start macro reads only the slicer's `MATERIAL=`, so a multi-material print started from the screen still uses the first filament, and Save writes to that material.
+- **K2 (`_START_PRINT_VARS`) prints always use the slicer's material.** The K2's start macro reads only the slicer's `MATERIAL=`, so a multi-material print started from the screen still uses the material the slicer passed, and Save writes to that material. If the slicer passes none, both use DEFAULT.
 - **No `MATERIAL=`, no per-material offset.** If the slicer doesn't pass a material, the default offset is used, and Save writes the default.
 - **Not offered when your firmware stores the Z offset itself.** On the FlashForge AD5M and AD5X with ZMOD or Forge-X, Creality printers with the Helper Script's Z-offset saving, and tool changers whose firmware keeps an offset per head, the firmware re-applies its own value at every print and would fight a second one. The setting isn't shown there.
 - **Something that sets the offset after `HELIX_MATERIAL_OFFSET` wins.** The last `SET_GCODE_OFFSET Z=` in your start sequence decides. If a later macro sets its own offset (a tool pickup on a tool changer, a probe "touch" routine, or another offset macro), the per-material value is replaced. Call `HELIX_MATERIAL_OFFSET` after anything like that, or remove the other one.

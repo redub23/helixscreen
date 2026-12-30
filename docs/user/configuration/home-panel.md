@@ -73,7 +73,6 @@ A widget's `config` holds the choices you make with its gear button. Which keys 
 | `macro`, `color`, `require_confirmation` | Macro Button | The macro to run, the icon tint, and whether a tap asks first |
 | `device` | Power | The Moonraker power device to bind |
 | `icon` | Macro Button, Power, Temperatures, Fan Speeds, Temperature Sensors | An icon name |
-| `rotation`, `flip_h`, `flip_v` | Camera | `0`, `90`, `180` or `270`, and two booleans |
 | `source` | Camera | The webcam to show, exactly as Moonraker lists it. Empty or absent picks one automatically |
 | `source`, `danger_threshold` | Clog Detection | The detection source, and the danger-zone percentage |
 | `source` | Filament Sensor | Which sensor role the tile follows: `"auto"` (default), `"runout"`, `"toolhead"` or `"entry"` |
@@ -139,6 +138,7 @@ For what each widget does and how large it can get, see the [Home Screen guide](
 | `tips` | Tips | Yes | |
 | `shutdown` | Shutdown/Reboot | No | A host that can shut down (not Android) |
 | `firmware_restart` | Firmware Restart | No | |
+| `estop` | Emergency Stop | No | |
 | `lock` | Lock Screen | No | |
 
 A widget whose hardware is missing stays hidden even when it is enabled. Every built-in widget can appear more than once (plugin widgets go on once), and an extra copy gets an id such as `favorite_macro:2`. A new widget in a later release is added to your layout with its default state. An id HelixScreen does not recognise is ignored.

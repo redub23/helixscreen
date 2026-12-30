@@ -17,14 +17,6 @@ namespace helix {
 // _for_testing() accessor.
 class MoonrakerClientTestAccess {
   public:
-    // True once install_ws_callbacks() has run for this client. The guard
-    // ws_callbacks_installed_ is what ensures the inherited onopen/onmessage/onclose
-    // std::functions are assigned exactly once and never reassigned per connect()
-    // (the reassignment was the UAF in bundle UK9QCFY3).
-    static bool callbacks_installed(const MoonrakerClient& c) {
-        return c.ws_callbacks_installed_;
-    }
-
     // Force connection_state_ without a socket, so tests can exercise gates that
     // read get_connection_state() (e.g. MoonrakerAPI::execute_gcode's klippy-halt
     // gate, which may only speak for a printer we are actually connected to).
@@ -72,6 +64,18 @@ class MoonrakerClientTestAccess {
     static void age_klippy_state_poll(MoonrakerClient& c, std::chrono::milliseconds ms) {
         c.klippy_state_poll_->started_at -=
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(ms).count();
+    }
+
+    // The same for when the poll last sent printer.info.
+    static void age_klippy_state_poll_request(MoonrakerClient& c, std::chrono::milliseconds ms) {
+        c.klippy_state_poll_->asked_at -=
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(ms).count();
+    }
+
+    // Move the connection generation on, as connect() does when it begins another
+    // connection, without dialing one.
+    static void begin_connection(MoonrakerClient& c) {
+        c.connection_generation_.fetch_add(1);
     }
 
     // Take the shared lock a WebSocket trampoline holds for as long as its callback

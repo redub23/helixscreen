@@ -439,10 +439,19 @@ void android_extract_assets_if_needed() {
         for (const char* mock_dir : {"test_gcodes", "test_timelapse"}) {
             fs::remove_all(target_dir + "/assets/" + mock_dir, ec);
         }
+        // Songs and sound themes: the menu lists whatever is on disk, so one the
+        // APK no longer ships must go. The extraction below refills both; the
+        // user's own themes never live under assets/.
+        for (const char* sound_dir : {"sounds", "config/sounds"}) {
+            fs::remove_all(target_dir + "/assets/" + sound_dir, ec);
+        }
         // Font C sources, compiled into the library and left out of the APK
         // (compiledFontSources in build.gradle).
         remove_compiled_font_sources(target_dir + "/assets/fonts");
         remove_extracted_translations(target_dir);
+        // The extraction below refills the runtime font bins; one no face names
+        // any more would otherwise stay for good.
+        fs::remove_all(target_dir + "/assets/fonts/cjk", ec);
     }
 
     // Walk MANIFEST.txt — every directory in the APK, one per line, in a stable

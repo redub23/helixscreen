@@ -40,6 +40,9 @@ enum class StepKind : uint8_t {
     FirstLayerCoach,       ///< Z offset tuned by eye and touch on a test print
     VibrationCheck,        ///< the print speeds that shake the printer
     TipForming,            ///< the filament system's tip forming, tuned by eye
+    RotationDistance,      ///< filament fed per extruder turn, measured with a caliper
+    SkewRing,              ///< XY skew and shrinkage from a printed ring's caliper readings
+    TestCube,              ///< a 25 mm cube to measure and look at
 };
 
 /// How much a step matters on this printer. Order is significance: Required first.
@@ -101,6 +104,9 @@ struct CatalogInputs {
     bool has_probe = false;
     bool has_bed_mesh = false;
     bool has_accelerometer = false;
+    /// Only the firmware's own routine can measure this printer's input shapers
+    /// (firmware_measures_shapers()): the step runs it, or is absent without it.
+    bool firmware_measures_shapers = false;
     /// The firmware routines this printer offers (available_routine_ids()).
     std::vector<std::string> routines;
     bool has_pa_cal = false;
@@ -111,10 +117,15 @@ struct CatalogInputs {
     bool supports_ripple_check = false;
     /// The filament system forms tips on unloads that the screen can tune.
     bool has_tip_forming_tuning = false;
-    /// The firmware applies each head's own Z offset at pickup. Hides the Z
-    /// offset step only with the firmware_managed strategy, whose result is an
-    /// absolute SET_GCODE_OFFSET (PrinterProfileState::z_offset_cal_refused()).
-    bool z_offset_reapplied_per_head = false;
+    /// The active extruder's rotation_distance is in the config, to be measured and saved.
+    bool has_extruder_drive = false;
+    /// A shipped skew ring fits the bed.
+    bool skew_ring_fits = false;
+    /// The test cube fits the bed.
+    bool test_cube_fits = false;
+    /// A Z offset calibrated by hand would not hold
+    /// (PrinterProfileState::z_offset_cal_refused()). Hides the Z offset step.
+    bool z_offset_cal_refused = false;
     /// The tool offset calibration also sets the reference tool's Z.
     bool hide_manual_z_calibration = false;
     /// Value-initialized: PROBE_CALIBRATE.
@@ -124,7 +135,12 @@ struct CatalogInputs {
     /// The firmware sets the nozzle height itself: probe_sets_nozzle_height(), or a
     /// probe set up to touch the bed (ProbeSensorManager::z_probe_sets_z_by_touch()).
     bool probe_sets_nozzle_height = false;
+    /// The Z offset is calibrated from the console only (console_calibration_only()).
+    bool z_offset_console_only = false;
     bool has_heated_bed = false;
+    /// The firmware lets the heater be calibrated (PrinterDiscovery::pid_calibrate_allowed).
+    bool nozzle_tunable = true;
+    bool bed_tunable = true;
     /// The config holds tuning (PID values or MPC) for the heater the Heaters
     /// step tunes: the active extruder, the bed.
     bool nozzle_tuned = false;
@@ -139,7 +155,7 @@ struct CatalogInputs {
 /// How many firmware routines calibration_routines.h knows.
 inline constexpr size_t kRoutineCount = 5;
 /// How many steps the catalog knows: the firmware routines, then its own.
-inline constexpr size_t kStepCount = kRoutineCount + 13;
+inline constexpr size_t kStepCount = kRoutineCount + 16;
 /// Every step id the catalog knows, in run order, whatever the printer has.
 [[nodiscard]] const std::array<const char*, kStepCount>& all_step_ids();
 /// The untranslated English name of the step @p id, or nullptr for an unknown id.
@@ -149,6 +165,15 @@ inline constexpr size_t kStepCount = kRoutineCount + 13;
 /// heater it tunes already has tuning in the config, whatever the database
 /// tier; its bed is Required while the bed has none.
 [[nodiscard]] std::vector<StepInfo> applicable_steps(const CatalogInputs& in);
+
+/// How the hub opens pressure advance: the one tile.
+enum class PaEntry : uint8_t {
+    None,        ///< no tile
+    Measured,    ///< the measured run's panel, which offers the printed test as a secondary button
+    PrintedTest, ///< the printed test directly: the printer cannot measure
+};
+/// The measured run when @p steps has it, else the printed test, else none.
+[[nodiscard]] PaEntry pressure_advance_entry(const std::vector<StepInfo>& steps);
 
 /// The prerequisites of every step in @p steps.
 [[nodiscard]] PrereqSet prerequisites_for(const std::vector<StepInfo>& steps);

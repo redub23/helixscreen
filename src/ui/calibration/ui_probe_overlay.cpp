@@ -9,12 +9,16 @@
 #include "ui_panel_bed_mesh.h"
 #include "ui_panel_calibration_zoffset.h"
 #include "ui_toast_manager.h"
+#include "ui_utils.h"
 
 #include "app_globals.h"
+#include "bed_mesh_probe_parser.h"
 #include "bed_plate_context.h"
 #include "core/static_panel_registry.h"
 #include "core/text_io.h"
 #include "core/update_queue.h"
+#include "error_event.h"
+#include "gcode_help.h"
 #include "gcode_response_lines.h"
 #include "i_moonraker_api.h"
 #include "i_moonraker_client.h"
@@ -28,6 +32,7 @@
 #include "setting_rules.h"
 #include "toolhead_homing.h"
 #include "ui/ui_widget_helpers.h"
+#include "z_offset_calibration_approach.h"
 
 #include <spdlog/spdlog.h>
 
@@ -276,6 +281,9 @@ void ProbeOverlay::init_subjects() {
     // Klicky detection subject
     UI_MANAGED_SUBJECT_INT(probe_is_klicky_, 0, "probe_is_klicky", subjects_);
 
+    UI_MANAGED_SUBJECT_INT(probe_accuracy_missing_, 0, "probe_accuracy_missing", subjects_);
+    UI_MANAGED_SUBJECT_INT(probe_zoffset_console_only_, 0, "probe_zoffset_console_only", subjects_);
+
     // Config display subjects
     UI_MANAGED_SUBJECT_INT(probe_config_loaded_, 0, "probe_config_loaded", subjects_);
     UI_MANAGED_SUBJECT_STRING(probe_cfg_x_offset_, probe_cfg_x_offset_buf_, "--",
@@ -399,6 +407,7 @@ void ProbeOverlay::update_display_subjects() {
         type_label = "Magnetic Dock Probe";
         break;
     case ProbeSensorType::EDDY_CURRENT:
+    case ProbeSensorType::EDDY_NG:
         type_label = "Eddy Current Probe";
         break;
     case ProbeSensorType::SMART_EFFECTOR:
@@ -431,6 +440,33 @@ void ProbeOverlay::update_display_subjects() {
 
     // Set Klicky detection flag for generic panel visibility binding
     lv_subject_set_int(&probe_is_klicky_, sensor.type == ProbeSensorType::KLICKY ? 1 : 0);
+
+    lv_subject_set_int(
+        &probe_zoffset_console_only_,
+        helix::zoffset_cal::console_calibration_only(
+            helix::zoffset_cal::run_strategy(
+                get_printer_state().profile_state().z_offset_calibration_strategy(), sensor.type),
+            sensor.type)
+            ? 1
+            : 0);
+
+    // Eddy NG has PROBE_ACCURACY only where the host ships Klipper's probe
+    // helper, so the command list decides whether the button shows.
+    lv_subject_set_int(&probe_accuracy_missing_, 0);
+    if (sensor.type == ProbeSensorType::EDDY_NG && api_) {
+        api_->get_client().send_jsonrpc(
+            "printer.gcode.help", json::object(),
+            lifetime_.bg_cb("ProbeOverlay::accuracy_command",
+                            [this](const json& response) {
+                                if (helix::gcode_help_lists(response, "PROBE_ACCURACY") == false) {
+                                    lv_subject_set_int(&probe_accuracy_missing_, 1);
+                                }
+                            }),
+            [](const MoonrakerError& err) {
+                spdlog::debug("[Probe] Could not list gcode commands: {}", err.message);
+            },
+            0, true);
+    }
 
     // Cartographer coil temperature (placeholder until live query)
     if (sensor.type == ProbeSensorType::CARTOGRAPHER) {
@@ -475,8 +511,9 @@ void ProbeOverlay::load_type_panel() {
         return;
     }
 
-    // Clear existing type panel children
-    lv_obj_clean(type_panel_container_);
+    // A kept tree shown again still holds the last open's panel. Detached now
+    // and freed off the activation path, which runs inside LVGL's event dispatch.
+    helix::ui::safe_clean_children(type_panel_container_);
 
     const auto probe = ProbeSensorManager::instance().active_probe();
 
@@ -500,6 +537,9 @@ void ProbeOverlay::load_type_panel() {
         break;
     case ProbeSensorType::EDDY_CURRENT:
         component = "probe_eddy_panel";
+        break;
+    case ProbeSensorType::EDDY_NG:
+        component = "probe_eddy_ng_panel";
         break;
     default:
         component = "probe_generic_panel";
@@ -606,10 +646,9 @@ void ProbeOverlay::run_probe_accuracy() {
             }
             const std::string& line = *line_param;
 
-            // Check for individual probe sample: "probe at X,Y is z=Z"
-            auto z_pos = line.find(" is z=");
-            if (z_pos != std::string::npos && line.find("probe at ") != std::string::npos) {
-                std::string z_val = line.substr(z_pos + 6); // After " is z="
+            // Individual probe sample
+            if (helix::is_probe_result_line(line)) {
+                std::string z_val = line.substr(line.rfind("z=") + 2);
                 // L081_FREEZE_OK: handler is registered when the user taps Probe
                 // Accuracy (post-startup); samples are a high-frequency stream where
                 // a dropped progress tick is harmless.
@@ -648,8 +687,7 @@ void ProbeOverlay::run_probe_accuracy() {
             }
 
             // Check for errors
-            if (line.rfind("!! ", 0) == 0 || line.rfind("Error:", 0) == 0 ||
-                line.find("error:") != std::string::npos) {
+            if (helix::is_klipper_error_line(line)) {
                 spdlog::error("[Probe] PROBE_ACCURACY error: {}", line);
                 api->unregister_method_callback("notify_gcode_response", handler_name);
 

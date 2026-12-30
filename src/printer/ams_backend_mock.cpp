@@ -39,7 +39,6 @@ struct MockFilament {
 
 // Predefined sample filaments matching Spoolman mock spools 1-8 (moonraker_api_mock.cpp)
 // IMPORTANT: Keep in sync with MockSpoolmanServer::init_mock_spools()
-// (guarded by tests/unit/test_mock_spool_consistency.cpp)
 constexpr MockFilament kSampleFilaments[] = {
     {0x1A1A2E, "Jet Black", "PLA", "Polymaker", 850.0f, 1000.0f},        // Spool #1
     {0x26DCD9, "Silk Blue", "Silk PLA", "eSUN", 750.0f, 1000.0f},        // Spool #2
@@ -628,6 +627,20 @@ AmsType AmsBackendMock::get_type() const {
     return system_info_.type;
 }
 
+std::string AmsBackendMock::loaded_lane_key(int slot, int tool) const {
+    switch (get_type()) {
+    case AmsType::AFC:
+        return tag_lane_name(slot);
+    case AmsType::HAPPY_HARE:
+    case AmsType::CFS:
+        return std::to_string(slot);
+    case AmsType::ACE:
+        return tool >= 0 ? std::to_string(tool) : std::string();
+    default:
+        return {};
+    }
+}
+
 SlotInfo AmsBackendMock::get_slot_info(int slot_index) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -876,9 +889,6 @@ BackendTraits AmsBackendMock::traits_locked() const {
     default:
         break;
     }
-    // A test hook: no real backend tracks consumption natively, and the paths
-    // that do need a backend that says so.
-    t.tracks_consumption_natively = tracks_consumption_natively_;
     t.firmware_owns_lane_identity = firmware_owns_lane_identity_;
     t.bypass_is_virtual = t.bypass_is_virtual || bypass_is_virtual_;
     // No firmware stands behind the mock's slot table, so nothing it is told
@@ -1354,7 +1364,7 @@ AmsError AmsBackendMock::set_tool_mapping_impl(int tool_number, int slot_index) 
     }
 
     // Mock allows multiple tools to map to the same slot (lenient behavior) —
-    // pinned by test_ams_tool_mapping.cpp, and the one place this backend does
+    // pinned by test_ams_per_slot_and_tool_table.cpp, and the one place this backend does
     // NOT go through slots_.set_tool_mapping(), which enforces one tool per lane
     // and would evict the other claimant. The reverse direction cannot express
     // sharing (a lane has a single mapped_tool), so the tie is broken
@@ -1458,17 +1468,6 @@ void AmsBackendMock::simulate_error(AmsResult error) {
     }
 
     emit_event(kEventError, ams_result_to_string(error));
-    emit_event(EVENT_STATE_CHANGED);
-}
-
-void AmsBackendMock::simulate_pause() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        system_info_.action = AmsAction::PAUSED;
-        system_info_.operation_detail = TR_NOOP("User intervention required");
-        spdlog::info("[AmsBackendMock] Simulated pause state");
-    }
-
     emit_event(EVENT_STATE_CHANGED);
 }
 
@@ -1645,12 +1644,6 @@ void AmsBackendMock::inject_mock_errors() {
     }
 
     spdlog::info("[AmsBackendMock] Injected mock error states on {} units", slots_.unit_count());
-}
-
-void AmsBackendMock::set_has_hardware_bypass_sensor(bool has_sensor) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    system_info_.has_hardware_bypass_sensor = has_sensor;
-    spdlog::debug("[AmsBackendMock] Hardware bypass sensor set to {}", has_sensor);
 }
 
 void AmsBackendMock::set_toolchange_progress(int current, int total) {
@@ -1835,12 +1828,6 @@ void AmsBackendMock::set_dryer_enabled(bool enabled) {
 void AmsBackendMock::set_dryer_initial_elapsed_min(int min) {
     std::lock_guard<std::mutex> lock(mutex_);
     dryer_initial_elapsed_min_ = std::max(0, min);
-}
-
-void AmsBackendMock::set_dryer_speed(int speed_x) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    dryer_speed_x_ = std::max(1, speed_x);
-    spdlog::info("[AmsBackendMock] Dryer speed set to {}x", dryer_speed_x_);
 }
 
 void AmsBackendMock::set_dryer_humidity_target(bool enabled) {
@@ -2148,11 +2135,6 @@ void AmsBackendMock::set_realistic_mode(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     realistic_mode_ = enabled;
     spdlog::info("[AmsBackendMock] Realistic mode {}", enabled ? "enabled" : "disabled");
-}
-
-bool AmsBackendMock::is_realistic_mode() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return realistic_mode_;
 }
 
 void AmsBackendMock::apply_remap_overrides(const std::string& csv) {
@@ -2746,12 +2728,6 @@ std::pair<std::string, std::any> AmsBackendMock::get_last_executed_action() cons
 std::optional<int> AmsBackendMock::last_unload_slot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return last_unload_slot_;
-}
-
-void AmsBackendMock::clear_last_executed_action() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    last_action_id_.clear();
-    last_action_value_.reset();
 }
 
 void AmsBackendMock::set_gcode_response_callback(std::function<void(const std::string&)> callback) {

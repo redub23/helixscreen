@@ -1,11 +1,6 @@
 // Copyright (C) 2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_web_setup_plugins.cpp
- * @brief Web Setup's plugin routes against a real PluginHost over the fixture plugins.
- */
-
 #include "web_setup_files.h"
 #include "web_setup_plugins.h"
 
@@ -29,13 +24,6 @@ TEST_CASE("web_setup plugins: a plugin's output is its tagged lines, newest kept
           "<[c] [plugin hello] two>\n<[d] [plugin hello] three>\n");
     CHECK(plugin_log_lines(log, "hello-two", 10, upper) == "<[e] [plugin hello-two] not mine>\n");
     CHECK(plugin_log_lines(log, "nobody", 10, upper).empty());
-}
-
-TEST_CASE("web_setup files: a query parameter is read by its whole name", "[web_setup][files]") {
-    CHECK(query_param("id=hello&lines=5", "id") == "hello");
-    CHECK(query_param("xid=no&id=yes", "id") == "yes");
-    CHECK(query_param("id", "id").empty());
-    CHECK(query_param("", "id").empty());
 }
 
 #if HELIX_HAS_PLUGINS

@@ -65,6 +65,14 @@ void push_overlay(lv_obj_t* overlay, bool hide_previous = true);
 /// Pop the top overlay. Queued; see NavigationManager::go_back().
 bool go_back();
 
+/// go_back(), then @p answer once the pop has run: the panel beneath is active again
+/// by then, so an answer that starts work is not undone by that panel's on_activate().
+bool go_back_then(const char* tag, std::function<void()> answer);
+
+/// go_back() for a pop the user asked for (Escape, a back control): a form that holds
+/// edits asks before it goes. See NavigationManager::mark_user_back().
+bool go_back_by_user();
+
 /// Switch the app to @p printer_id; see NavigationManager::trigger_printer_switch().
 void trigger_printer_switch(const std::string& printer_id);
 
@@ -98,10 +106,15 @@ void set_overlay_width_unmanaged(lv_obj_t* overlay);
 /// Swap the base panel. See NavigationManager::set_active().
 void set_active(PanelId panel_id);
 
+/// Register the full-screen setup page beside the app layout. See
+/// NavigationManager::set_setup_screen().
+void set_setup_screen(lv_obj_t* setup_screen);
+
 /// Do what tapping @p panel_id's navigation bar button does, queued for a later
 /// UpdateQueue drain, as an LVGL event callback needs. See
-/// NavigationManager::request_panel().
-void request_panel(PanelId panel_id);
+/// NavigationManager::request_panel(). True when the switch ran or was queued; false
+/// when the request was declined (already there, printer disconnected, Klipper not ready).
+bool request_panel(PanelId panel_id);
 
 /// Deactivate the current panel and overlay and clear the navigation registries. See
 /// NavigationManager::shutdown().
@@ -116,6 +129,8 @@ void request_heap_trim();
 
 /// True when @p panel is anywhere in the overlay stack.
 bool is_in_stack(lv_obj_t* panel);
+/// See NavigationManager::is_sweeping().
+bool is_sweeping();
 
 /// Build an overlay under the "Loading..." pill on the limited tiers. See
 /// NavigationManager::build_under_loading_pill().
@@ -141,12 +156,26 @@ std::shared_ptr<bool> subjects_lifetime();
 /// True while an overlay covers the main panel: the push deactivated it.
 bool main_panel_covered();
 
+/// True while any overlay is open or on its way onto the stack.
+bool has_open_overlays();
+
 /// Open or close the printer switch menu under the navbar's printer badge.
 void toggle_printer_menu();
 
 /// The overlay on top of the nav stack; nullptr while a main panel is on top or after
 /// navigation shut down.
 lv_obj_t* top_overlay();
+
+/// The title of the printer fault the overlay on top shows; nullptr when it shows none.
+const char* top_overlay_fault_title();
+
+/// Tell the active main panel and every open overlay that a printer fault's dialog came
+/// up over them (IPanelLifecycle::on_fault_raised()).
+void tell_views_fault_raised();
+
+/// Tell the active main panel and every open overlay that a dialog opened
+/// (IPanelLifecycle::on_dialog_opened()).
+void tell_views_dialog_opened();
 
 /// The app layout (navbar and panel slots); nullptr before it is set or after shutdown.
 lv_obj_t* app_layout();

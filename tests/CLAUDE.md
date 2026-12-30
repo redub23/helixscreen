@@ -7,7 +7,7 @@
 | `tests/unit/` | Catch2 unit tests. **Auto-globbed** (`Makefile#TEST_UNIT_DIR`) — drop a `.cpp` in and it builds |
 | `tests/unit/application/` | App-lifecycle tests (separate glob, own include path) |
 | `tests/mocks/` | Mock implementations |
-| `tests/shell/` | `bats` tests — installer, lint gates, packaging. Product unless listed in `tooling-triggers.tsv` (§ "Which shell tests run") |
+| `tests/shell/` | `bats` tests — installer, lint gates, packaging. Sorted into product or tooling by `tooling-triggers.tsv` (§ "Which shell tests run") |
 | `tests/ui/` | Out-of-process pytest driving the real binary via `helix-screen ctl` |
 | `tests/test_helpers/` | `*TestAccess` friend classes for reaching private members |
 
@@ -223,8 +223,8 @@ The rules (name the break, independent expectations, setup reaches the branch, d
 inert or real, mutation reading) live in the personal `writing-tests` skill. What is
 specific here:
 
-- **Pure-function exemplar:** `include/overlay_class.h` + `tests/unit/test_overlay_width_class.cpp`
-  for the rule without LVGL, `test_overlay_width_push.cpp` for the wiring.
+- **Pure-function exemplar:** `include/grid_layout.h` + `tests/unit/test_grid_layout.cpp`
+  for the rule without LVGL.
 - **Stand-ins:** `mk/tests.mk` filters a few objects out of the test link (`TEST_APP_OBJS`)
   and `tests/ui_test_utils.cpp` stands in for them. `scripts/check_test_mirrors.py` flags a
   stand-in that branches as `stub-logic` against the `MIRROR_MAX` ratchet
@@ -232,20 +232,40 @@ specific here:
 
 ### A test earns its place
 
-A branch should not grow the suite:
+**A fix adds no test by default.** Add one only when it covers a lost or ruined print, heat or
+motion, a crash, saved data, updates, or a bug that came back. Otherwise change the existing test
+that should have caught it, or land the fix without one.
 
-- **C++ test lines.** Pay for a new test by cutting or folding a weaker one.
-- **`TestAccess` references.** Seed and observe through the public API instead.
-- **`friend` declarations** in `src/` or `include/`.
+**A batch adds no net test code.** `make land-gate` runs `scripts/check_test_growth.sh` first and
+refuses a batch bound for main that leaves more test lines than it found. Pay for a new test by
+folding or cutting weaker ones anywhere in the suite. Support for new hardware may grow it: one
+commit of the batch carries a `Test-growth: <reason>` line.
+
+**The suite has a ceiling only Preston raises.** `tests/ceiling.tsv` holds the most lines of test
+code, the most lines of it that test our own tooling (`tooling_lines`) and the most seconds of
+measured C++ case time (`tests/shard_weights.tsv`); the same check
+refuses a batch over any of them, whatever its `Test-growth` reason. Over it: cut weaker tests, or ask
+Preston. Never write `Test-ceiling: approved by Preston, <reason>` unless he said yes to that raise.
+A batch that shrinks the suite well below the ceiling lowers it.
+
+**Test whole jobs through the public interface,** not the parts: one case that loads, fails and
+recovers replaces the piecemeal cases for each step.
+
+- **`TestAccess` references and `friend` declarations.** Seed and observe through the public API instead.
 - **File size.** A C++ file over 1500 lines is split rather than grown.
 - **Assertions inside loops.** Catch2 writes a `--success` report one `write()` per token, so a
   `REQUIRE` per pixel, frame or sample costs more than the test it is in.
   `SAMPLE_REQUIRE(samples, expr, i)` with `samples.done(N)` (`tests/test_helpers/sample_checks.h`)
   checks each sample and reports once; a pixel region is compared as one value.
 
-Nothing at commit, push or landing measures these, and no commit message line grants them
-(#2004): `scripts/ratchet_report.py` counts each weekly, so the totals are watched rather
-than gated. The judgment is the author's and the reviewer's.
+`scripts/ratchet_report.py` counts these weekly and lists every waiver given for test growth; only
+the batch total and the ceiling stop a landing.
+
+**A new case catches something the older ones miss.** `make new-test-value` runs weekly on the test
+host: for each case added that week it switches on, one at a time, every code break the case
+reaches, and lists the breaks it fails while every older case reaching them passes. A case with
+none is a candidate to cut or fold into the case that already catches its breaks. It reports and
+never blocks a landing; `scripts/new_test_value.sh` says how it runs and what it costs.
 
 A case that buys nothing (`writing-tests` § "Before writing one") is the one to cut
 (prestonbrown/helixscreen#1965). These do not earn a place: a case that pins copy (label
@@ -364,7 +384,7 @@ merge commit), as `writing-tests` § "Record it" describes.
 
 ### Tag conventions
 
-`[core]`, `[navigation]`, `[ams]`, `[threading]`, `[compile][drift]`, `[slow]`, and a bare
+`[core]`, `[navigation]`, `[ams]`, `[threading]`, `[slow]`, and a bare
 issue number for bug-fix tests (`[1178]`) so the whole fix runs with
 `./build/bin/helix-tests "[1178]"`.
 
@@ -502,11 +522,12 @@ their fixture tests in `test_code_lint.bats`.
 
 ## Which shell tests run
 
-`tests/shell/tooling-triggers.tsv` lists the files that test build tooling (gates,
-quality-checks, land-gate, helix-claim, worktrees, patches, release and CI scripts, the
-makefiles), each with the paths it exercises. `scripts/bats_select.py` picks what a run needs:
-every file NOT listed (product: installer, uninstaller, launcher, platform hooks, plugin
-install, device scripts), plus each listed file whose own path or trigger paths differ from
+`tests/shell/tooling-triggers.tsv` has a row for every file under `tests/shell` and
+`tests/python` (fixtures aside). A tooling bats file (gates, quality-checks, land-gate,
+helix-claim, worktrees, patches, release and CI scripts, the makefiles) lists the paths it
+exercises; product files (installer, uninstaller, launcher, platform hooks, plugin install,
+device scripts) say `product`; tooling outside bats says `tooling`. `scripts/bats_select.py`
+picks what a run needs: every product file, plus each tooling file whose own path or trigger paths differ from
 the fork point (`scripts/diff_base.py`), uncommitted and untracked files included. A change to
 `helpers.bash`, `setup_suite.bash`, `fixtures/` or the selector runs every file; a table edit runs the files whose rows changed.
 
@@ -518,8 +539,8 @@ the fork point (`scripts/diff_base.py`), uncommitted and untracked files include
 | release.yml | product files only (`BATS_BASE=HEAD`) |
 | nightly.yml, `BATS_ALL=1` | every file, so a trigger the table is missing is caught within a day |
 
-So a new test file runs on every change until it is listed. A tooling test adds its row,
-naming the scripts, makefiles, workflows and data it reads (its own `.bats` is implied). The
+A new test file needs a row, or `scripts/check_test_growth.sh` refuses the batch; a tooling
+bats row names the scripts, makefiles, workflows and data it reads (its own `.bats` is implied). The
 selector fails the run on a listed file that does not exist and on a path that matches
 nothing tracked, so a rename cannot silently retire a trigger. `python3 scripts/bats_select.py
 --check` validates the table; tests: `tests/python/test_bats_select.py`.

@@ -76,6 +76,10 @@ void resolve_webcam_url_against(const std::string& base, std::string& url);
 /// HTML/SDP/HLS from its stream_url and is only usable by snapshot polling.
 [[nodiscard]] bool is_mjpeg_service(const std::string& service);
 
+/// The video type of a service HelixScreen cannot play ("WebRTC", "HLS",
+/// "RTSP"), or "" when the service names none of them.
+[[nodiscard]] std::string video_type_name(const std::string& service);
+
 /// True when a camera view could show this entry: enabled, not flagged
 /// unavailable, and offering either an MJPEG stream or a usable snapshot.
 [[nodiscard]] bool is_usable(const WebcamInfo& cam);
@@ -91,6 +95,20 @@ void resolve_webcam_url_against(const std::string& base, std::string& url);
 /// @return index into @p cams, or nullopt when nothing is usable.
 [[nodiscard]] std::optional<size_t> auto_pick_index(const std::vector<WebcamInfo>& cams);
 
+/// What a detection saw and what it published for it, entry by entry. A camera
+/// port found by probing is in @c published only, after the listed ones.
+struct WebcamDetection {
+    std::vector<WebcamInfo> listed;
+    std::vector<WebcamInfo> published;
+};
+
+/// Carry over what @p before found out about cameras that are still listed the
+/// same way: a camera that worked stays usable, with the addresses that worked,
+/// whatever a check made while it is streaming would say.
+/// @return true when the auto-pick is the one @p before checked, so it needs no
+///         new check. False when nothing in @p cams is usable.
+bool keep_working(std::vector<WebcamInfo>& cams, const WebcamDetection& before);
+
 /// feed_for() of the auto-pick, or nullopt when nothing is usable.
 [[nodiscard]] std::optional<WebcamInfo> auto_pick(const std::vector<WebcamInfo>& cams);
 
@@ -102,6 +120,25 @@ void resolve_webcam_url_against(const std::string& base, std::string& url);
 [[nodiscard]] std::optional<WebcamInfo> select_webcam(const std::vector<WebcamInfo>& cams,
                                                       const std::string& source);
 
+/// Where the spool-label scan reads from, and whether the bed moves for it.
+struct ScanSource {
+    enum class Kind {
+        Scanner, ///< a barcode scanner reads the label: no camera, no bed move
+        Camera,  ///< `camera` names the webcam to show (empty: an unnamed local feed)
+        None,    ///< no scanner and no usable camera
+    };
+    Kind kind = Kind::None;
+    std::string camera;
+    bool move_bed = false; ///< the printer's own camera: lower the bed to hold the spool in view
+};
+
+/// The best source for a label scan: an attached scanner, else the camera named by
+/// @p setting ("" = Auto, the default camera), else the default camera when that name
+/// is not listed and usable. Only the default camera moves the bed; any other camera
+/// is held up to the spool by hand.
+[[nodiscard]] ScanSource pick_scan_source(bool scanner_present, const std::string& setting,
+                                          const std::vector<WebcamInfo>& cams);
+
 /// The camera a print's photos are taken with: of the enabled cameras with a
 /// usable snapshot URL (screens excluded), the first MJPEG one, else the
 /// first. The HelixPrint plugin applies the same rule
@@ -109,13 +146,35 @@ void resolve_webcam_url_against(const std::string& base, std::string& url);
 /// the screen photograph the same camera.
 [[nodiscard]] std::optional<WebcamInfo> photo_pick(const std::vector<WebcamInfo>& cams);
 
-/// The per-view config (rotation, flip_h, flip_v) that applies to a still of
-/// the camera named @p cam_name: the camera widget's own @p widget_config when
-/// the widget shows that camera (@p widget_feed), else none, which leaves
-/// Moonraker's flips alone.
-[[nodiscard]] nlohmann::json view_config_for(const std::string& cam_name,
-                                             const std::optional<WebcamInfo>& widget_feed,
-                                             const nlohmann::json& widget_config);
+/// What picking a camera gets, as the pickers say it.
+enum class CameraNote {
+    None,         ///< a live stream
+    SnapshotOnly, ///< stills of a video CameraStream cannot decode
+    Unavailable,  ///< nothing for now
+};
+
+struct CameraChoice {
+    std::string name;
+    CameraNote note = CameraNote::None;
+};
+
+/// The named cameras a picker lists, in Moonraker's order.
+[[nodiscard]] std::vector<CameraChoice> camera_choices(const std::vector<WebcamInfo>& cams);
+
+/// What a tap on a camera switch button does.
+struct CameraStep {
+    enum class Kind {
+        None, ///< no other camera can be shown: there is no button
+        Flip, ///< show `to`, the other of the two
+        List, ///< three or more: the user picks
+    };
+    Kind kind = Kind::None;
+    std::string to;
+};
+
+/// The step from a view showing camera @p shown, counting the named cameras
+/// that can be shown.
+[[nodiscard]] CameraStep next_camera(const std::vector<WebcamInfo>& cams, const std::string& shown);
 
 /// True when @p source names a camera that select_webcam() would honor. False
 /// for an empty source and for a fallback to the auto-pick.

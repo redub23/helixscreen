@@ -47,7 +47,7 @@ depends on the printer, so the user names the paths rather than the app guessing
   buttons, the unpaired-peak line, the run title, the tuning strings and the START sketch,
   which asks `belt_path_name` as it draws. Log lines keep the letter.
 
-The dialog (`ui_xml/belt_names_modal.xml`, `helix::ui::BeltNamesModal`) opens from START's
+The page (`ui_xml/belt_names_overlay.xml`, `helix::ui::BeltNamesOverlay`) opens from START's
 "Which belt is which?" button, the RESULTS path headers, and in the tuning view the pencil
 beside the tensioner line ("Tensioner: Left belt") or, on compact layouts, beside the one-line
 instruction; it leaves the session as it was. The reference-lost hint says "Tap the pencil",
@@ -87,7 +87,7 @@ Z belts are deliberately unsupported; see the header comment on
 | `src/ui/calibration/ui_panel_belt_tension.cpp`, `include/ui_panel_belt_tension.h`, `ui_xml/panel_belt_tension.xml` | The panel: six view states (START, RUNNING, RESULTS, ERROR, TUNING, PLUCK), subjects, gate wiring, run queue, re-test and ghost bookkeeping. START offers two cards, Sweep (this doc) and Pluck (the pluck mode, `BELT_TUNER.md`); one gate serves both |
 | `src/ui/calibration/ui_belt_path_sketch.cpp` | The START-screen sketch widget drawing the two diagonals, labelled with the path names |
 | `src/ui/calibration/ui_belt_path_names.cpp`, `include/ui_belt_path_names.h` | `belt_path_name`: every visible path name, from the saved layout |
-| `src/ui/calibration/ui_belt_names_modal.cpp`, `ui_xml/belt_names_modal.xml` | "Which belt is which?": Identify and the layout choice |
+| `src/ui/calibration/ui_belt_names_overlay.cpp`, `ui_xml/belt_names_overlay.xml` | "Which belt is which?": Identify and the layout choice |
 | `src/ui/calibration/ui_belt_settle_modal.cpp`, `ui_xml/belt_settle_modal.xml` | The header cog's "Settling laps" options: run them or not, and the front clearance |
 | `src/calibration/belt_tune_session.cpp`, `include/belt_tune_session.h` | `BeltTuneSession`: the tuning loop's pure logic (zone candidates, already-matched entry, calibration, baseline pair and repeatability, centroid tracking, outcomes, advice, power hint) and the `belt_tune` thresholds |
 | `src/calibration/belt_settle.cpp`, `include/belt_settle.h` | `plan_belt_settle`: the settling laps' plan and script |
@@ -318,7 +318,7 @@ spread is the machine's: three K1C captures read 98.9, 99.1 and 99.2%, while `vo
 and its no-turn repeat read 35.0 and 24.6% although each path repeats itself at 95 to 98%.
 
 The later Voron sweeps (`voron24_settled`, `voron24_settled_repeat`, `voron24_turn1`,
-`voron24_turn2`, pinned in `tests/unit/test_belt_compare.cpp`) are the captures taken through
+`voron24_turn2`, pinned in `tests/unit/test_belt_tension_calibrator.cpp`) are the captures taken through
 the machine's tuning session. None reads Good, so the fixtures hold no known-good Voron. For
 the open question whether Fair also needs a pair-distance condition: the U1 reads 81.7% with
 its main pair 3 Hz apart, and `voron24_turn1` reads 72.9% with a 3 Hz pair too, on the other
@@ -804,14 +804,12 @@ one `###` entry per variable.
 | `tests/unit/test_belt_tension_calibrator.cpp` | The calibrator: homing order, sweep lifecycle, cancel-mid-run generation guard, emergency abort |
 | `tests/unit/test_belt_tension_panel_states.cpp` | Panel view states, gate-to-button binding, similarity/facts/markers, ghost series on re-test, low-RAM warning, the tuning loop's run kinds and phases end to end, settling laps |
 | `tests/unit/test_belt_settle.cpp` | `plan_belt_settle`: insets, the multi-tool central half, speed, refusals, timeout |
-| `tests/unit/test_belt_compare.cpp` | `compare_belt_paths` / `pair_belt_peaks` / `band_similarity` against six printers' real captures (`tests/fixtures/belt_sweeps/`) and synthetic curves |
-| `tests/unit/test_belt_gating.cpp` | Every gate leg of `evaluate_belt_gate` |
+| `tests/unit/test_belt_tension_calibrator.cpp` | `compare_belt_paths` / `pair_belt_peaks` / `band_similarity` against six printers' real captures (`tests/fixtures/belt_sweeps/`) and synthetic curves |
 | `tests/unit/test_belt_tune_session.cpp` | `BeltTuneSession`: candidates, already matched, calibration, the range clamp, repeatability, centroids, every outcome, the sanity bound, turn sizes, the power hint, tensioner kinds; the Voron and K1C hardware captures |
-| `tests/unit/test_belt_gap_gauge.cpp` | `belt_gap_gauge_x`, `belt_gap_severity` and the widget's set/get |
-| `tests/unit/test_mock_test_resonances.cpp` | The mock's sweep simulation, including each `HELIX_MOCK_BELT_FAIL` mode |
+| `tests/unit/test_belt_settle.cpp` | `belt_gap_gauge_x`, `belt_gap_severity` and the widget's set/get |
 | `tests/unit/test_live_sweep_preview.cpp`, `test_live_sweep_target.cpp`, `test_live_sweep_header_weight.cpp` | `LiveSweepPreview` states and threading, the `live_sweep_target` gate and `layout_preview`, the ESP32 header-weight rule |
-| `tests/unit/test_sweep_response_estimator.cpp`, `test_sweep_synth.cpp`, `test_mock_accel_batch_source.cpp` | The estimator and drive lock, the synthetic sweep, the mock stream |
-| `tests/unit/test_frequency_response_chart_style.cpp` (`[belt]` cases) | Series styling, muted ghost, sweep cursor, markers |
+| `tests/unit/test_sweep_response_estimator.cpp` | The estimator and drive lock |
+| `tests/unit/test_frequency_response_chart.cpp` (`[belt]` cases) | Series style per platform tier and animation setting |
 
 Run them with `make t F='[belt]'` (the `[belt]` tag also collects the pluck-tuner units
 kept from `BELT_TUNER.md`; the panel and calibrator suites additionally carry

@@ -68,10 +68,14 @@ jobs:
     - name: Install bats
       run: sudo npm install -g bats
 
+    - name: Install jq 1.7
+      run: scripts/ci/install_jq.sh
+
     - name: Download helix-verify binaries
       uses: actions/download-artifact@v8
       with:
         pattern: helix-verify-*
+        merge-multiple: true
         path: verify-bins
 
     # The installer bundles are generated, never committed. Built once here: the
@@ -187,6 +191,10 @@ jobs:
           RELEASE_CHANNEL
           scripts/release-channel.sh
           .github/release-minisign-dev.pub
+          .github/release-pq-dev.pub
+          CHANGELOG.md
+          scripts/changelog-section.sh
+          scripts/unwrap-markdown.py
         sparse-checkout-cone-mode: false
 
     - name: Check the tag against RELEASE_CHANNEL
@@ -196,6 +204,23 @@ jobs:
         set -euo pipefail
         scripts/release-channel.sh --tag "$GITHUB_REF_NAME" > /dev/null
         echo "signing=$(scripts/release-channel.sh --tag "$GITHUB_REF_NAME" --field signing)" >> "$GITHUB_OUTPUT"
+
+    # The channel manifest carries this version's CHANGELOG.md section, and the K-Touch's
+    # recovery app reads a manifest of at most 20480 bytes (scripts/check-esp32-manifest.sh holds
+    # the whole manifest to it after the build). The images take up to about 8 KB of it, so notes
+    # past 12288 bytes as JSON stop the release here, before the platform matrix.
+    - name: Check the release notes fit the K-Touch manifest
+      if: ${{ env.RELEASE_MODE == 'publish' }}
+      env:
+        VERSION: ${{ steps.plan.outputs.version }}
+      run: |
+        set -euo pipefail
+        notes_bytes=$(scripts/changelog-section.sh "$VERSION" | python3 scripts/unwrap-markdown.py | jq -Rs . | wc -c | tr -d ' ')
+        if [ "$notes_bytes" -gt 12288 ]; then
+          echo "::error::the v${VERSION} release notes are ${notes_bytes} bytes as JSON; the K-Touch recovery app reads a manifest of at most 20480 bytes, which leaves 12288 for notes. Trim this version's CHANGELOG.md section."
+          exit 1
+        fi
+        echo "release notes: ${notes_bytes} of 12288 bytes"
 
   # ============================================================================
   # Build helix-verify, install.sh's manifest-signature checker, per platform
@@ -221,12 +246,11 @@ jobs:
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
 
-    # The same toolchain image, buildx cache scope and retry as build-platforms,
-    # and it writes that cache too: this job is the first in a release to build
-    # each image, so build-platforms reads it back from the tag's own scope
-    # rather than building the toolchain a second time. A tag run can read only
-    # its own scope and the default branch's, and the default branch holds no
-    # warm image for most platforms, so this build is often the cold one.
+    # The same toolchain image and retry as build-platforms. Both read the layer
+    # cache from the registry package toolchain-warm.yml and ccache-warm.yml
+    # keep warm from main; a release never writes it. When that package has no
+    # cache for a platform, each of the two jobs builds the image cold on its
+    # own runner (mips: about 36 minutes), one after the other.
     - name: Build ${{ matrix.docker_image || matrix.platform }} toolchain image
       uses: nick-fields/retry@v4
       with:
@@ -234,13 +258,7 @@ jobs:
         max_attempts: 3
         retry_wait_seconds: 180
         command: |
-          docker buildx build \
-            --cache-from type=gha,scope=toolchain-${{ matrix.docker_image || matrix.platform }} \
-            --cache-to type=gha,mode=max,scope=toolchain-${{ matrix.docker_image || matrix.platform }} \
-            --load \
-            -t helixscreen/toolchain-${{ matrix.docker_image || matrix.platform }} \
-            -f docker/Dockerfile.${{ matrix.docker_image || matrix.platform }} \
-            docker/
+          scripts/ci/toolchain_image.sh ${{ matrix.docker_image || matrix.platform }}
 
     - name: Build helix-verify for ${{ matrix.platform }}
       run: |
@@ -252,12 +270,16 @@ jobs:
         sudo chown -R "$(id -u):$(id -g)" build/
         ls -l "build/${{ matrix.platform }}/bin/helix-verify"
         sha256sum "build/${{ matrix.platform }}/bin/helix-verify"
+        mkdir -p "verify-artifact/helix-verify-${{ matrix.platform }}"
+        cp "build/${{ matrix.platform }}/bin/helix-verify" "verify-artifact/helix-verify-${{ matrix.platform }}/"
 
+    # The artifact holds its own helix-verify-<platform>/ folder and the readers merge them all
+    # into verify-bins, so one platform unpacks to the same layout as many.
     - name: Upload helix-verify artifact
       uses: actions/upload-artifact@v7
       with:
         name: helix-verify-${{ matrix.platform }}
-        path: build/${{ matrix.platform }}/bin/helix-verify
+        path: verify-artifact
         if-no-files-found: error
         retention-days: 7
 
@@ -272,8 +294,8 @@ jobs:
     # a full DRM+GLES+thorvg build that lands at 58-70 min and grows with the
     # codebase, so 90 left almost no headroom (v0.99.108's pi64 job died at ~75
     # min). ccache does not reliably survive between releases — 9 platform
-    # ccaches plus the type=gha toolchain caches overrun GitHub's 10 GB/repo
-    # cache budget and get evicted LRU — so builds run near-cold every time.
+    # ccaches and the PR CI caches overrun GitHub's 10 GB/repo cache budget and
+    # get evicted LRU (toolchain layers live in the registry, not there) — so builds run near-cold every time.
     # 120 is margin, not a fix; the durable fix is cache survival (or splitting
     # the Pi build). Other platforms finish in ~35-47 min and never approach it.
     #
@@ -359,22 +381,16 @@ jobs:
         printf 'max_size = 2G\ncompression = true\n' > /tmp/.ccache-${{ matrix.docker_image || matrix.platform }}/ccache.conf
 
     - name: Build ${{ matrix.docker_image || matrix.platform }} toolchain image
-      # type=gha is GitHub Actions' native buildx cache backend. A cache miss makes
-      # apt fetch from snapshot.debian.org, the only source Bullseye has left, and
-      # that returns 503s for minutes at a time, so the build retries with a wait.
+      # A toolchain cache miss makes apt fetch from snapshot.debian.org, the only
+      # source Bullseye has left, and that returns 503s for minutes at a time, so
+      # the build retries with a wait.
       uses: nick-fields/retry@v4
       with:
         timeout_minutes: 45
         max_attempts: 3
         retry_wait_seconds: 180
         command: |
-          docker buildx build \
-            --cache-from type=gha,scope=toolchain-${{ matrix.docker_image || matrix.platform }} \
-            --cache-to type=gha,mode=max,scope=toolchain-${{ matrix.docker_image || matrix.platform }} \
-            --load \
-            -t helixscreen/toolchain-${{ matrix.docker_image || matrix.platform }} \
-            -f docker/Dockerfile.${{ matrix.docker_image || matrix.platform }} \
-            docker/
+          scripts/ci/toolchain_image.sh ${{ matrix.docker_image || matrix.platform }}
 
     - name: Cross-compile for ${{ matrix.display_name }}
       run: |
@@ -408,6 +424,7 @@ jobs:
       uses: actions/download-artifact@v8
       with:
         pattern: helix-verify-*
+        merge-multiple: true
         path: verify-bins
 
     # The package carries this platform's helix-verify as bin/helix-verify, and its
@@ -419,16 +436,10 @@ jobs:
           "build/${{ matrix.build_dir || matrix.platform }}/bin/helix-verify"
         make release-${{ matrix.platform }} HELIX_VERIFY_PINS=verify-pins.txt
 
-    # The binary's text+data and the zip's bytes against tests/perf/linux_baseline.json
-    # (#2217), into the job summary. A platform with no baseline entry is reported, not
-    # judged, and nothing here can hold up a release.
-    - name: Report ${{ matrix.platform }} size against the baseline
-      continue-on-error: true
-      run: |
-        python3 scripts/linux_perf_check.py \
-          --size "${{ matrix.platform }}=build/${{ matrix.build_dir || matrix.platform }}/bin/helix-screen" \
-          --file-size "${{ matrix.platform }}-zip=releases/helixscreen-${{ matrix.platform }}.zip" \
-          --markdown "$GITHUB_STEP_SUMMARY"
+    # The release job judges every package again, the APKs among them; here an
+    # oversized one stops its own leg first.
+    - name: Check ${{ matrix.platform }} against its size ceiling
+      run: python3 scripts/package_size.py release releases
 
     - name: Upload ${{ matrix.platform }} artifact
       uses: actions/upload-artifact@v7
@@ -500,12 +511,7 @@ jobs:
         max_attempts: 2
         retry_wait_seconds: 30
         command: |
-          docker buildx build \
-            --cache-from type=gha,scope=toolchain-x86 \
-            --load \
-            -t helixscreen/toolchain-x86 \
-            -f docker/Dockerfile.x86 \
-            docker/
+          scripts/ci/toolchain_image.sh x86
 
     - name: Download x86 release
       uses: actions/download-artifact@v8
@@ -539,10 +545,9 @@ jobs:
     name: Build (Android native, ${{ matrix.abi }})
     needs: [validate-shell, plan]
     runs-on: ubuntu-22.04
-    # One ABI, cold, is about a third of the three-ABI cold build that ran
-    # 1h20m, so ~30 min including setup; a warm one is minutes. 60 covers a
-    # cold run with margin and still stops a hung NDK fetch.
-    timeout-minutes: 60
+    # One ABI, cold, takes 50 minutes to over an hour; a warm one is minutes.
+    # 120 covers a cold run with margin and still stops a hung NDK fetch.
+    timeout-minutes: 120
     strategy:
       # The release needs every ABI, so one failure ends the others early.
       fail-fast: true
@@ -562,7 +567,7 @@ jobs:
       uses: ./.github/actions/init-submodules
 
     # A tag sees only its own caches and main's, so this restores the
-    # generation ccache-warm.yml's warm-android job builds on main each night.
+    # generation ccache-warm.yml's warm-android job builds on main before a release.
     # Saving here would make a tag-scoped cache no later release can read.
     - name: Compile native code
       id: native
@@ -1077,6 +1082,7 @@ jobs:
         mkdir -p release-ios "$RUNNER_TEMP/ipa/Payload"
         cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
         (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/release-ios/HelixScreen.ipa" Payload)
+        python3 scripts/third_party_notices.py check release-ios/HelixScreen.ipa
         ls -la release-ios
 
     - name: Remove the signing keychain
@@ -1094,7 +1100,9 @@ jobs:
 
     # Apple's upload checks without the upload: the SDK floor, required
     # Info.plist keys, the signature. A release's TestFlight upload runs the
-    # same checks itself, so only a dry run needs this step.
+    # same checks itself, so only a dry run needs this step. A rehearsal between
+    # releases carries the last release's build number, which Apple refuses as
+    # used; that refusal alone passes, since a release always brings a higher one.
     - name: Validate the IPA with App Store Connect
       if: ${{ needs.plan.outputs.mode == 'dryrun' }}
       env:
@@ -1106,9 +1114,18 @@ jobs:
         mkdir -p "$HOME/.appstoreconnect/private_keys"
         printf '%s' "$ASC_KEY" > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
         trap 'rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"' EXIT
+        rc=0
         xcrun altool --validate-app --type ios \
           --file release-ios/*.ipa \
-          --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER"
+          --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER" 2>&1 | tee app-store-check.log || rc=$?
+        [ "$rc" -ne 0 ] || exit 0
+        used='The bundle version must be higher than the previously uploaded version'
+        refusals=$(grep -E 'ERROR: \[ContentDelivery' app-store-check.log || true)
+        if [ -n "$refusals" ] && ! grep -qvF "$used" <<<"$refusals"; then
+          echo "::notice::Apple refused only the build number, which the last release already used"
+          exit 0
+        fi
+        exit "$rc"
 
   # Gated on `release` and `publish-release` for the reason publish-android is: a
   # build number App Store Connect has seen can never be reused, so a version
@@ -1270,6 +1287,24 @@ jobs:
           ls -1 release-files/*android* 2>/dev/null || echo "  (no android artifacts at all)"
           exit 1
         fi
+
+    # Nothing passes a ceiling (scripts/package_size_limits.tsv), and this runs
+    # before the draft release and the R2 upload.
+    - name: Verify every package is under its size ceiling
+      run: |
+        rc=0
+        python3 scripts/package_size.py release release-files > size.txt 2>&1 || rc=$?
+        cat size.txt
+        { echo '```'; cat size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        rm size.txt
+        exit "$rc"
+
+    # GPL and the bundled components' licenses travel with every binary copy.
+    - name: Verify packages carry their license files
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        python3 scripts/third_party_notices.py check release-files/*.zip release-files/*.apk release-files/*.aab
 
     # Firmware mods fetch some assets by exact name (Z-Mod's type: web updater, PAXX's
     # pinned URL, the install.sh every installer route pipes). A rename would leave their
@@ -1644,7 +1679,8 @@ jobs:
         set -euo pipefail
         gh release upload "$RELEASE_TAG" --repo "${{ github.repository }}" --clobber \
           github-release-manifest/release-manifest.json \
-          github-release-manifest/release-manifest.json.minisig
+          github-release-manifest/release-manifest.json.minisig \
+          github-release-manifest/release-manifest.json.pqsig
 
     - name: Publish the draft
       env:
@@ -1913,6 +1949,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [release, plan]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
+    # Every job that writes a channel's manifest or its signatures takes this group (release.yml
+    # upload-r2 on a publish, recover-r2.yml, backfill-pqsig.yml), so no two of them interleave.
+    # Up to 100 wait in turn (queue: max), so none cancels another that is waiting.
+    concurrency:
+      group: ${{ needs.plan.outputs.mode == 'publish' && 'r2-channel-manifests' || format('r2-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     # NOT continue-on-error: a failed R2 publish means the new version is invisible
     # to every in-app updater (the manifest is the source of truth and is trusted on
     # any HTTP-200, never re-checked for staleness) and CDN installs 404. That is a
@@ -1923,9 +1966,10 @@ jobs:
     #
     # A release waits here for a reviewer to approve the release-signing environment,
     # which alone holds the release key's secrets (HELIX_RELEASE_MINISIGN_KEY and its
-    # password) and admits only v* tags. A release publishing to dev alone, from an alpha
-    # tag, runs instead in release-signing-dev: no reviewer, only the dev key's secrets
-    # (HELIX_DEV_MINISIGN_KEY and its password), only v*-alpha.* tags, and a key clients
+    # password, HELIX_RELEASE_MLDSA_KEY, HELIX_RELEASE_SLHDSA_KEY) and admits v* tags and main. A
+    # release publishing to dev alone, from an alpha tag, runs instead in release-signing-dev:
+    # no reviewer, only the dev key's secrets (HELIX_DEV_MINISIGN_KEY and its password,
+    # HELIX_DEV_MLDSA_KEY, HELIX_DEV_SLHDSA_KEY), only v*-alpha.* tags, and a key clients
     # trust on the dev channel only. The choice is the release job's `signing` output. A
     # dry run uses no environment, never reads a key and signs with one made for the run.
     # docs/devel/RELEASE_SIGNING.md.
@@ -1963,6 +2007,7 @@ jobs:
       uses: actions/download-artifact@v8
       with:
         pattern: helix-verify-*
+        merge-multiple: true
         path: verify-bins
 
     - name: Flatten release files
@@ -2050,11 +2095,14 @@ jobs:
     - name: Prepare apt
       uses: ./.github/actions/apt-prepare
 
+    # The post-quantum signatures need OpenSSL 3.5 or later (scripts/lib/pq_sign.sh), which
+    # the runner image carries; sign-release-manifest.sh refuses an older one by name.
     - name: Install minisign
       run: |
         helix-apt update -qq
         helix-apt install -y -qq minisign
         minisign -v
+        openssl version
 
     # Each channel's manifest is generated, checked and signed here, before
     # anything is uploaded, so a bad entry or a signing failure stops the
@@ -2067,6 +2115,10 @@ jobs:
         HELIX_RELEASE_MINISIGN_PASSWORD: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'main' && secrets.HELIX_RELEASE_MINISIGN_PASSWORD || '' }}
         HELIX_DEV_MINISIGN_KEY: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'dev' && secrets.HELIX_DEV_MINISIGN_KEY || '' }}
         HELIX_DEV_MINISIGN_PASSWORD: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'dev' && secrets.HELIX_DEV_MINISIGN_PASSWORD || '' }}
+        HELIX_RELEASE_MLDSA_KEY: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'main' && secrets.HELIX_RELEASE_MLDSA_KEY || '' }}
+        HELIX_RELEASE_SLHDSA_KEY: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'main' && secrets.HELIX_RELEASE_SLHDSA_KEY || '' }}
+        HELIX_DEV_MLDSA_KEY: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'dev' && secrets.HELIX_DEV_MLDSA_KEY || '' }}
+        HELIX_DEV_SLHDSA_KEY: ${{ env.RELEASE_MODE == 'publish' && needs.release.outputs.signing == 'dev' && secrets.HELIX_DEV_SLHDSA_KEY || '' }}
         SIGNING_KEY: ${{ needs.release.outputs.signing }}
         RELEASE_NOTES: ${{ steps.notes.outputs.notes }}
         RELEASE_VERSION: ${{ steps.version.outputs.version }}
@@ -2128,6 +2180,7 @@ jobs:
         path: |
           release-files/release-manifest.json
           release-files/release-manifest.json.minisig
+          release-files/release-manifest.json.pqsig
         if-no-files-found: error
         retention-days: 3
 
@@ -2246,13 +2299,15 @@ jobs:
         #    the install.sh / symbol uploads, whose transient failures must never be
         #    able to suppress release visibility (the v0.99.76 failure mode, .github#952).
         for CHANNEL in $UPLOAD_CHANNELS; do
-          # The signature goes up first: a client reading between the two puts
-          # sees the old manifest with the new signature and refuses it, rather
-          # than trusting a manifest whose signature is not there yet.
-          echo "Uploading ${R2_PREFIX}${CHANNEL}/manifest.json.minisig..."
-          s3cp "release-files/manifest-${CHANNEL}.json.minisig" \
-            "s3://${R2_BUCKET}/${R2_PREFIX}${CHANNEL}/manifest.json.minisig" \
-            --content-type "text/plain"
+          # The signatures go up first: a client reading between the puts sees the
+          # old manifest with a new signature and refuses it, rather than trusting
+          # a manifest whose signature is not there yet.
+          for ext in minisig pqsig; do
+            echo "Uploading ${R2_PREFIX}${CHANNEL}/manifest.json.${ext}..."
+            s3cp "release-files/manifest-${CHANNEL}.json.${ext}" \
+              "s3://${R2_BUCKET}/${R2_PREFIX}${CHANNEL}/manifest.json.${ext}" \
+              --content-type "text/plain"
+          done
 
           echo "Uploading ${R2_PREFIX}${CHANNEL}/manifest.json..."
           s3cp "release-files/manifest-${CHANNEL}.json" \
@@ -2279,19 +2334,21 @@ jobs:
             echo "::error::${CHANNEL} manifest serves '${served:-<none>}', expected '${RELEASE_VERSION}' -- release would be invisible to in-app updaters"
             exit 1
           fi
-          sig_served=false
-          for attempt in 1 2 3 4; do
-            if fetch_served "${CHANNEL}/manifest.json.minisig" \
-                | cmp -s - "release-files/manifest-${CHANNEL}.json.minisig"; then
-              sig_served=true; break
+          for ext in minisig pqsig; do
+            sig_served=false
+            for attempt in 1 2 3 4; do
+              if fetch_served "${CHANNEL}/manifest.json.${ext}" \
+                  | cmp -s - "release-files/manifest-${CHANNEL}.json.${ext}"; then
+                sig_served=true; break
+              fi
+              echo "  attempt ${attempt}: ${CHANNEL}/manifest.json.${ext} not served as signed; retrying in 5s..."
+              sleep 5
+            done
+            if [ "$sig_served" != true ]; then
+              echo "::error::${CHANNEL}/manifest.json.${ext} is not served as signed -- the easy installer would refuse this release"
+              exit 1
             fi
-            echo "  attempt ${attempt}: ${CHANNEL}/manifest.json.minisig not served as signed; retrying in 5s..."
-            sleep 5
           done
-          if [ "$sig_served" != true ]; then
-            echo "::error::${CHANNEL}/manifest.json.minisig is not served as signed -- the easy installer would refuse this release"
-            exit 1
-          fi
 
           # Every ESP32 zip the manifest lists must be downloadable. A failure
           # is recorded and reported after every channel is published: it must

@@ -20,9 +20,9 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/supported-printers.md` | Per-printer feature detail for deeply-integrated models (AD5X IFS, K1/K2 CFS, QIDI Box, Snapmaker U1 with multiACE, Bondtech INDX, ACE), generic auto-detection baseline |
 | `guide/install-k1.md` | End-to-end K1/K1C/K1 Max setup: root access, Simple AF / Guilouz firmware, HelixScreen install, updating, firmware upgrade path (`guide/creality-k1c-setup.md` is a redirect stub to it) |
 | `guide/install-ad5m.md` | End-to-end Adventurer 5M / 5M Pro setup: Forge-X / ZMOD / Klipper Mod install, service control, updating, uninstall |
-| `guide/install-ad5x.md` | Adventurer 5X (ZMOD) setup: ZMOD prerequisite, chroot install, updating, uninstall |
-| `guide/install-cc1.md` | Centauri Carbon setup: COSMOS firmware flash, HelixScreen install, gui-switcher, updating, uninstall |
-| `guide/install-cc2.md` | Centauri Carbon 2 (untested): COSMOS CC2 caution, the Centauri Carbon install steps, what is unknown |
+| `guide/install-ad5x.md` | Adventurer 5X setup: ZMOD prerequisite, chroot install, updating, uninstall |
+| `guide/install-cc1.md` | Centauri Carbon setup: COSMOS firmware flash, HelixScreen install, the easy installer, gui-switcher, updating, uninstall |
+| `guide/install-cc2.md` | Centauri Carbon 2 (confirmed by one user): COSMOS CC2 caution, the Centauri Carbon install steps, what was checked |
 | `guide/install-k2.md` | End-to-end K2 / K2 Plus / K2 Pro setup: stock-firmware install, service control, updating, uninstall |
 | `guide/install-sonicpad.md` | Sonic Pad setup: SonicPad-Debian requirement, install, updating, uninstall |
 | `guide/install-u1.md` | Snapmaker U1 setup: SSH paths, install, firmware upgrades, blank-screen recovery, uninstall |
@@ -49,7 +49,8 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/motion.md` | Jog/Move/Bed tabs, jog pad, bed map, tap-to-move coordinates, bed position grid, lifting over a print left on the bed (Cleared), park, motors off, homing, E-stop |
 | `guide/filament.md` | Extrusion, the QIDI M604 load wizard, AMS, the Elegoo CANVAS on COSMOS, CFS (and a K2 with none), Spoolman, filament drying and humidity by box |
 | `guide/filament-ams-panel.md` | The multi-filament panel: slots, path, sidebar (Mounted line), slot editor, load/unload, tool picker |
-| `guide/filament-mapping.md` | Slot-to-tool mapping per print and as a standing table, OrcaSlicer sync |
+| `guide/filament-mapping.md` | Slot-to-tool mapping per print and as a standing table |
+| `guide/orca-filament-sync.md` | Filament sync with OrcaSlicer: which systems sync, how to sync, the sync dialog's traps, what does not sync, the lane data fields |
 | `guide/filament-tool-changers.md` | Tool Changers: MedusaHC, Snapmaker U1 (runout and resume, continuing on another toolhead, a failed load, ACE units through multiACE), Creator 5, Bondtech INDX (Suite and Macros), pick up/park and the target tool |
 | `guide/filament-cfs.md` | Creality CFS (K1/K2), RFID tags, a K2 with no CFS |
 | `guide/filament-drying.md` | Filament drying by box, the dryer page, presets, humidity |
@@ -57,14 +58,14 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/bluetooth-setup.md` | Enabling Bluetooth on Raspberry Pi and BTT Pi, UART conflicts, USB dongle setup |
 | `guide/barcode-scanner.md` | USB + Bluetooth barcode scanner setup, keymaps, BT-HID bonded-only workaround |
 | `guide/label-printing.md` | Label printer setup, supported printers (Brother/Phomemo/Niimbot/MakeID), Bluetooth pairing, labels printed for new Spoolman spools, troubleshooting |
-| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, belt balance, pressure advance, the First-Layer Coach (the `[respond]` line it needs), PID/MPC |
+| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, extruder rotation distance, belt balance, pressure advance, the First-Layer Coach (the `[respond]` line it needs), PID/MPC |
 | `guide/touch-calibration.md` | Touch screen calibration, forcing recalibration, config reference |
 | `guide/settings.md` | Settings hub: the three groups (Screen, Printer, HelixScreen) and their pages |
 | `guide/settings/display.md` | Screen rotation, UI scale, brightness, screen dim, display sleep, screensaver, sleep while printing |
 | `guide/settings/appearance.md` | Dark mode, themes and the theme editor, Glass Effects, animations, widget labels, printer visuals (toolhead style, G-code preview, bed mesh render) |
 | `guide/settings/touch-input.md` | Touch calibration, debug viz, scroll engage distance, long press, home screen editing, scroll guard, scroll buttons, Android keyboard and navigation bar |
 | `guide/settings/sound.md` | Sounds, volume, UI sounds, sound themes, output device, custom themes, supported hardware, troubleshooting |
-| `guide/settings/printing.md` | Machine limits, motion, toolhead nozzle size and flow type, retraction, enclosure, multi-filament systems, Spoolman (with switching spools at each tool change), material temperatures, print cost, Z offset by material, cold load/unload, post-filament cooldown, tool-change confirmation, timelapse, macro buttons |
+| `guide/settings/printing.md` | Machine limits, motion, toolhead nozzle size and flow type, retraction, enclosure, bed plate, multi-filament systems, Spoolman (with switching spools at each tool change), material temperatures, print cost, Z offset by material, cold load/unload, post-filament cooldown, tool-change confirmation, timelapse, macro buttons |
 | `guide/settings/devices.md` | Hardware health, camera, print photos, fans, sensors, LEDs, power devices |
 | `guide/settings/led-settings.md` | LED strip selection, auto-state, macro devices, setup guides |
 | `guide/settings/safety.md` | Safety & Alerts: E-Stop confirmation, cancel escalation, macro confirmation, spaghetti detection, holding slicer prints that do not fit, print completion alert, on-screen alerts |
@@ -87,7 +88,7 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/camera.md` | Webcam viewing via the home widget and fullscreen viewer, rotation/flip, stream status, performance throttling |
 | `guide/print-history.md` | History dashboard with time-range statistics and trend charts, searchable job list, per-job details (spools used, camera photos), reprinting |
 | `guide/advanced.md` | Console, Host Terminal, macros, power, history, timelapse |
-| `guide/timelapse.md` | Timelapse recording modes (Layer vs Hyperlapse), the TIMELAPSE_TAKE_FRAME slicer line per slicer, parking, the No Timelapse Frames warning and its choices, on/off controls, gotchas |
+| `guide/timelapse.md` | Timelapse recording modes (Layer vs Hyperlapse), the TIMELAPSE_TAKE_FRAME slicer line per slicer, parking, the No Timelapse Frames warning and its choices, on/off controls, Snapmaker U1 setup, gotchas |
 | `guide/helixprint-plugin.md` | The HelixPrint plugin: installing it, what each feature does with and without it, what its "Requires…" labels mean |
 | `guide/beta-features.md` | What a beta release is, trying the beta per platform, going back to stable, update channels, the hidden beta features switch, ESP32 firmware status |
 | `guide/tips.md` | Workflow tips, troubleshooting, panel reference |

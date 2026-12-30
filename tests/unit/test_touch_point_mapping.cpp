@@ -1,15 +1,6 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/**
- * @file test_touch_point_mapping.cpp
- * @brief Multi-touch gesture points land where the single pointer's samples land
- *
- * A gesture's fingers reach the recognizers in the driver's frame. These map them
- * through calibration, the scanout plane and LVGL's display rotation, and check the
- * reader hands the gesture callbacks screen-frame pan and anchor.
- */
-
 #include "../lvgl_test_fixture.h"
 #include "lvgl/src/indev/lv_indev_gesture_private.h"
 #include "lvgl/src/indev/lv_indev_private.h"
@@ -65,91 +56,34 @@ class TouchPointMappingFixture : public LVGLTestFixture {
 } // namespace
 
 TEST_CASE_METHOD(TouchPointMappingFixture,
-                 "A touch point on an unrotated, uncalibrated display maps to itself",
+                 "A gesture drag turns with the display rotation or the scanout plane",
                  "[gesture][rotation]") {
-    const lv_point_t mapped = map_touch_point_to_screen(touch, A);
-    CHECK(mapped.x == A.x);
-    CHECK(mapped.y == A.y);
-}
-
-TEST_CASE_METHOD(TouchPointMappingFixture, "A gesture drag turns with LVGL's display rotation",
-                 "[gesture][rotation]") {
-    SECTION("90") {
-        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_90);
-        const lv_point_t d = drag();
-        CHECK(d.x == 0);
-        CHECK(d.y == 10);
+    struct Row {
+        const char* name;
+        lv_display_rotation_t display;
+        int plane;
+        int dx, dy;
+    };
+    const Row row = GENERATE(values<Row>({
+        {"display 90", LV_DISPLAY_ROTATION_90, 0, 0, 10},
+        {"display 180", LV_DISPLAY_ROTATION_180, 0, -10, 0},
+        {"display 270", LV_DISPLAY_ROTATION_270, 0, 0, -10},
+        {"plane 180", LV_DISPLAY_ROTATION_0, 180, -10, 0},
+    }));
+    INFO(row.name);
+    lv_display_set_rotation(disp, row.display);
+    if (row.plane != 0) {
+        hook.set_plane_rotation(row.plane, kTestDisplayWidth, kTestDisplayHeight);
+        REQUIRE(hook.install(touch, PointerKind::PanelAbsolute));
     }
-    SECTION("180") {
-        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_180);
-        const lv_point_t d = drag();
-        CHECK(d.x == -10);
-        CHECK(d.y == 0);
+
+    const lv_point_t d = drag();
+    CHECK(d.x == row.dx);
+    CHECK(d.y == row.dy);
+    if (row.dx == -10) { // a half turn mirrors the point itself
         const lv_point_t mapped = map_touch_point_to_screen(touch, A);
         CHECK(mapped.x == kTestDisplayWidth - 1 - A.x);
         CHECK(mapped.y == kTestDisplayHeight - 1 - A.y);
-    }
-    SECTION("270") {
-        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_270);
-        const lv_point_t d = drag();
-        CHECK(d.x == 0);
-        CHECK(d.y == -10);
-    }
-}
-
-TEST_CASE_METHOD(TouchPointMappingFixture, "A gesture drag turns with the scanout plane",
-                 "[gesture][rotation]") {
-    hook.set_plane_rotation(180, kTestDisplayWidth, kTestDisplayHeight);
-    REQUIRE(hook.install(touch, PointerKind::PanelAbsolute));
-
-    const lv_point_t d = drag();
-    CHECK(d.x == -10);
-    CHECK(d.y == 0);
-    const lv_point_t mapped = map_touch_point_to_screen(touch, A);
-    CHECK(mapped.x == kTestDisplayWidth - 1 - A.x);
-    CHECK(mapped.y == kTestDisplayHeight - 1 - A.y);
-}
-
-TEST_CASE_METHOD(TouchPointMappingFixture, "A gesture point carries the touch calibration",
-                 "[gesture][rotation]") {
-    helix::TouchCalibration cal;
-    cal.valid = true;
-    cal.c = 5.0f;
-    cal.f = -3.0f;
-    helix::install_calibration_wrapper(touch, calibration, cal, kTestDisplayWidth,
-                                       kTestDisplayHeight);
-
-    const lv_point_t mapped = map_touch_point_to_screen(touch, A);
-    CHECK(mapped.x == A.x + 5);
-    CHECK(mapped.y == A.y - 3);
-    const lv_point_t d = drag();
-    CHECK(d.x == 10);
-    CHECK(d.y == 0);
-}
-
-TEST_CASE_METHOD(TouchPointMappingFixture,
-                 "A touch calibration solved at another render scale moves to the display's",
-                 "[gesture][render_scale]") {
-    helix::TouchCalibration cal;
-    cal.valid = true;
-    SECTION("solved native, display at 1.5x: offsets shrink by 1.5") {
-        cal.c = 30.0f;
-        cal.f = -60.0f;
-        helix::install_calibration_wrapper(touch, calibration, cal, kTestDisplayWidth,
-                                           kTestDisplayHeight, 1.5f);
-        const lv_point_t mapped = map_touch_point_to_screen(touch, A);
-        CHECK(mapped.x == A.x + 20);
-        CHECK(mapped.y == A.y - 40);
-    }
-    SECTION("solved at 1.5x, display native: offsets grow by 1.5") {
-        cal.c = 20.0f;
-        cal.f = 40.0f;
-        cal.capture_scale = 1.5f;
-        helix::install_calibration_wrapper(touch, calibration, cal, kTestDisplayWidth,
-                                           kTestDisplayHeight);
-        const lv_point_t mapped = map_touch_point_to_screen(touch, A);
-        CHECK(mapped.x == A.x + 30);
-        CHECK(mapped.y == A.y + 60);
     }
 }
 

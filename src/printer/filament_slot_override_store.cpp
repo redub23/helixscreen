@@ -11,6 +11,7 @@
 #include "filament_variants.h"
 #include "i_moonraker_api.h"
 #include "json_utils.h"
+#include "lane_pressure_advance.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
 #include "local_spool_ref.h"
@@ -19,13 +20,17 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace helix::ams {
@@ -87,6 +92,24 @@ nlohmann::json weight_or_null(float grams) {
     return grams >= 0.0f ? nlohmann::json(grams) : nlohmann::json(nullptr);
 }
 
+/// @p value to @p decimals places as a double, or null when unset. Rounded as a double so a
+/// float K of 0.032 is written as 0.032 and not 0.03200000151.
+nlohmann::json rounded_or_null(std::optional<double> value, double scale) {
+    return value.has_value() ? nlohmann::json(std::round(*value * scale) / scale)
+                             : nlohmann::json(nullptr);
+}
+
+/// Whether the record's `spool_id` is its tag's SKU read as a number. ACEPRO's
+/// lane sync has no Spoolman link: it copies an all-digit SKU into `spool_id`,
+/// and always writes that SKU beside it, in a record with no writer.
+bool spool_id_is_tag_sku(const nlohmann::json& j) {
+    const std::string sku = helix::json_util::safe_string(j, "sku");
+    return !sku.empty() && sku.find_first_not_of("0123456789") == std::string::npos &&
+           helix::json_util::safe_string(j, "writer").empty() &&
+           helix::text_io::parse_leading<int>(sku) ==
+               helix::json_util::read_integer_field(j, "spool_id");
+}
+
 } // namespace
 
 std::string record_lane_name(int slot_index, LaneKeyStyle style) {
@@ -101,6 +124,36 @@ bool is_bypass_record(const nlohmann::json& record) {
     // helix_external marks the bypass records 1.1 betas wrote.
     return helix::json_util::safe_string(record, "lane_name") == kBypassLaneName ||
            helix::json_util::safe_bool(record, "helix_external", false);
+}
+
+bool is_firmware_copy(const nlohmann::json& record) {
+    return record.is_object() &&
+           helix::json_util::safe_bool(record, "helix_firmware_copy", false) &&
+           helix::json_util::safe_string(record, "writer") == kLaneDataWriter;
+}
+
+bool is_blank_own_record(const nlohmann::json& wire, const FilamentSlotOverride& record) {
+    if (helix::json_util::safe_string(wire, "writer") != kLaneDataWriter) {
+        return false;
+    }
+    // Compared as written, so any key that says something counts.
+    FilamentSlotOverride blank;
+    blank.loaded = record.loaded;
+    blank.fingerprint = record.fingerprint;
+    return to_lane_data_record(0, record) == to_lane_data_record(0, blank);
+}
+
+FilamentSlotOverride firmware_copy_record(const std::string& material,
+                                          std::optional<uint32_t> color) {
+    FilamentSlotOverride o;
+    o.firmware_copy = true;
+    o.loaded = true;
+    o.material = material;
+    if (color && is_declarable_color(*color)) {
+        o.color_rgb = *color;
+        o.color_set = true;
+    }
+    return o;
 }
 
 OrcaFilamentId orca_filament_id_for(const FilamentSlotOverride& o) {
@@ -163,12 +216,9 @@ nlohmann::json to_lane_data_record(int slot_index, const FilamentSlotOverride& o
     // translucency rides a key of its own.
     if (o.color_set && o.translucent.has_value())
         j.add("helix_translucent", *o.translucent);
-    // Two strings. OrcaSlicer matches `material` by exact equality against its
-    // library and falls back to a PLA preset on a miss, so `material` carries
-    // a matchable string and `filament_type` the precise one ("ASA-GF").
-    const std::string match =
-        o.material.empty() ? std::string{} : filament::orca_match_type(o.material);
-    j.add("material", text_or_null(match));
+    // Two strings: `material` the one OrcaSlicer matches a preset by, and
+    // `filament_type` the precise one ("ASA-GF").
+    j.add("material", text_or_null(filament::lane_record_material(o.material)));
     j.add("filament_type", text_or_null(o.material));
     j.add("vendor_name", text_or_null(o.brand));
     j.add("name", text_or_null(o.spool_name));
@@ -195,6 +245,14 @@ nlohmann::json to_lane_data_record(int slot_index, const FilamentSlotOverride& o
     j.add("nozzle_temp", positive_or_null(temps.nozzle_temp));
     j.add("remaining_weight_g", weight_or_null(o.remaining_weight_g));
     j.add("total_weight_g", weight_or_null(o.total_weight_g));
+    const bool has_k =
+        o.pressure_advance.has_value() && helix::lane_pa::valid_k(*o.pressure_advance);
+    j.add("pressure_advance",
+          rounded_or_null(has_k ? std::optional<double>(*o.pressure_advance) : std::nullopt, 1e4));
+    j.add("pressure_advance_source",
+          has_k ? text_or_null(o.pressure_advance_source) : nlohmann::json(nullptr));
+    j.add("pressure_advance_nozzle_mm",
+          has_k ? rounded_or_null(o.pressure_advance_nozzle_mm, 1e2) : nlohmann::json(nullptr));
     j.add("scan_time", nullptr);
     // HelixScreen's own keys. Omitted when empty, so a lane without them
     // squats no names in the shared namespace.
@@ -210,6 +268,8 @@ nlohmann::json to_lane_data_record(int slot_index, const FilamentSlotOverride& o
         j.add("helix_fingerprint", o.fingerprint);
     if (o.spool_link_adopted && o.spoolman_id > 0)
         j.add("helix_spool_link", kSpoolLinkAdopted);
+    if (o.firmware_copy)
+        j.add("helix_firmware_copy", true);
     if (o.cleared_over) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "#%06X", o.cleared_over->rgb & 0x00FFFFFFu);
@@ -291,7 +351,8 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
         o.material = helix::json_util::safe_string(j, "material");
     o.brand = string_with_alias(j, "vendor_name", "vendor");
     o.spool_name = string_with_alias(j, "name", "spool_name");
-    LinkedSpool link = LinkedSpool::spoolman(helix::json_util::safe_int(j, "spool_id", 0));
+    LinkedSpool link = LinkedSpool::spoolman(
+        spool_id_is_tag_sku(j) ? 0 : helix::json_util::safe_int(j, "spool_id", 0));
     if (!link.any()) {
         link = LinkedSpool::local(spool_registry::parse_local_ref(j).value_or(0));
     }
@@ -316,6 +377,16 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
     }
     o.remaining_weight_g = helix::json_util::safe_float(j, "remaining_weight_g", -1.0f);
     o.total_weight_g = helix::json_util::safe_float(j, "total_weight_g", -1.0f);
+    // A K outside what a lane may hold is no K, and takes its nozzle and source with it.
+    if (const auto k = helix::json_util::read_field<double>(j, "pressure_advance");
+        k && helix::lane_pa::valid_k(static_cast<float>(*k))) {
+        o.pressure_advance = static_cast<float>(*k);
+        o.pressure_advance_source = helix::json_util::safe_string(j, "pressure_advance_source");
+        if (const auto nozzle =
+                helix::json_util::read_field<double>(j, "pressure_advance_nozzle_mm");
+            nozzle && *nozzle > 0.0)
+            o.pressure_advance_nozzle_mm = *nozzle;
+    }
     o.color_name = string_with_alias(j, "helix_color_name", "color_name");
     // A name describe_color() could give is a cache of the hex, possibly from
     // older naming: the display derives it afresh, and the next write omits it.
@@ -359,8 +430,20 @@ FilamentSlotOverride extras_only(const FilamentSlotOverride& o, ExtrasFields fie
     if (fields.total_weight) {
         kept.total_weight_g = o.total_weight_g;
     }
+    // No firmware holds a lane's K, so the extras namespace is its only home.
+    kept.pressure_advance = o.pressure_advance;
+    kept.pressure_advance_nozzle_mm = o.pressure_advance_nozzle_mm;
+    kept.pressure_advance_source = o.pressure_advance_source;
     kept.fingerprint = o.fingerprint;
-    kept.local_spool_id = spool_link_of(o).local_spool_id;
+    if (fields.spoolman_link) {
+        set_spool_link(kept, spool_link_of(o));
+        kept.spoolman_filament_id = o.spoolman_filament_id;
+        kept.spoolman_vendor_id = o.spoolman_vendor_id;
+        kept.spoolman_orca_filament_id = o.spoolman_orca_filament_id;
+        kept.spool_link_adopted = o.spool_link_adopted;
+    } else {
+        kept.local_spool_id = spool_link_of(o).local_spool_id;
+    }
     return kept;
 }
 
@@ -369,9 +452,23 @@ bool written_by_another_producer(const nlohmann::json& wire) {
     return !writer.empty() && writer != kLaneDataWriter;
 }
 
+bool written_by_helixscreen(const nlohmann::json& wire) {
+    if (helix::json_util::safe_string(wire, "writer") == kLaneDataWriter) {
+        return true;
+    }
+    if (!wire.is_object()) {
+        return false;
+    }
+    bool helix_key = false;
+    helix::json_util::for_each_member(wire, [&](const std::string& key, const nlohmann::json&) {
+        helix_key = helix_key || key.rfind("helix_", 0) == 0;
+    });
+    return helix_key;
+}
+
 std::unordered_map<int, LaneDataRecord>
 parse_namespace_document(const nlohmann::json& namespace_doc, LaneKeyStyle key_style,
-                         const std::string& log_tag) {
+                         const std::string& log_tag, FirmwareCopies* copies) {
     std::unordered_map<int, LaneDataRecord> records;
     if (!namespace_doc.is_object())
         return records;
@@ -392,6 +489,11 @@ parse_namespace_document(const nlohmann::json& namespace_doc, LaneKeyStyle key_s
                 return;
             }
             const int idx = parsed->first;
+            if (is_firmware_copy(value)) {
+                if (copies)
+                    (*copies)[idx] = value;
+                return;
+            }
             const bool canonical = (key == format_lane_key(idx, key_style));
             auto seen = canonical_seen.find(idx);
             if (seen == canonical_seen.end() || (canonical && !seen->second)) {
@@ -400,7 +502,7 @@ parse_namespace_document(const nlohmann::json& namespace_doc, LaneKeyStyle key_s
                                  "the one under {}",
                                  log_tag, idx, key);
                 }
-                records[idx] = LaneDataRecord{parsed->second, value};
+                records[idx] = LaneDataRecord{parsed->second, value, key};
                 canonical_seen[idx] = canonical;
             }
         });
@@ -437,6 +539,9 @@ FilamentSlotOverride user_override_from_slot_info(const SlotInfo& edited,
     ovr.spoolman_orca_filament_id = edited.spoolman_orca_filament_id;
     ovr.remaining_weight_g = edited.remaining_weight_g;
     ovr.total_weight_g = edited.total_weight_g;
+    ovr.pressure_advance = edited.pressure_advance;
+    ovr.pressure_advance_nozzle_mm = edited.pressure_advance_nozzle_mm;
+    ovr.pressure_advance_source = edited.pressure_advance_source;
     ovr.color_name = edited.color_name;
     // A linked spool owns its material, so a linked record keeps the spool's
     // spelling; a backend's normalized spelling is for firmware.
@@ -541,12 +646,14 @@ void FilamentSlotOverrideStore::reload_async(ReloadCallback cb,
                 }
                 return;
             }
-            cb(narrowed(parse_namespace_document(value, style, id)));
+            FirmwareCopies copies;
+            auto records = narrowed(parse_namespace_document(value, style, id, &copies));
+            cb(std::move(records), std::move(copies));
         },
         [id, ns, cb, on_failure](const MoonrakerError& err) {
             // A namespace nothing has written yet is empty, not unreachable.
             if (err.is_not_found()) {
-                cb({});
+                cb({}, {});
                 return;
             }
             spdlog::debug("[FilamentSlotOverrideStore:{}] read of {} failed: {}", id, ns,
@@ -560,9 +667,14 @@ void FilamentSlotOverrideStore::reload_async(ReloadCallback cb,
 void FilamentSlotOverrideStore::adopt_read(const std::unordered_map<int, LaneDataRecord>& records) {
     std::lock_guard<std::mutex> lock(mutex_);
     read_adopted_ = true;
-    writers_.clear();
+    std::lock_guard<std::mutex> held(clock_->mutex);
+    clock_->held.clear();
+    clock_->keys.clear();
     for (const auto& [slot, entry] : records) {
-        writers_[slot] = helix::json_util::safe_string(entry.wire, "writer");
+        clock_->held[slot] = entry.wire;
+        if (!entry.key.empty()) {
+            clock_->keys[slot] = entry.key;
+        }
     }
 }
 
@@ -590,34 +702,19 @@ std::string FilamentSlotOverrideStore::write_gate(int slot_index) const {
 }
 
 std::string FilamentSlotOverrideStore::writer_refusal(int slot_index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = writers_.find(slot_index);
-    if (it == writers_.end() || it->second.empty() || it->second == kLaneDataWriter) {
+    std::lock_guard<std::mutex> held(clock_->mutex);
+    const auto it = clock_->held.find(slot_index);
+    const std::string writer = it == clock_->held.end()
+                                   ? std::string{}
+                                   : helix::json_util::safe_string(it->second, "writer");
+    if (writer.empty() || writer == kLaneDataWriter) {
         return {};
     }
-    return fmt::format("lane {} in {} is written by {}", slot_index, namespace_, it->second);
+    return fmt::format("lane {} in {} is written by {}", slot_index, namespace_, writer);
 }
 
 void FilamentSlotOverrideStore::save_async(int slot_index, const FilamentSlotOverride& ovr,
-                                           SaveCallback cb) {
-    if (!api_) {
-        if (cb)
-            cb(false, "no API");
-        return;
-    }
-    if (slot_index < 0) {
-        if (cb)
-            cb(false, "invalid slot_index");
-        return;
-    }
-    if (std::string refusal = write_gate(slot_index); !refusal.empty()) {
-        spdlog::warn("[FilamentSlotOverrideStore:{}] save refused: {}", backend_id_, refusal);
-        if (cb)
-            cb(false, refusal);
-        if (on_write_failed_)
-            on_write_failed_(slot_index);
-        return;
-    }
+                                           SaveCallback cb, WriteCause cause) {
     ExtrasFields fields;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -626,35 +723,40 @@ void FilamentSlotOverrideStore::save_async(int slot_index, const FilamentSlotOve
     nlohmann::json record = to_lane_data_record(
         slot_index, holds_extras_only() ? extras_only(ovr, fields) : ovr, key_style_);
     record["scan_time"] = format_iso8601(std::chrono::system_clock::now());
-    // One key per slot: no read-modify-write, so edits on different slots
-    // cannot race. Callbacks carry copies only; the store may be gone first.
-    const std::string key = format_lane_key(slot_index, key_style_);
-    const std::string backend_id_copy = backend_id_;
-    ++clock_->in_flight;
-    api_->database_post_item(
-        namespace_, key, record,
-        [cb, on_written = on_written_, clock = clock_]() {
-            --clock->in_flight;
-            ++clock->landed;
-            if (on_written)
-                on_written();
-            if (cb)
-                cb(true, "");
-        },
-        [cb, backend_id_copy, key, slot_index, on_failed = on_write_failed_,
-         clock = clock_](const MoonrakerError& err) {
-            --clock->in_flight;
-            ++clock->landed;
-            spdlog::warn("[FilamentSlotOverrideStore:{}] save failed for key {}: {}",
-                         backend_id_copy, key, err.message);
-            if (cb)
-                cb(false, err.message);
-            if (on_failed)
-                on_failed(slot_index);
-        });
+    write_record(slot_index, std::move(record), cause, std::move(cb));
 }
 
-void FilamentSlotOverrideStore::clear_async(int slot_index, SaveCallback cb) {
+void FilamentSlotOverrideStore::clear_async(int slot_index, SaveCallback cb, WriteCause cause) {
+    write_record(slot_index, nullptr, cause, std::move(cb));
+}
+
+namespace {
+
+/// Keep the keys another tool put in @p was, such as a tag reader's tag id, in the record that
+/// replaces it. They describe the spool, so another spool drops them, and so does one without a
+/// Spoolman id, where nothing says that it is still the same. Keys our own reader takes stay out:
+/// an old one would bring back a value the new record left blank.
+void carry_foreign_keys(const nlohmann::json& was, nlohmann::json& record) {
+    const int spool = helix::json_util::safe_int(was, "spool_id", 0);
+    if (!record.is_object() || spool <= 0 ||
+        spool != helix::json_util::safe_int(record, "spool_id", 0)) {
+        return;
+    }
+    static constexpr std::array<std::string_view, 5> kReadOnly = {
+        "spool", "vendor", "spool_name", "color_name", "spoolman_vendor_id"};
+    for (const auto& [name, value] : was.items()) {
+        const bool ours = name.rfind("helix_", 0) == 0 ||
+                          std::find(kReadOnly.begin(), kReadOnly.end(), name) != kReadOnly.end();
+        if (!ours && !record.contains(name)) {
+            record[name] = value;
+        }
+    }
+}
+
+} // namespace
+
+void FilamentSlotOverrideStore::write_record(int slot_index, nlohmann::json record,
+                                             WriteCause cause, SaveCallback cb) {
     if (!api_) {
         if (cb)
             cb(false, "no API");
@@ -665,38 +767,113 @@ void FilamentSlotOverrideStore::clear_async(int slot_index, SaveCallback cb) {
             cb(false, "invalid slot_index");
         return;
     }
+    const char* what = record.is_null() ? "clear" : "save";
     if (std::string refusal = write_gate(slot_index); !refusal.empty()) {
-        spdlog::warn("[FilamentSlotOverrideStore:{}] clear refused: {}", backend_id_, refusal);
+        spdlog::warn("[FilamentSlotOverrideStore:{}] {} refused: {}", backend_id_, what, refusal);
         if (cb)
             cb(false, refusal);
         if (on_write_failed_)
             on_write_failed_(slot_index);
         return;
     }
-    const std::string key = format_lane_key(slot_index, key_style_);
-    const std::string backend_id_copy = backend_id_;
+    // One key per slot: no read-modify-write, so edits on different slots
+    // cannot race. Callbacks carry copies only; the store may be gone first.
+    std::string key = format_lane_key(slot_index, key_style_);
     ++clock_->in_flight;
-    api_->database_delete_item(
-        namespace_, key,
-        [cb, on_written = on_written_, clock = clock_]() {
-            --clock->in_flight;
-            ++clock->landed;
-            if (on_written)
-                on_written();
-            if (cb)
-                cb(true, "");
-        },
-        [cb, backend_id_copy, key, slot_index, on_failed = on_write_failed_,
-         clock = clock_](const MoonrakerError& err) {
-            --clock->in_flight;
-            ++clock->landed;
-            spdlog::warn("[FilamentSlotOverrideStore:{}] clear failed for key {}: {}",
-                         backend_id_copy, key, err.message);
-            if (cb)
-                cb(false, err.message);
-            if (on_failed)
-                on_failed(slot_index);
-        });
+    std::uint64_t turn = 0;
+    {
+        std::lock_guard<std::mutex> held(clock_->mutex);
+        turn = ++clock_->turns[slot_index];
+        if (const auto read = clock_->keys.find(slot_index); read != clock_->keys.end()) {
+            key = read->second;
+        }
+        if (const auto was = clock_->held.find(slot_index); was != clock_->held.end()) {
+            carry_foreign_keys(was->second, record);
+        }
+    }
+    // The write is over, landed or not needed: the owner reads what is there now.
+    auto settled = [cb, on_written = on_written_, clock = clock_]() {
+        --clock->in_flight;
+        ++clock->landed;
+        if (on_written)
+            on_written();
+        if (cb)
+            cb(true, "");
+    };
+    auto failed = [cb, id = backend_id_, key, what, slot_index, on_failed = on_write_failed_,
+                   clock = clock_](const MoonrakerError& err) {
+        --clock->in_flight;
+        ++clock->landed;
+        spdlog::warn("[FilamentSlotOverrideStore:{}] {} failed for key {}: {}", id, what, key,
+                     err.message);
+        if (cb)
+            cb(false, err.message);
+        if (on_failed)
+            on_failed(slot_index);
+    };
+    auto send = [api = api_, ns = namespace_, key, record, slot_index, clock = clock_, settled,
+                 failed]() {
+        auto landed = [clock, slot_index, record, settled]() {
+            {
+                std::lock_guard<std::mutex> held(clock->mutex);
+                if (record.is_null()) {
+                    clock->held.erase(slot_index);
+                    clock->keys.erase(slot_index);
+                } else {
+                    clock->held[slot_index] = record;
+                }
+            }
+            settled();
+        };
+        if (record.is_null()) {
+            api->database_delete_item(ns, key, landed, failed);
+        } else {
+            api->database_post_item(ns, key, record, landed, failed);
+        }
+    };
+    bool read_adopted = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        read_adopted = read_adopted_;
+    }
+    if (cause == WriteCause::User || !read_adopted) {
+        std::lock_guard<std::recursive_mutex> order(clock_->send_order);
+        send();
+        return;
+    }
+
+    auto send_if_unchanged = [clock = clock_, slot_index, turn, id = backend_id_, key, what, send,
+                              settled](const nlohmann::json& now) {
+        // Held until the write is out, so one of the user's begun meanwhile goes after it.
+        std::unique_lock<std::recursive_mutex> order(clock->send_order);
+        bool unchanged = false;
+        bool superseded = false;
+        {
+            std::lock_guard<std::mutex> held(clock->mutex);
+            const auto it = clock->held.find(slot_index);
+            unchanged = it == clock->held.end() ? now.is_null() : now == it->second;
+            superseded = clock->turns[slot_index] != turn;
+        }
+        if (unchanged && !superseded) {
+            send();
+            return;
+        }
+        order.unlock();
+        if (!superseded) {
+            spdlog::info("[FilamentSlotOverrideStore:{}] {} of {} dropped: another client has "
+                         "written the record since",
+                         id, what, key);
+        }
+        settled();
+    };
+    api_->database_get_item(namespace_, key, send_if_unchanged,
+                            [send_if_unchanged, failed](const MoonrakerError& err) {
+                                if (err.is_not_found()) {
+                                    send_if_unchanged(nullptr);
+                                } else {
+                                    failed(err);
+                                }
+                            });
 }
 
 // Seated-lane persistence
@@ -771,20 +948,24 @@ void FilamentSlotOverrideStore::clear_seated_slot_async(SaveCallback cb) {
 }
 
 void FilamentSlotOverrideStore::load_key_async(const std::string& key,
-                                               std::function<void(nlohmann::json)> cb) {
+                                               std::function<void(nlohmann::json)> cb,
+                                               helix::SharedCallback<void()> on_failure) {
     if (!api_ || !cb) {
         return;
     }
     const std::string backend_id_copy = backend_id_;
     api_->database_get_item(
         kHelixKeysNamespace, key, [cb](const nlohmann::json& value) { cb(value); },
-        [cb, backend_id_copy, key](const MoonrakerError& err) {
+        [cb, on_failure, backend_id_copy, key](const MoonrakerError& err) {
             if (err.is_not_found()) {
                 cb(nullptr);
                 return;
             }
             spdlog::debug("[FilamentSlotOverrideStore:{}] read of {} failed: {}", backend_id_copy,
                           key, err.message);
+            if (on_failure) {
+                on_failure();
+            }
         });
 }
 
@@ -916,6 +1097,12 @@ bool mirror_firmware_to_lane_data(FilamentSlotOverrideStore* store,
             changed = true;
         }
         if (ovr.material != firmware_material) {
+            // A name that only says the old material (another writer's record names the lane
+            // "TPU-90A") goes with it; a name of its own stays.
+            if (!ovr.spool_name.empty() &&
+                helix::text_io::equals_ignore_case(ovr.spool_name, ovr.material)) {
+                ovr.spool_name.clear();
+            }
             ovr.material = firmware_material;
             changed = true;
         }
@@ -951,13 +1138,15 @@ bool mirror_firmware_to_lane_data(FilamentSlotOverrideStore* store,
         // backend by reference: the backend may outlive its store, but the
         // store will outlive the scheduled save by design.
         const std::string tag_copy = log_tag;
-        store->save_async(slot_index, snapshot,
-                          [tag_copy, slot_index](bool success, const std::string& err) {
-                              if (!success) {
-                                  spdlog::warn("{} lane_data auto-mirror failed for slot {}: {}",
-                                               tag_copy, slot_index, err);
-                              }
-                          });
+        store->save_async(
+            slot_index, snapshot,
+            [tag_copy, slot_index](bool success, const std::string& err) {
+                if (!success) {
+                    spdlog::warn("{} lane_data auto-mirror failed for slot {}: {}", tag_copy,
+                                 slot_index, err);
+                }
+            },
+            WriteCause::Reading);
     }
     return true;
 }
@@ -1009,7 +1198,8 @@ void SlotFingerprintTracker::clear() {
 
 void bind_fingerprint_persistence(SlotFingerprintTracker& tracker,
                                   std::unique_ptr<FilamentSlotOverrideStore>& store,
-                                  std::unordered_map<int, FilamentSlotOverride>& overrides) {
+                                  std::unordered_map<int, FilamentSlotOverride>& overrides,
+                                  helix::SharedCallback<bool(int)> holds_writes) {
     for (const auto& [slot, ovr] : overrides) {
         if (!ovr.fingerprint.empty())
             tracker.seed_baseline(slot, ovr.fingerprint);
@@ -1017,9 +1207,9 @@ void bind_fingerprint_persistence(SlotFingerprintTracker& tracker,
     // The sink keeps where the owner holds its store, not the store: a restart
     // frees the store this call saw and opens another under the same pointer.
     tracker.set_baseline_sink(
-        [&overrides, holder = &store](int slot, const std::string& fingerprint) {
+        [&overrides, holder = &store, holds_writes](int slot, const std::string& fingerprint) {
             FilamentSlotOverrideStore* store = holder->get();
-            if (!store)
+            if (!store || (holds_writes && holds_writes(slot)))
                 return;
             auto it = overrides.find(slot);
             // No record means nothing for a swap to clear, so a fingerprint under
@@ -1028,14 +1218,25 @@ void bind_fingerprint_persistence(SlotFingerprintTracker& tracker,
                 return;
             it->second.fingerprint = fingerprint;
             const FilamentSlotOverride snapshot = it->second;
-            store->save_async(slot, snapshot, [slot](bool success, const std::string& err) {
-                if (!success) {
-                    spdlog::warn("[FilamentSlotOverrideStore] fingerprint persist for slot {} "
-                                 "failed: {}",
-                                 slot, err);
-                }
-            });
+            store->save_async(
+                slot, snapshot,
+                [slot](bool success, const std::string& err) {
+                    if (!success) {
+                        spdlog::warn("[FilamentSlotOverrideStore] fingerprint persist for slot {} "
+                                     "failed: {}",
+                                     slot, err);
+                    }
+                },
+                WriteCause::Reading);
         });
+}
+
+bool record_states_reading(const FilamentSlotOverride& record, const std::string& material,
+                           std::optional<uint32_t> color, const std::string& brand) {
+    return record.color_set && record.color_rgb == color && !record.material.empty() &&
+           helix::text_io::equals_ignore_case(record.material, material) &&
+           (brand.empty() || record.brand.empty() ||
+            helix::text_io::equals_ignore_case(record.brand, brand));
 }
 
 bool clear_persisted_override(FilamentSlotOverrideStore* store,
@@ -1089,6 +1290,9 @@ bool persist_override_external_identity(FilamentSlotOverrideStore* store,
         ovr.product_name.clear();
         ovr.remaining_weight_g = spoolman.remaining_weight_g.value_or(-1.0f);
         ovr.total_weight_g = spoolman.total_weight_g.value_or(-1.0f);
+        ovr.pressure_advance.reset();
+        ovr.pressure_advance_nozzle_mm.reset();
+        ovr.pressure_advance_source.clear();
         changed = true;
     }
     const auto take = [&changed](auto& field, const auto& state) {
@@ -1118,7 +1322,8 @@ bool persist_override_external_identity(FilamentSlotOverrideStore* store,
         return false;
     }
     if (store) {
-        save_override_async(store, slot_index, ovr, log_tag, "Spoolman identity");
+        save_override_async(store, slot_index, ovr, log_tag, "Spoolman identity", kInvalidLaneId,
+                            WriteCause::Reading);
     }
     return true;
 }
@@ -1130,11 +1335,15 @@ void persist_override_weight(FilamentSlotOverrideStore* store,
     const FilamentSlotOverride& staged =
         stage_weight_override(overrides, slot_index, remaining_weight_g, total_weight_g);
     if (store) {
-        store->save_async(slot_index, staged, [log_tag, slot_index](bool ok, std::string err) {
-            if (!ok) {
-                spdlog::warn("{} weight persist failed for slot {}: {}", log_tag, slot_index, err);
-            }
-        });
+        store->save_async(
+            slot_index, staged,
+            [log_tag, slot_index](bool ok, std::string err) {
+                if (!ok) {
+                    spdlog::warn("{} weight persist failed for slot {}: {}", log_tag, slot_index,
+                                 err);
+                }
+            },
+            WriteCause::Reading);
     }
 }
 
@@ -1150,6 +1359,9 @@ FilamentSlotOverride external_lane_record(const SlotInfo& spool) {
     ovr.spoolman_orca_filament_id = spool.spoolman_orca_filament_id;
     ovr.remaining_weight_g = spool.remaining_weight_g;
     ovr.total_weight_g = spool.total_weight_g;
+    ovr.pressure_advance = spool.pressure_advance;
+    ovr.pressure_advance_nozzle_mm = spool.pressure_advance_nozzle_mm;
+    ovr.pressure_advance_source = spool.pressure_advance_source;
     ovr.catalog_id = spool.catalog_id;
     ovr.product_name = spool.product_name;
     // User-set data (settings store / Spoolman): default gray = never picked,
@@ -1181,6 +1393,9 @@ SlotInfo external_spool_from_record(const FilamentSlotOverride& record) {
     info.spoolman_orca_filament_id = record.spoolman_orca_filament_id;
     info.remaining_weight_g = record.remaining_weight_g;
     info.total_weight_g = record.total_weight_g;
+    info.pressure_advance = record.pressure_advance;
+    info.pressure_advance_nozzle_mm = record.pressure_advance_nozzle_mm;
+    info.pressure_advance_source = record.pressure_advance_source;
     info.color_name = record.color_name;
     info.catalog_id = record.catalog_id;
     info.product_name = record.product_name;
@@ -1221,9 +1436,10 @@ void file_bypass_record(const FilamentSlotOverride* record) {
 
 void save_override_async(FilamentSlotOverrideStore* store, int slot_index,
                          const FilamentSlotOverride& record, const std::string& tag,
-                         const char* noun, LaneId lane) {
+                         const char* noun, LaneId lane, WriteCause cause) {
     store->save_async(
-        slot_index, record, [tag, slot_index, noun, lane](bool success, const std::string& err) {
+        slot_index, record,
+        [tag, slot_index, noun, lane](bool success, const std::string& err) {
             if (success) {
                 return;
             }
@@ -1233,7 +1449,8 @@ void save_override_async(FilamentSlotOverrideStore* store, int slot_index,
             if (is_lane_id(lane)) {
                 withdraw_pending(lane, err);
             }
-        });
+        },
+        cause);
 }
 
 void clear_override_async(FilamentSlotOverrideStore* store, int slot_index, const std::string& tag,

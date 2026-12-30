@@ -144,7 +144,8 @@ float wall_line_width_mm(const TestPrintParams& p) {
 }
 
 float wall_flow_mm3_s(const TestPrintParams& p) {
-    return max_flow::volumetric_flow(p.wall_speed_mm_s, p.geometry.layer_mm, wall_line_width_mm(p));
+    return static_cast<float>(p.flow_ratio) *
+           max_flow::volumetric_flow(p.wall_speed_mm_s, p.geometry.layer_mm, wall_line_width_mm(p));
 }
 
 bool hold_to_flow_limit(TestPrintParams& p) {
@@ -155,8 +156,9 @@ bool hold_to_flow_limit(TestPrintParams& p) {
     const float w = wall_line_width_mm(p);
     // Every loop, the first layer's included, prints at the one line width.
     tuning::hold_speed_to_flow(p.first_layer_speed_mm_s, p.max_flow_mm3_s,
-                               p.geometry.first_layer_mm, w);
-    tuning::hold_speed_to_flow(p.wall_speed_mm_s, p.max_flow_mm3_s, p.geometry.layer_mm, w);
+                               p.geometry.first_layer_mm, w, p.flow_ratio);
+    tuning::hold_speed_to_flow(p.wall_speed_mm_s, p.max_flow_mm3_s, p.geometry.layer_mm, w,
+                               p.flow_ratio);
     return over;
 }
 
@@ -169,7 +171,8 @@ std::string generate_test_gcode(const TestPrintParams& p) {
     // Filament total, for the header: the metadata parsers read it.
     double filament_mm = 0.0;
     for (int layer = 1; layer <= layers; ++layer) {
-        const double epm = e_per_mm(w, layer_height_of(g, layer), p.filament_diameter_mm);
+        const double epm =
+            e_per_mm(w, layer_height_of(g, layer), p.filament_diameter_mm, p.flow_ratio);
         for (double half : plan_layer(p, layer).halves) {
             filament_mm += loop_length(half) * epm;
         }
@@ -207,8 +210,9 @@ std::string generate_test_gcode(const TestPrintParams& p) {
     // macro that purged already left one on the plate.
     if (!p.skip_prime) {
         const tuning::PrintArea bed{p.bed_x_min, p.bed_x_max, p.bed_y_min, p.bed_y_max};
-        for (const auto& l : tuning::prime_line_lines(bed, g.first_layer_mm, w,
-                                                      p.filament_diameter_mm, p.max_flow_mm3_s)) {
+        for (const auto& l :
+             tuning::prime_line_lines(bed, g.first_layer_mm, w, p.filament_diameter_mm,
+                                      p.max_flow_mm3_s, p.flow_ratio)) {
             line(l);
         }
     } else {
@@ -220,7 +224,7 @@ std::string generate_test_gcode(const TestPrintParams& p) {
         const double h = layer_height_of(g, layer);
         const double z = layer_z(g, layer);
         const double speed = layer == 1 ? p.first_layer_speed_mm_s : p.wall_speed_mm_s;
-        const double epm = e_per_mm(w, h, p.filament_diameter_mm);
+        const double epm = e_per_mm(w, h, p.filament_diameter_mm, p.flow_ratio);
         const LayerPlan plan = plan_layer(p, layer);
 
         line(fmt::format("SET_PRINT_STATS_INFO CURRENT_LAYER={}", layer));
@@ -299,6 +303,10 @@ void TuningSession::start(const TowerGeometry& g, const Ramp& r, std::optional<f
     tuning::BandedSession::start(std::move(plan), original_k);
 }
 
+std::string measured_source(const std::string& provider_id) {
+    return "measured:" + provider_id;
+}
+
 nlohmann::json merge_moonraker_record(const nlohmann::json& existing, const SavedK& saved) {
     nlohmann::json out = existing.is_object() ? existing : nlohmann::json::object();
     nlohmann::json entry = {{"k", std::round(saved.k * 10000.0f) / 10000.0},
@@ -308,7 +316,8 @@ nlohmann::json merge_moonraker_record(const nlohmann::json& existing, const Save
                             {"spool_id", saved.spool_id},
                             {"filament_id", saved.filament_id},
                             {"filament_name", saved.filament_name},
-                            {"updated", saved.updated}};
+                            {"updated", saved.updated},
+                            {"source", saved.source}};
     out["version"] = 1;
     out["last"] = entry;
     if (!helix::json_util::find_object(out, "extruders")) {
@@ -334,11 +343,6 @@ std::string extruder_for_spool(int spool_id, const std::vector<SpoolOnExtruder>&
         }
     }
     return active_extruder;
-}
-
-bool should_auto_apply_on_activation(bool printing, bool nonlinear_model,
-                                     std::optional<float> saved_k, bool owned_elsewhere) {
-    return !printing && !nonlinear_model && !owned_elsewhere && saved_k.has_value();
 }
 
 } // namespace helix::pa

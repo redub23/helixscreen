@@ -1,12 +1,15 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "core/file_io.h"
 #include "core/http_executor.h"
 #include "env_knobs.h"
 #include "json_utils.h"
 #include "mock/moonraker_client_mock_impl.h"
 #include "mock_disk_usage.h"
 #include "moonraker_client_mock_internal.h"
+#include "pa_calibration.h"
+#include "printer_discovery.h"
 
 #include <spdlog/spdlog.h>
 
@@ -737,6 +740,33 @@ void register_server_handlers(std::unordered_map<std::string, MethodHandler>& re
                 {"available", true},
                 {"enabled", fit_opt_in.is_boolean() && fit_opt_in.get<bool>()},
                 {"reason", nullptr}};
+            // pa_gauge heats and moves, so it is off until opted into, and the
+            // plugin only offers it on a printer with a nozzle force sensor.
+            const json gauge_opt_in = self->mock_db_get("helix-screen", "plugin_features.pa_gauge");
+            const bool has_sensor = helix::pacal::can_add_measuring(self->hardware());
+            response["result"]["features"]["pa_gauge"] = {
+                {"version", 1},
+                {"available", has_sensor},
+                {"enabled", has_sensor && gauge_opt_in.is_boolean() && gauge_opt_in.get<bool>()},
+                {"reason", has_sensor ? json(nullptr) : json("no_force_sensor")}};
+            // lane_pa changes the K a print runs with, so it is off until opted into.
+            const json lane_opt_in = self->mock_db_get("helix-screen", "plugin_features.lane_pa");
+            response["result"]["features"]["lane_pa"] = {
+                {"version", 1},
+                {"available", true},
+                {"enabled", lane_opt_in.is_boolean() && lane_opt_in.get<bool>()},
+                {"reason", nullptr}};
+            response["result"]["features"]["klipper_companions"] = {
+                {"version", 1}, {"available", true}, {"enabled", true}, {"reason", nullptr}};
+            // A companion's include repair edited Klipper's SAVE_CONFIG block.
+            if (const char* repaired = std::getenv("HELIX_MOCK_COMPANION_RESTART");
+                repaired != nullptr && repaired[0] == '1') {
+                response["result"]["features"]["klipper_companions"]["companions"] = {
+                    {"helix_pa_gauge",
+                     {{"installed", true},
+                      {"restart_required", true},
+                      {"message", "mock: merged the SAVE_CONFIG block"}}}};
+            }
             // The rest of what the plugin ships, each on and running.
             for (const char* name :
                  {"file_analysis", "storage", "signal_macro_migration", "companion_status"}) {
@@ -756,7 +786,8 @@ void register_server_handlers(std::unordered_map<std::string, MethodHandler>& re
     };
 
     // server.helix.analysis - the plugin's file analysis record. A file a test
-    // gave a reply to (set_mock_file_analysis) answers it; any other file is
+    // gave a reply to (set_mock_file_analysis) answers it, then a record the real
+    // plugin wrote to HELIX_MOCK_FILE_ANALYSIS/<filename>.json; any other file is
     // pending, as one the plugin has not reached yet.
     registry["server.helix.analysis"] =
         [](MoonrakerClientMock* self, const json& params,
@@ -764,6 +795,16 @@ void register_server_handlers(std::unordered_map<std::string, MethodHandler>& re
            helix::SharedCallback<void(const MoonrakerError&)> /*error_cb*/) -> bool {
         const std::string filename = helix::json_util::safe_string(params, "filename");
         json result = self->impl().mock_file_analysis(filename);
+        if (const char* dir = std::getenv("HELIX_MOCK_FILE_ANALYSIS");
+            result.is_null() && dir != nullptr) {
+            const auto text =
+                helix::text_io::read_file(std::string(dir) + "/" + filename + ".json");
+            json record = json::parse(text.value_or(""), nullptr, false);
+            if (record.is_object()) {
+                result = {
+                    {"filename", filename}, {"status", "ready"}, {"analysis", std::move(record)}};
+            }
+        }
         if (result.is_null()) {
             result = {{"filename", filename}, {"status", "pending"}};
         }
@@ -1077,6 +1118,11 @@ void register_server_handlers(std::unordered_map<std::string, MethodHandler>& re
         const char* version_env = std::getenv("HELIX_MOCK_MOONRAKER_VERSION");
         const std::string moonraker_version = version_env != nullptr ? version_env : "v0.9.3-mock";
 
+        json warnings = json::array();
+        if (const char* warning_env = std::getenv("HELIX_MOCK_MOONRAKER_WARNING")) {
+            warnings.push_back(warning_env);
+        }
+
         json response = {
             {"jsonrpc", "2.0"},
             {"result",
@@ -1092,7 +1138,7 @@ void register_server_handlers(std::unordered_map<std::string, MethodHandler>& re
               {"components", mock_server_components(self->impl().is_mock_spoolman_enabled())},
               {"failed_components", json::array()},
               {"registered_directories", json::array({"gcodes", "config", "logs"})},
-              {"warnings", json::array()},
+              {"warnings", warnings},
               {"websocket_count", 1}}}};
         for (const auto& [key, value] : self->impl().mock_server_info_extra().items()) {
             response["result"][key] = value;

@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/**
- * @file test_sound_music_backends.cpp
- * @brief Music plays only on backends that can carry it
- */
 
 #ifdef HELIX_HAS_TRACKER
 
@@ -21,7 +17,7 @@ using namespace helix;
 
 namespace {
 
-constexpr const char* kSong = "assets/sounds/crocketts_theme.mod";
+constexpr const char* kSong = "assets/sounds/midnight_toolpath.mod";
 
 /// A silent stand-in with a chosen voice count: 1 is a buzzer (PWM, M300),
 /// 4 is the AD5X's chord engine.
@@ -61,20 +57,32 @@ class MusicBackendFixture : public LVGLTestFixture {
 
 } // namespace
 
-TEST_CASE_METHOD(MusicBackendFixture, "a single-voice buzzer refuses music", "[sound][tracker]") {
-    install(1);
+TEST_CASE_METHOD(MusicBackendFixture, "music plays only on a multi-voice backend",
+                 "[sound][tracker]") {
     auto& sm = SoundManager::instance();
-    CHECK_FALSE(sm.can_play_music());
-    sm.play_file(kSong);
-    CHECK_FALSE(sm.is_tracker_playing());
+    for (const int voices : {1, 4}) {
+        CAPTURE(voices);
+        sm.shutdown();
+        install(voices);
+        CHECK(sm.can_play_music() == (voices > 1));
+        sm.play_file(kSong);
+        CHECK(sm.is_tracker_playing() == (voices > 1)); // the song loads: 1 voice is gated
+    }
 }
 
-TEST_CASE_METHOD(MusicBackendFixture, "a multi-voice backend plays music", "[sound][tracker]") {
-    install(4);
+TEST_CASE_METHOD(MusicBackendFixture, "a preview ignores the UI Sounds switch only", "[sound]") {
+    install(1);
     auto& sm = SoundManager::instance();
-    CHECK(sm.can_play_music());
-    sm.play_file(kSong);
-    CHECK(sm.is_tracker_playing()); // the song loads: the buzzer case's refusal was the gate
+    REQUIRE(sm.set_theme("default"));
+    CHECK_FALSE(sm.set_theme("no_such_theme"));
+    CHECK(sm.get_current_theme() == "default");
+
+    auto& audio = AudioSettingsManager::instance();
+    audio.set_ui_sounds_enabled(false);
+    CHECK(sm.audition("button_tap") != 0);
+    audio.set_sounds_enabled(false);
+    CHECK(sm.audition("button_tap") == 0);
+    audio.set_ui_sounds_enabled(true);
 }
 
 #endif // HELIX_HAS_TRACKER

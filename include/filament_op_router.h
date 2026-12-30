@@ -17,7 +17,7 @@
 #pragma once
 
 #include "macro_param_cache.h"
-#include "macro_param_modal.h"
+#include "macro_param_overlay.h"
 
 #include <functional>
 #include <map>
@@ -32,9 +32,9 @@ namespace helix::ui {
 
 /// Whether a tier-2 dispatch may interrupt the user to collect parameters.
 enum class ParamPolicy {
-    /// Raise MacroParamModal when the macro takes (or may take) parameters.
+    /// Raise MacroParamOverlay when the macro takes (or may take) parameters.
     Prompt,
-    /// Run with no parameters and never raise a modal. Required for any surface
+    /// Never raise a modal, and send only the tool and the saved defaults. Required for any surface
     /// that already owns a dialog — a second modal would stack on top of a live
     /// one whose observers keep firing underneath it.
     Suppress,
@@ -47,7 +47,7 @@ enum class ParamPolicy {
 /**
  * @brief How a parameter prompt is raised.
  *
- * The default raises helix::get_macro_param_modal() on lv_screen_active(). It is
+ * The default raises helix::get_macro_param_overlay() on lv_screen_active(). It is
  * an injection point so the prompt branch is reachable in a test binary with no
  * screen, and so a future surface can present parameters its own way without
  * forking dispatch_filament_macro().
@@ -64,7 +64,7 @@ void set_filament_param_prompter(ParamPrompter prompter);
  * @brief Tier 2: dispatch the user's configured macro.
  *
  * Resolves @p macro_name against MacroParamCache. Under ParamPolicy::Suppress
- * @p run always fires immediately with an empty MacroParamResult. Under
+ * @p run always fires immediately, with the saved defaults and the tool only. Under
  * ParamPolicy::Prompt:
  *   - a macro with no parameters runs immediately with an empty result;
  *   - a KNOWN_PARAMS macro whose every parameter @p known_values names runs
@@ -73,21 +73,33 @@ void set_filament_param_prompter(ParamPrompter prompter);
  *     typed in, and @p run fires only if the user confirms. An UNKNOWN macro
  *     always prompts, with nothing typed in.
  *
+ * @param tool_index The ToolState tool this op is for, -1 when not known. A macro that
+ *        takes a tool (helix::selects_tool()) is sent its number under every policy.
  * @param known_values Values the surface already knows, keyed by parameter name.
  *        Names the macro does not read are never sent.
  *
- * @warning When a prompt is raised, @p run outlives this call and is retained
- *          by the shared modal past dismissal. Callers that are not immortal
- *          must capture an AsyncLifetimeGuard token in @p run, not a bare
- *          `this`.
+ * @warning When a prompt is raised, @p run outlives this call: the param panel
+ *          covers the asking surface, and Run answers it later. Callers that are
+ *          not immortal must capture an AsyncLifetimeGuard token in @p run, not a
+ *          bare `this`; a screen-scoped token expires when the panel covers its
+ *          screen, so the token is the object-scoped one.
+ *
+ * @param on_refused Runs, after a toast, instead of @p run when the macro picks a tool,
+ *        @p tool_index names none and no prompt may be raised: left out, the macro would
+ *        act on the first tool. Under ParamPolicy::Prompt the dialog asks for the number.
  *
  * @return true if a prompt was raised (@p run fires later, or never). false if
  *         @p run already ran synchronously, before this call returned: with no
  *         parameters, or with @p known_values filling every parameter.
  */
-bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy,
+bool dispatch_filament_macro(const std::string& macro_name, ParamPolicy policy, int tool_index,
                              helix::MacroExecuteCallback run,
-                             const std::map<std::string, std::string>& known_values = {});
+                             const std::map<std::string, std::string>& known_values = {},
+                             const std::function<void()>& on_refused = {});
+
+/// Whether dispatch_filament_macro() would refuse @p macro_name for want of a tool, with
+/// its toast raised if so. Asked before heating for an op that would then not run.
+bool refuse_macro_without_tool(const std::string& macro_name, ParamPolicy policy, int tool_index);
 
 /// The filament macro a nozzle-temperature prefill is for. Each reads the
 /// temperature under its own parameter names.

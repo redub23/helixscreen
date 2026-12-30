@@ -62,6 +62,7 @@ Klipper SHAPER_CALIBRATE
 | `include/ui_panel_input_shaper.h` | Input shaper panel (overlay) |
 | `src/ui/calibration/ui_panel_input_shaper.cpp` | Panel implementation |
 | `ui_xml/input_shaper_panel.xml` | XML layout with subject bindings |
+| `ui_xml/components/shaper_result_card.xml` | One axis's result card (chart, chips, table) |
 | `include/ui_shaper_sweep_chart.h`, `src/ui/calibration/ui_shaper_sweep_chart.cpp` | `ShaperSweepChart`: the live chart in the panel's MEASURING view |
 | `include/live_sweep_preview.h`, `include/sweep_response_estimator.h` | The stream-to-points pipeline behind every live sweep chart (`BELT_TENSION.md` § Live preview) |
 | `include/ui_panel_calibration_pid.h` | PID calibration panel |
@@ -73,13 +74,11 @@ Klipper SHAPER_CALIBRATE
 
 | File | Coverage |
 |------|----------|
-| `tests/unit/test_shaper_csv_parser.cpp` | CSV parsing: realistic data, axis selection, edge cases |
-| `tests/unit/test_shaper_response.cpp` | Transfer math: pinned against a K1C firmware CSV column, residual guards |
+| `tests/unit/test_shaper_data.cpp` | CSV parsing: realistic data, axis selection, edge cases. Transfer math: pinned against a K1C firmware CSV column, residual guards |
 | `tests/unit/test_frequency_response_chart.cpp` | Chart widget: lifecycle, series, data, downsampling, platform tiers |
 | `tests/unit/test_input_shaper_calibrator.cpp` | Calibrator: state machine, callbacks, validation, error handling |
 | `tests/unit/test_input_shaper_panel_integration.cpp` | Panel integration tests |
-| `tests/unit/test_input_shaper_panel_progress_display.cpp` | Progress display across phases: determinate bar while sweeping, spinner + elapsed-seconds label while analyzing, bar restored on complete |
-| `tests/unit/test_input_shaper_chart.cpp` | Chart-specific integration tests |
+| `tests/unit/test_input_shaper_panel_display.cpp` | Progress display across phases: determinate bar while sweeping, spinner + elapsed-seconds label while analyzing, bar restored on complete |
 | `tests/unit/test_moonraker_api_input_shaper.cpp` | Moonraker API shaper endpoints |
 | `tests/unit/test_pid_calibrate_collector.cpp` | PID calibration data collection |
 
@@ -282,7 +281,7 @@ Per chip (11 per axis matching `kMaxShapers`; only chips backed by a CSV curve a
 ### Event Flow
 
 ```
-User taps chip -> input_shaper_chip_x_2_cb (XML event callback)
+User taps chip -> input_shaper_chip_x_cb, user_data "2" (XML event callback)
   -> InputShaperPanel::handle_chip_x_clicked(2)
     -> select_shaper_overlay('X', 2)   (re-click of the selection returns early - kept)
       -> hide previous chip's series + clear its active subject
@@ -334,7 +333,7 @@ Per axis, when a before-value exists and the result is valid:
 
 Some klippy forks (Creality's K1C build) overwrite the staged X result with the Y-axis values at the end of a Y-axis run and announce it with a console line starting `copy_TestAxis_y_to_x Recommended shaper_type_x = ...`. The collector's marker matcher runs BEFORE the recommendation parser - the marker embeds a real `Recommended shaper_type_x` wording that would otherwise clobber the Y run's own recommendation - and sets `InputShaperResult::x_overwritten_by_firmware` on the Y result. The panel carries that onto the X results card (`fw_overwrite_warn_x`, gated on `is_x_fw_overwrite_warn`) with a warning row: the measured X recommendation shown on screen was discarded by the firmware and the saved config holds Y's values for both axes. A Y-only run has no X card to carry it, so the same warning also renders on the Y card (`fw_overwrite_warn_y`, gated `is_x_fw_overwrite_warn eq 1 and is_results_has_x eq 0`).
 
-The transfer math lives in `src/calibration/shaper_response.cpp` and reproduces the klippy shaper tap definitions plus the damping-aware `_estimate_shaper()` (pessimized over Klipper's `kTestDampingRatios`), which is what the firmware writes into a calibration CSV's fitted columns. `tests/unit/test_shaper_response.cpp` pins it against a real K1C CSV column so the port cannot silently drift from firmware output.
+The transfer math lives in `src/calibration/shaper_response.cpp` and reproduces the klippy shaper tap definitions plus the damping-aware `_estimate_shaper()` (pessimized over Klipper's `kTestDampingRatios`), which is what the firmware writes into a calibration CSV's fitted columns. `tests/unit/test_shaper_data.cpp` pins it against a real K1C CSV column so the port cannot silently drift from firmware output.
 
 ---
 
@@ -437,7 +436,7 @@ One layer means one answer for every caller: `Applied`, `SavedForNextRestart` ("
 
 ### Where the save writes
 
-`KlipperConfigEditor` (`src/klipper/klipper_config_editor.cpp`) serves this save, PID/MPC migration (`ui_panel_calibration_pid.cpp`) and the probe overlay's config rows (`safe_edit_value()`). `config_edit_route()` picks one of two writers from `plugin_feature("config_edit", 1)`:
+`KlipperConfigEditor` (`src/klipper/klipper_config_editor.cpp`) serves this save, PID/MPC migration (`ui_panel_calibration_pid.cpp`) and the probe overlay's config rows. `config_edit_route()` picks one of two writers from `plugin_feature("config_edit", 1)`:
 
 - **Plugin ready:** `plugin_multi_edit()` reads the section with `server.helix.config`, `plan_plugin_config_edits()` turns the edit list into `server.helix.config_edit` edits that each carry the option's current value as `expect`, and the plugin writes them atomically into the file and line that define each option, after a backup under `.helix_backups/`. A revert copies the backups it returned back over their files.
 - **Otherwise, and when the plugin path hands back:** the file API. `load_config_files()` downloads the include chain, `resolve_includes()` maps each section to the file of its last definition in Klipper's read order (an include is read where its line stands, so a section an include redefines belongs to the include), `config_edit_target_file()` picks the file, `apply_edits()` edits it in memory, `backup_file()` copies it to `config_backup_path()` (`.helix_backups/<file>.helix_backup`), and the upload replaces it. `restore_backups()` / `cleanup_backups()` find backups by `config_backup_original()`.
@@ -609,12 +608,12 @@ Set `INPUT_SHAPER_AUTO_START=1` to auto-start X axis calibration when the panel 
 
 ### Adding a New Shaper Type
 
-The CSV parser auto-discovers shaper columns from the header, and the chip toggles and comparison table rows are pre-built for up to 11 shapers (`kMaxShapers` in `ui_panel_input_shaper.h`) - stock Klipper's five plus Kalico's six smooth shapers fit with no code changes. To support more than 11, increase `kMaxShapers` and add the corresponding chip XML elements and callback registrations. The exception is client-side re-scoring: a genuinely new shaper type still needs a new taps function in `shaper_response.h` (see "Adding Support for New Shaper Types" above), or its verdict row and live-before overlays stay hidden.
+The CSV parser auto-discovers shaper columns from the header, and the chip toggles and comparison table rows are pre-built for up to 11 shapers (`kMaxShapers` in `ui_panel_input_shaper.h`) - stock Klipper's five plus Kalico's six smooth shapers fit with no code changes. To support more than 11, increase `kMaxShapers` and the two `<repeat count="11">` in `components/shaper_result_card.xml`. The exception is client-side re-scoring: a genuinely new shaper type still needs a new taps function in `shaper_response.h` (see "Adding Support for New Shaper Types" above), or its verdict row and live-before overlays stay hidden.
 
 ### Adding a New Calibration Metric
 
 1. Add the field to `ShaperOption` in `calibration_types.h`
-2. Add a column to the comparison table XML in `input_shaper_panel.xml`
+2. Add a column to the comparison table XML in `components/shaper_result_card.xml`
 3. Add a subject binding for the new column in `InputShaperPanel::init_subjects()`
 4. Populate the value in `InputShaperPanel::populate_axis_result()`
 
@@ -655,4 +654,4 @@ Test tags:
 - `[input_shaper]` -- Combined input shaper tests
 - `[platform]` -- Platform tier detection and adaptation
 - `[downsampling]` -- Data downsampling behavior
-- Live sweep chart: `tests/unit/test_shaper_sweep_chart.cpp`, `test_live_sweep_preview.cpp`, `test_sweep_response_estimator.cpp`, `test_mock_accel_batch_source.cpp`
+- Live sweep chart: `tests/unit/test_shaper_data.cpp`, `test_live_sweep_preview.cpp`, `test_sweep_response_estimator.cpp`

@@ -632,12 +632,22 @@ void WizardWifiStep::join_without_password(const std::string& ssid, bool saved) 
                     helix::ui::wifi::wifi_saved_join_retry_message(result).c_str());
                 return;
             }
+            // A failure can come with no reason to put after the colon.
+            const std::string bare =
+                error.empty()
+                    ? helix::connect_failure_message(result, error, lv_tr("Connection failed"))
+                    : std::string();
             char msg[128];
             snprintf(msg, sizeof(msg), lv_tr("Failed to connect: %s"), error.c_str());
-            update_wifi_status(msg);
+            update_wifi_status(bare.empty() ? msg : bare.c_str());
             update_wifi_ip(""); // Clear IP on failure
             // Stalled WiFi control already has the manager's warning.
-            if (result != WiFiResult::UNRESPONSIVE) {
+            if (result == WiFiResult::UNRESPONSIVE) {
+                return;
+            }
+            if (!bare.empty()) {
+                NOTIFY_ERROR("{}", bare);
+            } else {
                 NOTIFY_ERROR(lv_tr("Failed to connect to '{}': {}"),
                              helix::redact::ssid(current_ssid_), error);
             }
@@ -656,7 +666,7 @@ void WizardWifiStep::handle_add_hidden_clicked() {
         return;
     }
     auto token = lifetime_.token();
-    helix::ui::show_hidden_network_modal(
+    helix::ui::show_hidden_network_overlay(
         wifi_manager_, [this, token](helix::ui::HiddenJoin event, const std::string& ssid) {
             token.defer([this, event, ssid]() { on_hidden_join_event(event, ssid); });
         });
@@ -735,39 +745,53 @@ void WizardWifiStep::handle_modal_connect_clicked() {
 
     if (wifi_manager_) {
         auto token = lifetime_.token();
-        wifi_manager_->connect(current_ssid_, password,
-                               [this, token](bool success, const std::string& error, WiFiResult) {
-                                   // No bg-thread token.expired() — token.defer() gates atomically
-                                   // on the main thread (L081).
-                                   token.defer([this, success, error]() {
-                                       lv_subject_set_int(&wifi_connecting_, 0);
+        wifi_manager_->connect(
+            current_ssid_, password,
+            [this, token](bool success, const std::string& error, WiFiResult result) {
+                // No bg-thread token.expired() — token.defer() gates atomically
+                // on the main thread (L081).
+                token.defer([this, success, error, result]() {
+                    lv_subject_set_int(&wifi_connecting_, 0);
 
-                                       // The user can dismiss the modal while the join is still in
-                                       // flight. A null parent makes lv_obj_find_by_name() search
-                                       // the whole active screen, so the pointer is the gate.
-                                       if (password_modal_) {
-                                           lv_obj_t* connect_btn = lv_obj_find_by_name(
-                                               password_modal_, "modal_connect_btn");
-                                           if (connect_btn) {
-                                               lv_obj_remove_state(connect_btn, LV_STATE_DISABLED);
-                                           }
-                                       }
+                    // The user can dismiss the modal while the join is still in
+                    // flight. A null parent makes lv_obj_find_by_name() search
+                    // the whole active screen, so the pointer is the gate.
+                    if (password_modal_) {
+                        lv_obj_t* connect_btn =
+                            lv_obj_find_by_name(password_modal_, "modal_connect_btn");
+                        if (connect_btn) {
+                            lv_obj_remove_state(connect_btn, LV_STATE_DISABLED);
+                        }
+                    }
 
-                                       if (success) {
-                                           hide_password_modal();
-                                           announce_connected();
-                                       } else {
-                                           char error_msg[256];
-                                           snprintf(error_msg, sizeof(error_msg),
-                                                    lv_tr("Connection failed: %s"), error.c_str());
-                                           show_password_status(error_msg);
+                    if (success) {
+                        hide_password_modal();
+                        announce_connected();
+                    } else {
+                        const std::string bare =
+                            error.empty() ? helix::connect_failure_message(
+                                                result, error, lv_tr("Connection failed"))
+                                          : std::string();
+                        char error_msg[256];
+                        snprintf(error_msg, sizeof(error_msg), lv_tr("Connection failed: %s"),
+                                 error.c_str());
+                        show_password_status(helix::ui::wifi::wifi_with_join_hint(
+                                                 bare.empty() ? std::string(error_msg) : bare,
+                                                 helix::ui::wifi::wifi_join_failure_hint(
+                                                     result, cached_networks_, current_ssid_,
+                                                     wifi_manager_->radio_known_24ghz_only()))
+                                                 .c_str());
 
-                                           update_wifi_status(lv_tr("Connection failed"));
-                                           NOTIFY_ERROR(lv_tr("Failed to connect to '{}': {}"),
-                                                        helix::redact::ssid(current_ssid_), error);
-                                       }
-                                   });
-                               });
+                        update_wifi_status(lv_tr("Connection failed"));
+                        if (!bare.empty()) {
+                            NOTIFY_ERROR("{}", bare);
+                        } else {
+                            NOTIFY_ERROR(lv_tr("Failed to connect to '{}': {}"),
+                                         helix::redact::ssid(current_ssid_), error);
+                        }
+                    }
+                });
+            });
     } else {
         LOG_ERROR_INTERNAL("WiFi manager not initialized");
         NOTIFY_ERROR(lv_tr("WiFi unavailable"));
@@ -1065,7 +1089,7 @@ void WizardWifiStep::apply_wifi_backend_state() {
         // socket). In that case the printer is genuinely online, so show a
         // "system-managed" connected state instead of painting a hard failure
         // (helixscreen#1059).
-        helix::ui::wifi::OsWifiLink os_link = helix::ui::wifi::probe_os_wifi_link();
+        helix::ui::wifi::OsWifiLink os_link = helix::ui::wifi::current_os_wifi_link();
         if (os_link.has_link) {
             spdlog::info("[{}] Managed WiFi backend down but OS link is up on '{}' "
                          "(system-managed)",

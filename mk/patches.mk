@@ -19,7 +19,6 @@ LVGL_PATCHED_FILES := \
 	src/stdlib/builtin/lv_string_builtin.c \
 	src/stdlib/clib/lv_string_clib.c \
 	src/draw/sw/blend/lv_draw_sw_blend.c \
-	src/draw/sw/blend/lv_draw_sw_blend_private.h \
 	src/draw/sw/blend/lv_draw_sw_blend_to_a8.c \
 	src/draw/sw/blend/lv_draw_sw_blend_to_al88.c \
 	src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c \
@@ -42,8 +41,12 @@ LVGL_PATCHED_FILES := \
 	src/core/lv_refr.c \
 	src/draw/sw/lv_draw_sw_img.c \
 	src/widgets/image/lv_image.c \
+	src/widgets/textarea/lv_textarea.c \
+	src/widgets/textarea/lv_textarea_private.h \
 	src/draw/sw/lv_draw_sw_blur.c \
 	src/core/lv_obj_pos.c \
+	src/core/lv_obj_private.h \
+	include/lvgl/indev/lv_indev.h \
 	src/core/lv_obj_style.c \
 	src/layouts/grid/lv_grid.c \
 	src/draw/lv_draw_buf.c \
@@ -105,7 +108,12 @@ LIBHV_PATCHED_FILES := \
 	base/hlog.c \
 	base/dns_resolv.c \
 	base/dns_resolv.h \
+	base/hv_list.h \
 	cpputil/hthreadpool.h \
+	event/hdns.c \
+	event/hevent.h \
+	event/nio.c \
+	event/nlog.c \
 	evpp/EventLoop.h \
 	evpp/EventLoopThread.h \
 	evpp/TcpClient.h \
@@ -115,7 +123,8 @@ LIBHV_PATCHED_FILES := \
 	http/client/AsyncHttpClient.cpp \
 	http/client/HttpClient.h \
 	http/client/HttpClient.cpp \
-	http/Http1Parser.cpp
+	http/Http1Parser.cpp \
+	ssl/openssl.c
 
 # The patched sources themselves, for use as build prerequisites, so an applied
 # patch invalidates the objects built from it and not only the stamp.
@@ -599,8 +608,8 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_style_invalidate_drawn_only.patch "LVGL style change skips never-drawn widgets"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_display_matrix_rotation_getter.patch "LVGL matrix-rotation getter without matrix transforms"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_libinput_rescan_null_context.patch "LVGL libinput rescan NULL context guard" "Without it a rescan that cannot create a libinput context (no file descriptors or memory left) hands NULL to libinput_path_add_device(), which faults (#2284)."
-	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_draw_sw_asm_custom_include.patch "LVGL SW blend custom ASM include" "Without it LV_DRAW_SW_ASM_CUSTOM never includes LV_DRAW_SW_ASM_CUSTOM_INCLUDE from the blend sources, so the ESP32 S3 blend hooks have no prototypes and the firmware does not compile."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_img_warn_obj_name.patch "LVGL image-warn obj-name patch"
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_defer_layout_until_sized.patch "LVGL textarea and image skip forced layouts before their first size" "Without it every text area and inner-aligned image a screen builds forces a layout of the whole screen (#2374)."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_blur_null_guard.patch "LVGL blur goto_xy NULL guard patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_obj_pos_null_guards.patch "LVGL obj_pos NULL guards patch (blur_walk_cb + layout_update_core)"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_layout_dirty_refr_request_once.patch "LVGL layout-dirty refresh request once per layout pass"
@@ -645,6 +654,7 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_observer_obj_hold.patch "LVGL widget observer hold patch (#2037)" "Without it a sleeping display keeps updating widgets nobody can see."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_subject_string_dedup.patch "LVGL string subject unchanged-text dedup patch" "Without it managed string subjects without a prev_buf notify on identical text."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_indev_active_cleared.patch "LVGL active-indev cleared patch (#2177)" "Without it lv_indev_active() can name a disabled or freed input device outside any read."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_indev_disabled_tap.patch "LVGL disabled-widget tap report patch" "Without it a tap on a locked control says nothing about why it is locked."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-drm-vt-switch.patch "LVGL DRM VT switch patch (#955)" "Without it the DRM backend cannot hand the screen to another VT"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-egl-upload-in-place-rotation.patch "LVGL EGL in-place upload under rotation patch" "Without it a GPU-rotated display uploads the whole frame on every flush."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-opengles-quarter-turn-direction.patch "LVGL OpenGL ES quarter-turn direction patch" "Without it touch on a GPU-rotated display is reversed on both axes."
@@ -671,6 +681,10 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-chunk-size.patch "libhv HTTP chunk size patch" "Without it a chunk size of 2^31 or more turns negative in an int, the body reserve throws std::length_error out of http_parser's C callback, and the request's thread aborts (tests/unit/test_tls_trust.cpp sends one)."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-recv-idle-timeout.patch "libhv sync receive idle timeout patch" "Without it a sync response that stalls after its headers waits out the whole request timeout (an hour for a release download) before failing, and a cancel cannot land while the receive blocks (tests/unit/test_tls_trust.cpp stalls one)."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-http-truncated-body-error.patch "libhv truncated HTTP body patch" "Without it a sync request whose connection closes before the body reaches its Content-Length or final chunk returns the cut-off body as a success (tests/unit/test_moonraker_transfer_range.cpp cuts one)."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-websocket-upgrade-deadline.patch "libhv WebSocket upgrade deadline patch" "Without it a peer that accepts TCP and never answers the upgrade holds the client in CONNECTING forever, with no reconnect (tests/unit/test_moonraker_connect_failure.cpp dials one)."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-openssl3-old-peers.patch "libhv OpenSSL 3 old TLS peers patch" "Without it cameras and proxies with TLS 1.0 or 1.1, SHA-1 or 1024-bit certificates or no secure renegotiation are refused."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-own-list-header.patch "libhv own list header patch" "Without it the build compiles the GPL-2.0-only list header libhv ships, which GPL-3.0-or-later cannot be combined with."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-accept-cloexec.patch "libhv accept close-on-exec patch" "Without it a child the app execs holds every connection a libhv server accepted, so a client's connection stays open after the server closes it."
 	$(Q)if [ -d "$(LIBHV_DIR)/include/hv" ]; then \
 		for h in evpp/EventLoop.h evpp/EventLoopThread.h evpp/TcpClient.h http/client/WebSocketClient.h cpputil/hthreadpool.h http/HttpMessage.h base/hsocket.h http/client/HttpClient.h; do \
 			base=$$(basename $$h); \

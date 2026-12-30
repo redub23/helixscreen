@@ -15,25 +15,26 @@
 #include "active_material_provider.h"
 #include "ams_state.h"
 #include "app_globals.h"
-#include "bed_plate_context.h"
 #include "calibration_catalog.h"
+#include "calibration_history_store.h"
 #include "core/observer_factory.h"
 #include "core/temperature_units.h"
 #include "core/timer_guard.h"
 #include "gcode_response_lines.h"
-#include "klipper_extruder_naming.h"
 #include "max_flow.h"
 #include "nozzle_size.h"
 #include "pa_tower_start.h"
 #include "part_thumbnail.h"
 #include "preset_materials.h"
 #include "print_lifecycle_state.h"
+#include "print_start_watch.h"
 #include "printer_discovery.h"
 #include "printer_motion_state.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
 #include "printer_temperature_state.h"
 #include "system/usage_actions.h"
+#include "tool_state.h"
 #include "z_offset_utils.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -74,21 +75,40 @@ struct RunMaterial {
     std::string name;
     int nozzle = 210;
     int bed = 60;
+    std::string catalog_id; ///< its catalog product, "" for none
 };
 RunMaterial run_material() {
     if (const auto active = helix::get_material_for_tool(-1);
         active && !active->material_name.empty() &&
         active->material_info.nozzle_recommended() > 0) {
         return {active->material_name, active->material_info.nozzle_recommended(),
-                active->material_info.bed_temp > 0 ? active->material_info.bed_temp : 60};
+                active->material_info.bed_temp > 0 ? active->material_info.bed_temp : 60,
+                active->catalog_id};
     }
     RunMaterial m;
     m.name = helix::presets::name(0);
+    if (const auto branded = MaterialSettingsManager::instance().get_preset_filament(0)) {
+        m.catalog_id = branded->filament_id;
+    }
     if (const auto temps = helix::presets::slot_temps(0)) {
         m.nozzle = temps->nozzle;
         m.bed = temps->bed;
     }
     return m;
+}
+
+/// "6 strips, 0.025 mm apart" for @p pass as it will print.
+std::string steps_text(const helix::coach::Pass& pass) {
+    const auto& rel = pass.relative_microns;
+    if (rel.size() < 2) {
+        return {};
+    }
+    // The end strips can sit closer where a limit cuts the pass short.
+    int apart = 0;
+    for (size_t i = 1; i < rel.size(); ++i) {
+        apart = std::max(apart, std::abs(rel[i - 1] - rel[i]));
+    }
+    return fmt::format(fmt::runtime(lv_tr("{} strips, {} mm apart")), rel.size(), step_text(apart));
 }
 
 bool job_holds_machine_now() {
@@ -119,6 +139,7 @@ void FirstLayerCoachOverlay::init_subjects() {
         UI_MANAGED_SUBJECT_STRING(offset_text_, offset_text_buf_, "", "flc_offset_text", subjects_);
         UI_MANAGED_SUBJECT_STRING(material_text_, material_text_buf_, "", "flc_material_text",
                                   subjects_);
+        UI_MANAGED_SUBJECT_STRING(steps_text_, steps_text_buf_, "", "flc_steps_text", subjects_);
         UI_MANAGED_SUBJECT_STRING(time_line_, time_line_buf_, "", "flc_time_line", subjects_);
         UI_MANAGED_SUBJECT_STRING(time_sub_, time_sub_buf_, "", "flc_time_sub", subjects_);
         UI_MANAGED_SUBJECT_INT(can_start_, 0, "flc_can_start", subjects_);
@@ -137,6 +158,8 @@ void FirstLayerCoachOverlay::init_subjects() {
         UI_MANAGED_SUBJECT_INT(coarse_, 0, "flc_coarse", subjects_);
         UI_MANAGED_SUBJECT_INT(held_, 0, "flc_held", subjects_);
         UI_MANAGED_SUBJECT_INT(unconfirmed_, 0, "flc_unconfirmed", subjects_);
+        UI_MANAGED_SUBJECT_INT(can_raise_, 0, "flc_can_raise", subjects_);
+        UI_MANAGED_SUBJECT_INT(can_lower_, 0, "flc_can_lower", subjects_);
 
         UI_MANAGED_SUBJECT_STRING(judge_title_, judge_title_buf_, "", "flc_judge_title", subjects_);
         UI_MANAGED_SUBJECT_STRING(judge_offset_, judge_offset_buf_, "", "flc_judge_offset",
@@ -173,6 +196,8 @@ void FirstLayerCoachOverlay::register_callbacks() {
          [](lv_event_t*) { get_global_first_layer_coach_overlay().back_off(false); }},
         {"on_flc_back_to_start",
          [](lv_event_t*) { get_global_first_layer_coach_overlay().back_off(true); }},
+        {"on_flc_nudge",
+         [](lv_event_t* e) { get_global_first_layer_coach_overlay().nudge(user_int(e)); }},
         {"on_flc_end", [](lv_event_t*) { get_global_first_layer_coach_overlay().end_test(); }},
         {"on_flc_judge",
          [](lv_event_t* e) { get_global_first_layer_coach_overlay().judge_step(user_int(e)); }},
@@ -219,6 +244,7 @@ void FirstLayerCoachOverlay::on_deactivating(DeactivateReason reason) {
 void FirstLayerCoachOverlay::cleanup() {
     cancel_confirm_timer();
     decision_awake_.reset();
+    asking_ = false;
     stop_observing();
     save_wait_observer_.reset();
     OverlayBase::cleanup();
@@ -291,22 +317,28 @@ helix::coach::PrintParams FirstLayerCoachOverlay::build_params() const {
     p.nozzle_temp = m.nozzle;
     p.bed_temp = m.bed;
     auto& state = get_printer_state();
+    p.heated_bed = state.get_discovery().has_heater_bed();
     p.heater = state.temperature_state().active_extruder_name();
-    if (p.heater.empty()) {
+    const auto& tools = helix::ToolState::instance();
+    if (p.heater.empty() && !tools.has_multiple_extruders()) {
         p.heater = "extruder";
     }
+    const auto head = tools.head_number_for_nozzle(p.heater);
+    if (head && tools.has_multiple_extruders()) {
+        select_test_print_head(p, *head);
+    }
     p.filament_diameter_mm = state.get_discovery().filament_diameter_mm();
-    p.macros = test_print_macros();
+    add_test_print_commands(p, m.catalog_id);
     if (const auto area = test_print_area()) {
         p.area = *area;
     } else {
         p.area = {};
     }
-    const int tool = helix::tool_number_for_extruder(p.heater).value_or(0);
-    p.nozzle_diameter_mm = static_cast<float>(
-        helix::nozzle_size::head_nozzle(helix::nozzle_size::inputs_from_state(state), tool)
-            .value_or(helix::nozzle_size::kDefaultNozzleMm));
-    p.max_flow_mm3_s = helix::max_flow::limit_for(p.material, std::string(), tool).mm3_s;
+    p.nozzle_diameter_mm =
+        static_cast<float>(helix::nozzle_size::nozzle_on_extruder(state, p.heater)
+                               .value_or(helix::nozzle_size::kDefaultNozzleMm));
+    p.max_flow_mm3_s =
+        helix::max_flow::limit_for(p.material, m.catalog_id, head.value_or(-1)).mm3_s;
     helix::coach::hold_to_flow_limit(p);
     return p;
 }
@@ -336,6 +368,11 @@ void FirstLayerCoachOverlay::refresh_setup() {
                                       helix::units::to_display_temp_whole(p.nozzle_temp),
                                       helix::units::to_display_temp_whole(p.bed_temp))
                               .c_str());
+    std::optional<int> start;
+    if (state.motion_state().z_offset_reported()) {
+        start = helix::zoffset::displayed_z_offset_microns(state);
+    }
+    lv_subject_set_string(&steps_text_, steps_text(pass_to_print(p, start)).c_str());
     const auto layout = helix::coach::fit_strips(p);
     const auto t = helix::calibration::first_layer_coach_estimate(
         layout ? helix::coach::estimate_print_seconds(p, *layout) : 0);
@@ -352,19 +389,36 @@ void FirstLayerCoachOverlay::refresh_setup() {
     lv_subject_set_string(&error_, refusal_text(refusal).c_str());
 }
 
+helix::coach::Pass FirstLayerCoachOverlay::pass_to_print(const helix::coach::PrintParams& p,
+                                                         std::optional<int> start) const {
+    const auto pass =
+        next_pass_.value_or(helix::coach::pass_for(answer_, helix::coach::layer_height_mm(p)));
+    return start ? helix::coach::clamp_pass(pass, *start, current_limits(p)) : pass;
+}
+
 void FirstLayerCoachOverlay::confirm_and_start() {
-    if (stage_ != SETUP && stage_ != RESULT) {
+    if (asking_ || (stage_ != SETUP && stage_ != RESULT)) {
         return;
     }
     if (refuse_empty_toolhead(-1, object_lifetime_.token())) {
         return;
     }
-    confirm_calibration_start(
+    const auto params = build_params();
+    if (const auto reason = test_print_start_refusal(params.macros); !reason.empty()) {
+        fail_start(reason);
+        return;
+    }
+    asking_ = true;
+    confirm_test_print(
         lv_tr("Print the first-layer test?"),
-        lv_tr("Clear the bed. Stay at the printer and watch each strip as it prints: you can back "
-              "off at any moment."),
-        lv_tr("Start"), object_lifetime_.token(),
-        []() { get_global_first_layer_coach_overlay().begin_upload(); });
+        lv_tr("Clear the bed, then stay and watch each strip."), params.macros,
+        object_lifetime_.token(),
+        []() {
+            auto& self = get_global_first_layer_coach_overlay();
+            self.asking_ = false;
+            self.begin_upload();
+        },
+        []() { get_global_first_layer_coach_overlay().asking_ = false; });
 }
 
 void FirstLayerCoachOverlay::fail_start(const std::string& message) {
@@ -379,6 +433,9 @@ void FirstLayerCoachOverlay::fail_start(const std::string& message) {
 }
 
 void FirstLayerCoachOverlay::begin_upload() {
+    if (stage_ != SETUP && stage_ != RESULT) {
+        return;
+    }
     if (!api_) {
         fail_start(lv_tr("No connection to the printer."));
         return;
@@ -397,11 +454,14 @@ void FirstLayerCoachOverlay::begin_upload() {
         return;
     }
     auto params = build_params();
+    if (const auto reason = test_print_head_refusal(params); !reason.empty()) {
+        fail_start(reason);
+        return;
+    }
     run_layer_mm_ = helix::coach::layer_height_mm(params);
     const int start = helix::zoffset::displayed_z_offset_microns(get_printer_state());
     const auto limits = current_limits(params);
-    run_pass_ = helix::coach::clamp_pass(
-        next_pass_.value_or(helix::coach::pass_for(answer_, run_layer_mm_)), start, limits);
+    run_pass_ = pass_to_print(params, start);
     next_pass_.reset();
     if (run_pass_.relative_microns.empty()) {
         fail_start(lv_tr("This printer's Z limits leave no room for the test strips."));
@@ -410,7 +470,7 @@ void FirstLayerCoachOverlay::begin_upload() {
     params.strips = static_cast<int>(run_pass_.relative_microns.size());
     params.restore_offset_microns = start;
     const auto layout = helix::coach::fit_strips(params);
-    if (!layout || !session_.start(run_pass_, start, limits)) {
+    if (!layout || !session_.start(run_pass_, start, limits, run_layer_mm_)) {
         fail_start(refusal_text(Refusal::NoRoom));
         return;
     }
@@ -459,10 +519,14 @@ void FirstLayerCoachOverlay::upload_test_file(const std::string& gcode, int star
 void FirstLayerCoachOverlay::start_uploaded_print() {
     helix::usage::count(helix::usage::Action::CoachRunStarted);
     auto on_failed = [this](const std::string& message) {
+        if (stage_ != STARTING) {
+            return; // the other report of one failed start
+        }
         stop_observing();
         session_.abandon();
         delete_test_file();
-        fail_start(message);
+        fail_start(message.empty() ? std::string(lv_tr("The printer did not start the print."))
+                                   : message);
     };
     const std::string file = helix::coach::upload_filename();
     // The ordinary start path, so a toolchanger's extruder map and the pre-start
@@ -470,6 +534,8 @@ void FirstLayerCoachOverlay::start_uploaded_print() {
     auto* select_panel = get_print_select_panel(get_printer_state(), api_);
     if (auto* controller = select_panel ? select_panel->get_print_start_controller() : nullptr) {
         auto tok = object_lifetime_.token();
+        start_observer_ = helix::ui::watch_print_start(get_printer_state(), this,
+                                                       [on_failed]() { on_failed({}); });
         controller->initiate_reprint_with_routing(
             file, std::set<int>{0}, std::map<int, int>{{0, 0}}, []() {},
             [tok, on_failed]() {
@@ -536,6 +602,7 @@ void FirstLayerCoachOverlay::stop_observing() {
     if (subjects_initialized_) {
         lv_subject_set_int(&unconfirmed_, 0);
     }
+    start_observer_.reset();
     print_state_observer_.reset();
     offset_observer_.reset();
     if (api_ && !gcode_handler_.empty()) {
@@ -604,6 +671,7 @@ void FirstLayerCoachOverlay::on_offset_reported(int microns) {
     reported_microns_ = microns;
     session_.on_offset_reported(microns);
     refresh_running();
+    refresh_map();
 }
 
 void FirstLayerCoachOverlay::check_confirmation(uint32_t now_ms) {
@@ -665,6 +733,17 @@ void FirstLayerCoachOverlay::back_off(bool to_start) {
     }
 }
 
+void FirstLayerCoachOverlay::nudge(int direction) {
+    if (stage_ != RUNNING || direction == 0) {
+        return;
+    }
+    if (session_.nudge(direction > 0 ? helix::coach::kNudgeMicrons
+                                     : -helix::coach::kNudgeMicrons)) {
+        refresh_running();
+        refresh_map();
+    }
+}
+
 void FirstLayerCoachOverlay::end_test() {
     if (stage_ != RUNNING && stage_ != STARTING) {
         return;
@@ -709,7 +788,7 @@ void FirstLayerCoachOverlay::on_left() {
     case RUNNING:
         // The back-off controls leave the screen with it, so the rest of the
         // strips print at the start height.
-        if (session_.back_to_start()) {
+        if (session_.back_to_start(/*leaving=*/true)) {
             ToastManager::instance().show(
                 ToastSeverity::INFO, lv_tr("The rest of the strips print at the start height."));
         }
@@ -755,6 +834,8 @@ void FirstLayerCoachOverlay::refresh_running() {
     }
     lv_subject_set_string(&next_text_, next.c_str());
     lv_subject_set_int(&held_, held ? 1 : 0);
+    lv_subject_set_int(&can_raise_, session_.can_nudge(helix::coach::kNudgeMicrons) ? 1 : 0);
+    lv_subject_set_int(&can_lower_, session_.can_nudge(-helix::coach::kNudgeMicrons) ? 1 : 0);
     lv_subject_set_int(&coarse_, !held && run_pass_.step_microns > helix::coach::kFineStepMicrons);
 }
 
@@ -786,13 +867,18 @@ void FirstLayerCoachOverlay::refresh_map() {
             look = Printed;
         }
         lv_subject_set_int(&strip_state_[i], look);
-        const int shown = s.printed_microns.value_or(s.planned_microns);
+        // Once the descent stopped, a strip still to print will print at what was last set.
+        const bool coming = stage_ == RUNNING && session_.mode() == Session::Mode::Manual &&
+                            !s.backed_off && i >= session_.printing_strip();
+        const int shown =
+            coming ? session_.asked_microns() : s.printed_microns.value_or(s.planned_microns);
         // A held strip says so: two strips at one offset read as the descent
         // stopping, not as a repeat.
         lv_subject_set_string(
             &strip_offset_[i],
-            s.held ? fmt::format(fmt::runtime(lv_tr("Held at {}")), offset_text(shown)).c_str()
-                   : offset_text(shown).c_str());
+            s.held || coming
+                ? fmt::format(fmt::runtime(lv_tr("Held at {}")), offset_text(shown)).c_str()
+                : offset_text(shown).c_str());
     }
 }
 
@@ -852,7 +938,9 @@ void FirstLayerCoachOverlay::refresh_judging() {
         &judge_title_, fmt::format(fmt::runtime(lv_tr("Strip {} of {}")), judged_ + 1, n).c_str());
     lv_subject_set_string(&judge_offset_,
                           offset_text(s.printed_microns.value_or(s.planned_microns)).c_str());
-    const bool lowest = session_.backed_off_strip() && session_.lowest_candidate() == judged_;
+    const auto backed_off = session_.backed_off_strip();
+    const bool lowest =
+        backed_off && judged_ < *backed_off && session_.lowest_candidate() == judged_;
     lv_subject_set_string(&judge_note_, judge_note(s, lowest).c_str());
     lv_subject_set_int(&judge_candidate_, s.candidate ? 1 : 0);
     lv_subject_set_int(&judge_first_, judged_ == 0 ? 1 : 0);
@@ -863,8 +951,7 @@ void FirstLayerCoachOverlay::pick() {
     if (stage_ != JUDGE || !session_.pick_strip(judged_)) {
         return;
     }
-    refinement_ =
-        helix::coach::refine(run_pass_, judged_, run_layer_mm_, session_.refine_floor_microns());
+    refinement_ = session_.refinement();
     show_result();
 }
 
@@ -876,6 +963,10 @@ void FirstLayerCoachOverlay::show_result() {
         return;
     }
     const auto result = session_.result_microns();
+    if (result && api_) {
+        helix::calibration::CalibrationHistory::instance().record(
+            *api_, "first_layer_coach", offset_text(*result), {{"z_offset_microns", *result}});
+    }
     lv_subject_set_string(&result_offset_, result ? offset_text(*result).c_str() : "--");
     lv_subject_set_string(&before_offset_, offset_text(session_.start_microns()).c_str());
     lv_subject_set_string(&result_note_,

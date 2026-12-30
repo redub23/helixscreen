@@ -803,7 +803,7 @@ print_platform_banner() {
     fi
 
     if [ "$platform" != "pi" ] && [ "$platform" != "pi32" ]; then
-        log_info "Detected platform: ${BOLD}${platform}${NC}"
+        log_info "Detected platform: ${BOLD}$(platform_label "$platform")${NC}"
         return 0
     fi
 
@@ -1211,6 +1211,7 @@ main() {
     detect_competing_uis
     detect_moonraker_integration "$platform"
     detect_kiauh
+    ask_k1_creality_backend
 
     confirm_point "$platform" "$version"
     apply_install

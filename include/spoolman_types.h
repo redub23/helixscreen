@@ -121,16 +121,20 @@ struct FilamentInfo {
  * @brief Filament spool information from Spoolman, or from the printer's own spool registry
  */
 struct SpoolInfo {
-    int id = 0;           ///< The spool's id in its tracker; link() says which
-    int filament_id = 0;  ///< Spoolman filament definition ID (for filament-level edits)
-    int vendor_id = 0;    ///< Spoolman vendor ID (for vendor updates)
-    std::string vendor;   ///< Filament vendor (e.g., "Hatchbox", "Prusament")
-    std::string material; ///< Material type (e.g., "PLA", "PETG", "ABS", "TPU")
+    int id = 0;            ///< The spool's id in its tracker; link() says which
+    int filament_id = 0;   ///< Spoolman filament definition ID (for filament-level edits)
+    int vendor_id = 0;     ///< Spoolman vendor ID (for vendor updates)
+    bool archived = false; ///< Spoolman has put the spool away: it is no longer offered
+    std::string vendor;    ///< Filament vendor (e.g., "Hatchbox", "Prusament")
+    std::string material;  ///< Material type (e.g., "PLA", "PETG", "ABS", "TPU")
     /// Spoolman's `filament.name` — the filament's own display name
-    /// ("PLA Matte Charcoal", "Ambrosia Pink"). NOT a colour word: a Spoolman
-    /// spool record has no colour-name field, only `color_hex`. This is the
+    /// ("PLA Matte Charcoal", "Ambrosia Pink"). NOT a color word: Spoolman itself
+    /// has no color-name field, only `color_hex`. This is the
     /// field that maps onto SlotInfo::spool_name, never SlotInfo::color_name.
     std::string filament_name;
+    /// The color's name ("Dark Blue") from an extra field on the spool or its filament
+    /// (spoolman_detail::parse_extra_color_name), empty when there is none.
+    std::string color_name;
     std::string color_hex;         ///< Hex color code (e.g., "#1A1A2E")
     std::string multi_color_hexes; ///< Comma-separated hex codes for multi-color filaments
                                    ///< (e.g., "#D4AF37,#C0C0C0,#B87333" for gold/silver/copper)
@@ -140,18 +144,20 @@ struct SpoolInfo {
     /// with neither an initial nor a filament weight). A real remaining weight is never
     /// negative.
     static constexpr double kRemainingUnknown = -1.0;
-    double remaining_weight_g = 0; ///< Remaining filament weight in grams
-    double remaining_length_m = 0; ///< Remaining filament length in meters
-    double spool_weight_g = 0;     ///< Empty spool weight in grams
-    double initial_weight_g = 0;   ///< Initial filament weight when new
-    double price = 0;              ///< Spool price (user currency)
-    double filament_price = 0;     ///< The filament's price, which Spoolman uses when the
-                                   ///< spool has none of its own
-    std::string lot_nr;            ///< Lot/batch number
-    std::string location;          ///< Physical storage location (max 64 chars)
-    std::string comment;           ///< User notes/comment
-    std::string last_used;         ///< ISO 8601 timestamp of last use (empty = never used)
-    std::string registered;        ///< ISO 8601 creation timestamp from Spoolman
+    double remaining_weight_g = 0;      ///< Remaining filament weight in grams
+    double remaining_length_m = 0;      ///< Remaining filament length in meters
+    double spool_weight_g = 0;          ///< Empty spool weight in grams
+    double initial_weight_g = 0;        ///< Initial filament weight when new
+    double price = 0;                   ///< Spool price (user currency)
+    double filament_price = 0;          ///< The filament's price, which Spoolman uses when the
+                                        ///< spool has none of its own
+    double filament_weight_g = 0;       ///< The filament's net weight per spool, 0 when unset
+    double filament_spool_weight_g = 0; ///< The filament's empty spool weight, 0 when unset
+    std::string lot_nr;                 ///< Lot/batch number
+    std::string location;               ///< Physical storage location (max 64 chars)
+    std::string comment;                ///< User notes/comment
+    std::string last_used;              ///< ISO 8601 timestamp of last use (empty = never used)
+    std::string registered;             ///< ISO 8601 creation timestamp from Spoolman
 
     // Temperature recommendations from filament database
     int nozzle_temp_min = 0;
@@ -231,6 +237,17 @@ struct SpoolInfo {
     [[nodiscard]] std::string display_name() const {
         std::string name = helix::compose_filament_label(vendor, filament_name, material);
         return name.empty() ? "Unknown Spool" : name;
+    }
+
+    /// color_name, else the name of color_hex. Empty when the filament's name already says
+    /// it (for the hex: says any color), or there is no single color to name.
+    [[nodiscard]] std::string color_label() const;
+
+    /// display_name() and color_label(), for telling spools of one filament apart in a
+    /// list.
+    [[nodiscard]] std::string list_name() const {
+        const std::string color = color_label();
+        return color.empty() ? display_name() : display_name() + " " + color;
     }
 
     /// The surface finish the material or filament name announces (silk, ...).

@@ -22,7 +22,7 @@ the ACE units are inventory feeding it. Tracking issue: prestonbrown/helixscreen
 
 Discovery hands a U1 that also reports a plain `ace` object to `AmsType::SNAPMAKER`
 (`src/printer/printer_discovery_parse.cpp#parse_objects`, #1426): no new `AmsType`, because
-this is still a Snapmaker printer with all its pre-print, preferences and resume behaviour.
+this is still a Snapmaker printer with all its pre-print, preferences and resume behavior.
 The variant is chosen in the factory: `AmsBackend::create()` takes the discovered hardware,
 and `multiace::present(hw)` (`filament_detect` plus an object named exactly `ace`) builds
 `AmsBackendMultiAce`, anything else the plain U1 backend. `ace_device` (DnG-Crafts U1-Ace),
@@ -99,7 +99,7 @@ bay with no load running moves the loaded bay with it.
 
 The units are rebuilt when that answer moves
 (`AmsBackendMultiAce::finish_extension_locked`, run after the U1's own sections of a frame).
-The head lane's own colour and material stay the U1's, from `print_task_config`, which
+The head lane's own color and material stay the U1's, from `print_task_config`, which
 multiACE stamps on every load.
 
 ## Status parse
@@ -109,14 +109,14 @@ every field optional, an absent key unchanged, a present one replacing what was 
 Per-head dicts are keyed `"0".."3"`; any other key, or a value of the wrong type, leaves that
 head at its default. `head_source` color is bare hex: `""` unknown, `"000000"` a declared
 black. A bay's raw `[0,0,0]` is black only beside a material. An empty bay states no
-identity at all: an ACE Pro keeps the last spool's material, colour and sku in an empty bay,
+identity at all: an ACE Pro keeps the last spool's material, color and sku in an empty bay,
 and the parser drops them. A routed bay that states no filament of its own (a CFS Nano
-reports a ready bay with no material) shows the type, colour and brand `head_source` recorded
+reports a ready bay with no material) shows the type, color and brand `head_source` recorded
 for the load. Bay status words go through the
 same reader as the ACE backend (`helix::ace::slot_status_from_string`), with `gate_status[s]`
-answering presence when the word is unrecognised (an ACE 2 Pro on stock firmware reports
+answering presence when the word is unrecognized (an ACE 2 Pro on stock firmware reports
 `unknown` for a loaded bay, and its gate says AVAILABLE); the dryer goes through
-`helix::ace::apply_dryer_state` with the ACE Pro's range (`include/ace_slot_parse.h`).
+`helix::ace::read_dryer_state` (`include/ace_slot_parse.h`).
 
 On an ACE-fed head the feed channel's `filament_detected` is the ACE gate (multiACE shadows
 the stock filament_feed.py with its own filament_feed_ace.py), not a spool at the head's port, so the
@@ -133,27 +133,27 @@ feeder and manual heads included: the engine owns the feed state machine for all
 | Load head lane h, head mode | `ACE_LOAD_HEAD HEAD=h` (the engine picks the wired unit and the head's last bay) | `ACE_LOAD_HEAD HEAD=h` (side feeder) |
 | Load head lane h, multi mode | `ACE_LOAD_HEAD HEAD=h ACE=k SLOT=s` from `head_source[h]`; refused when none is recorded, since a bare load takes the globally active unit | `ACE_LOAD_HEAD HEAD=h` |
 | Load bay (k,s) into its empty head h | `ACE_LOAD_HEAD HEAD=h ACE=k SLOT=s`, both always sent | n/a |
-| Same, h holding filament | `ACE_UNLOAD_HEAD HEAD=h` alone; the load follows once a frame shows the head empty | n/a |
+| Same, h holding filament or with a bay still recorded in `head_source[h]` | `ACE_UNLOAD_HEAD HEAD=h` alone; the load follows once a frame shows the head empty | n/a |
 | Load a bay while a print is printing or paused | refused, nothing sent: the engine swaps mid-print as the sliced file asks | |
 | Unload h, or its routed bay | `ACE_UNLOAD_HEAD HEAD=h` | `ACE_UNLOAD_HEAD HEAD=h` (tip-pull) |
 | Select a bay | `T<h>` when it is h's routed bay, refused otherwise | |
 | Batch unload covering every loaded head | `ACE_UNLOAD_ALL_HEADS` | |
 | Batch unload, part of the loaded heads | `ACE_UNLOAD_HEAD` per head, one script | |
+| Batch load | refused when any selected head is ACE-fed | `ACE_LOAD_HEAD` per head, one script, after every head passes the single-load checks |
+| Dry unit k | `ACE_DRY ACE=k TEMP=t DURATION=m`; stop `ACE_STOP_DRYING ACE=k` | |
 
 `ACE_UNLOAD_ALL_HEADS` is sent only when the selection is every loaded head, because the
 engine's own loop (the _unload_all_heads command handler in its ace.py module) walks all
 four heads and unloads every one whose motion sensor sees filament — ACE-fed, feeder and
 manual alike, and it counts a feeder head's tip-pull as a successful unload. Feeder and
 manual heads in the selection are therefore covered by the macro, not skipped by it.
-| Batch load | refused when any selected head is ACE-fed | `ACE_LOAD_HEAD` per head, one script, after every head passes the single-load checks |
-| Dry unit k | `ACE_DRY ACE=k TEMP=t DURATION=m`; stop `ACE_STOP_DRYING ACE=k` | |
 
 `ACE_LOAD_HEAD` answers OK and feeds nothing into a head that already holds filament, and
 returns silently for a bay whose gate is empty. So the backend refuses an empty bay before
 sending anything, and swaps a bay into an occupied head in two steps: the unload goes
 alone, and the load waits (`AmsBackendMultiAce::advance_pending_load`) for a frame showing
 `head_source[h]` null and the head's load latch clear. The unload's OK is not that proof;
-it opens a 15 s window, and a head that has not emptied when it closes drops the load, even
+it (or the end of an unload whose answer was lost) opens a 15 s window, and a head that has not emptied when it closes drops the load, even
 if the frame that finally shows it empty arrives later. So does the
 engine leaving multi/head mode, or a print holding the heads by the time the head empties
 (the shared print-active rule, so a start this screen is preparing counts before the printer
@@ -163,7 +163,7 @@ that actually dispatches (a tool change and a tool park included), drops it at o
 that is refused before sending changes nothing, the pending load included. A head loaded
 with no recorded
 `head_source` refuses a bay swap outright: the engine has no bay to return that strand to. `ACE_SWAP_HEAD` would do both in one
-command, but its behaviour outside a print is unconfirmed. `needs_unload_before_load()` is
+command, but its behavior outside a print is unconfirmed. `needs_unload_before_load()` is
 false for a bay: the screen's swap ladder would send `T<h>`, which loads no bay.
 
 Resume after a failed load is held as on a stock U1 (`FILAMENT_BACKEND_SNAPMAKER_U1.md`,
@@ -183,9 +183,10 @@ unloaded-lane grace and the batch cursor alike. A feeder head still waits for
 `unload_finish`.
 
 The dryer is per unit: unit 0 (the heads) has none, each ACE unit has the ACE Pro's
-(35-55 C, 12 h), refused outside it, with the range check and the stop-and-restart rule
-every dryer backend shares (`helix::classify_dryer_request`,
-`helix::restart_drying`, `include/dryer_request.h`).
+(35-55 C, 12 h); `AmsEngineBackend::start_dryer` refuses a request outside it. A start is refused while filament
+moves; a stop never is. A unit out of reach reports an empty `dryer_status`, and keeps its last
+reading, since its heater may still be on. The ACE cannot change a running cycle, so the overlay
+stops it and starts it again.
 
 ## Errors
 
@@ -238,19 +239,19 @@ records and lets the engine's reading show again — the same clear semantics a
 head with a tag has.
 
 A bay edit also clears on the hardware event, the same rule a head's RFID tag
-runs: every frame's bay identity (uid, else material and colour) goes through
+runs: every frame's bay identity (uid, else material and color) goes through
 the shared `SlotFingerprintTracker`, and a change the insert rule reads as a
 different spool clears the override and lets the engine's table show through.
 A bay entry stating no identity — an empty bay, or an entry the frame omits —
 is no signal: the record waits for evidence, so a bay that empties and refills
-with the same material and colour keeps the edit.
+with the same material and color keeps the edit.
 
-`AmsBackendMultiAce::apply_user_edit` / `clear_slot_override` route by unit: a bay index resolves through
-`multiace::bay_of()` into its own unit's `SlotInfo` and the shared lane record
-(`persist_user_record_locked`); nothing is written to the engine. Its stable
+`AmsBackendMultiAce::plan_edit_locked`, `record_edit_locked` and `after_override_cleared_locked` route by
+unit: an index `multiace::bay_of()` resolves to a bay is stored in its own unit's `SlotInfo` and the
+shared lane record (`persist_user_record_locked`); nothing is written to the engine. Its stable
 command vocabulary (ENGINE_API.md § 3) has no command that sets a bay's label,
 and its slot-overrides file is internal state, not a documented file API. The
-engine's table is therefore filed with the colour, material and brand the lane
+engine's table is therefore filed with the color, material and brand the lane
 record states taken off (`helix::ace::yield_to_record`), so the record, the
 only place the edit lives, stands over it until a different spool clears it. A head index keeps the base's path, which also writes the
 head's firmware record. Temps an engine frame never carries are restated from
@@ -268,7 +269,7 @@ unit count are side-feeder heads; the first head the units feed starts routed an
 `ACE_UNLOAD_HEAD` answer by routing (or clearing) and walking the head's channel_state, an
 unload parking at `preload_finish`; a feeder head loads from its side port (no route) and
 `ACE_UNLOAD_ALL_HEADS` unloads every head whose sensor sees filament, feeder heads
-included. `tests/unit/test_ams_mock_multiace_parity.cpp` pins the frame to the real
+included. `tests/unit/test_ams_lane_bar.cpp` pins the frame to the real
 parser and backend. Full knob table: `docs/devel/MOCK_ENVIRONMENT_VARIABLES.md` under
 `HELIX_MOCK_AMS`.
 

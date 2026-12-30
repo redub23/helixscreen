@@ -3,6 +3,7 @@
 
 #include "ui_panel_motion.h"
 
+#include "ui_button.h"
 #include "ui_callback_helpers.h"
 #include "ui_component_keypad.h"
 #include "ui_error_reporting.h"
@@ -15,6 +16,7 @@
 #include "ui_side_band.h"
 #include "ui_utils.h"
 
+#include "ams_error.h"
 #include "app_globals.h"
 #include "bed_occupancy_state.h"
 #include "bed_plate_context.h"
@@ -23,6 +25,7 @@
 #include "core/observer_factory.h"
 #include "core/static_panel_registry.h"
 #include "format_utils.h"
+#include "helix/ui/text_metrics.h"
 #include "i_moonraker_api.h"
 #include "lvgl.h"
 #include "moonraker_error.h"
@@ -38,6 +41,7 @@
 #include "system/subject_registry.h"
 #include "theme_manager.h"
 #include "tile_grid_fit.h"
+#include "tool_change_request.h"
 #include "toolhead_homing.h"
 #include "ui/ui_widget_helpers.h"
 #include "unit_conversions.h"
@@ -298,11 +302,11 @@ MotionPanel::MotionPanel()
                     },
                     [this](const helix::JogCoalescer::CoalescedMove& move) {
                         // A target is a plate, preset or coordinate move, held to the plate's
-                        // gate; a jog delta only needs the panel's.
+                        // gate; a jog delta to the jog's.
                         if (std::holds_alternative<helix::AxisTarget>(move)) {
                             return helix::plate_moves_allowed(get_printer_state());
                         }
-                        return moves_allowed();
+                        return helix::user_jog_allowed(get_printer_state());
                     }}),
       bed_gesture_(
           {[this](int x, int y) { return bed_target_at(bed_touch_area_, lv_point_t{x, y}); },
@@ -786,6 +790,27 @@ void MotionPanel::stop_hold_repeat() {
 
 // Jog Pad Setup
 
+/// The width a Z key like @p key needs for its longest label in any jog mode, so the pad beside
+/// it keeps one size when the mode changes.
+static int32_t widest_z_key(lv_obj_t* key) {
+    lv_obj_t* label = key ? ui_button_get_label(key) : nullptr;
+    if (!label) {
+        return 0;
+    }
+    const lv_font_t* font = lv_obj_get_style_text_font(label, LV_PART_MAIN);
+    int32_t widest = 0;
+    for (int mode = 0; mode < kJogModeCount; ++mode) {
+        const auto distances = helix::get_jog_mode_distances(static_cast<JogMode>(mode));
+        for (const char* distance : {distances.inner_label, distances.outer_label}) {
+            for (const bool bed_moves : {false, true}) {
+                const std::string text = helix::z_key_label(distance, 1, bed_moves);
+                widest = std::max(widest, helix::ui::text_width(text.c_str(), font));
+            }
+        }
+    }
+    return widest + lv_obj_get_width(key) - lv_obj_get_content_width(key);
+}
+
 void MotionPanel::fit_jog_pad() {
     lv_obj_t* jog_wrapper = lv_obj_get_parent(jog_pad_);
     if (!jog_wrapper)
@@ -807,7 +832,9 @@ void MotionPanel::fit_jog_pad() {
     if (portrait_pad_row) {
         lv_obj_t* z_column = lv_obj_get_child_by_name(pad_row, "z_column");
         if (z_column) {
-            const int32_t z_floor = lv_obj_get_style_min_width(z_column, LV_PART_MAIN);
+            const int32_t z_floor =
+                std::max(lv_obj_get_style_min_width(z_column, LV_PART_MAIN),
+                         widest_z_key(lv_obj_get_child_by_name(z_column, "z_up_large")));
             wrapper_w = lv_obj_get_content_width(pad_row) - z_floor -
                         lv_obj_get_style_pad_column(pad_row, LV_PART_MAIN);
         }
@@ -1066,6 +1093,11 @@ void MotionPanel::register_position_observers() {
         },
         get_printer_state().get_subjects_lifetime());
 
+    jog_blocked_observer_ = observe<int>(
+        get_printer_state().print_state().get_user_jog_blocked_subject(), this,
+        [](MotionPanel* self, int) { self->update_jog_pad_enabled(); },
+        get_printer_state().get_subjects_lifetime());
+
     spdlog::debug("[{}] Position + kinematics + homing observers registered (observer factory)",
                   get_name());
 }
@@ -1082,9 +1114,7 @@ void MotionPanel::update_jog_pad_homed() {
 void MotionPanel::update_jog_pad_enabled() {
     if (!jog_pad_)
         return;
-    bool ready = lv_subject_get_int(
-                     get_printer_state().network_state().get_nav_buttons_enabled_subject()) != 0;
-    ui_jog_pad_set_enabled(jog_pad_, ready);
+    ui_jog_pad_set_enabled(jog_pad_, helix::user_jog_allowed(get_printer_state()));
 }
 
 void MotionPanel::update_z_button_blocked() {
@@ -1358,11 +1388,31 @@ void MotionPanel::warn_axis_limit(helix::Axis axis, float clamp_bound, bool at_m
     }
 }
 
+bool MotionPanel::refuse_user_jog() const {
+    auto& ps = get_printer_state();
+    if (helix::user_jog_allowed(ps)) {
+        return false;
+    }
+    const AmsError refusal = helix::ui::user_jog_refusal(ps);
+    if (refusal.success()) {
+        spdlog::debug("[{}] Move refused: printer not ready", get_name());
+    } else {
+        helix::ui::notify_ams_error(refusal);
+    }
+    return true;
+}
+
 bool MotionPanel::dispatch_jog(const helix::AxisMove& delta) {
+    if (refuse_user_jog()) {
+        return false;
+    }
     return move_sender_.send_delta(get_moonraker_api(), delta, current_z_);
 }
 
 bool MotionPanel::dispatch_target(const helix::AxisTarget& target) {
+    if (refuse_user_jog()) {
+        return false;
+    }
     // A target between a head parked past a limit and that limit is reachable
     // as typed; clamping it to the limit would move further than asked.
     AxisBounds bounds = helix::move_clamp_bounds(get_printer_state());
@@ -1429,12 +1479,8 @@ helix::Axis axis_from_letter(char axis) {
 } // namespace
 
 void MotionPanel::open_axis_keypad(char axis) {
-    // Same gate as the jog controls: while the printer is not connected or
-    // klippy is not ready, a jog would be refused, so the keypad must not
-    // open either.
-    if (lv_subject_get_int(get_printer_state().network_state().get_nav_buttons_enabled_subject()) ==
-        0) {
-        spdlog::debug("[{}] Axis keypad refused: printer not ready", get_name());
+    // Same gate as the jog controls: the value typed would be refused.
+    if (refuse_user_jog()) {
         return;
     }
 

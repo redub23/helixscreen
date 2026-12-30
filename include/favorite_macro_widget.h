@@ -7,7 +7,7 @@
 #include "core/observer_guard.h"
 #include "core/subject.h"
 #include "macro_param_cache.h"
-#include "macro_param_modal.h"
+#include "macro_param_overlay.h"
 #include "src/ui/panel_widgets/tiled_panel_widget.h"
 
 #include <memory>
@@ -15,8 +15,6 @@
 
 namespace helix {
 class IMoonrakerAPI;
-
-class FavoriteMacroConfigModal;
 
 /// Home panel widget for one-tap macro execution.
 /// Uses the multi_instance system: base ID "favorite_macro" with dynamic
@@ -35,7 +33,7 @@ class FavoriteMacroWidget : public TiledPanelWidget {
     bool has_edit_configure() const override {
         return true;
     }
-    bool on_edit_configure() override;
+    OverlayBase* edit_settings_overlay() override;
     /// Event handlers routed from static callbacks
     void handle_clicked();
 
@@ -50,10 +48,8 @@ class FavoriteMacroWidget : public TiledPanelWidget {
     std::string macro_name_;           ///< Assigned macro (e.g., "CLEAN_NOZZLE")
     std::string icon_name_;            ///< Custom icon name, empty = "play" default
     uint32_t icon_color_ = 0;          ///< Custom icon color (RGB), 0 = theme secondary
-    bool require_confirmation_ = true; ///< Gate runs behind the param modal / confirm dialog
+    bool require_confirmation_ = true; ///< Gate runs behind the param panel / confirm dialog
     helix::AsyncLifetimeGuard lifetime_;
-
-    std::unique_ptr<FavoriteMacroConfigModal> config_modal_;
 
     // This instance's name and badge colour, bound by its component. Owned per
     // instance because two macro tiles can sit on the home grid at once.
@@ -71,7 +67,7 @@ class FavoriteMacroWidget : public TiledPanelWidget {
     void save_config();
 
     void fetch_and_execute();
-    void open_config_modal();
+    void open_config_overlay();
 };
 
 } // namespace helix

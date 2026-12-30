@@ -15,6 +15,7 @@
 #include "abort_manager.h"
 #include "app_globals.h"
 #include "calibration_history_store.h"
+#include "config.h"
 #include "core/data_root_resolver.h"
 #include "core/update_queue.h"
 #include "discovery_steps.h"
@@ -34,6 +35,7 @@
 #include "pending_startup_warnings.h"
 #include "post_op_cooldown_manager.h"
 #include "print_history_manager.h"
+#include "print_lifecycle_state.h"
 #include "printer_discovery.h"
 #include "printer_image_manager.h"
 #include "printer_print_state.h"
@@ -41,6 +43,10 @@
 #include "safety_settings_manager.h"
 #include "system/crash_handler.h"
 #include "ui/ui_widget_helpers.h"
+#if !defined(HELIX_PLATFORM_ESP32)
+#include "skew_ring_runner.h"
+#include "toolpath_printer.h"
+#endif
 
 #include <spdlog/spdlog.h>
 
@@ -121,7 +127,7 @@ void wire_discovery(IMoonrakerAPI& api, IMoonrakerClient& client, DiscoveryHooks
             spdlog::info("[Discovery] pass #{}: hardware shape {} (fingerprint=0x{:x})", n,
                          hw_changed ? "changed" : "unchanged", fingerprint);
 
-            // The print_active subject is not yet updated from this discovery's status
+            // The print lifecycle is not yet updated from this discovery's status
             // (dispatch only queues it), so the status itself decides whether a print is
             // running: nothing may send gcode over a live print on a mid-print reconnect.
             DiscoveryContext ctx{
@@ -136,8 +142,7 @@ void wire_discovery(IMoonrakerAPI& api, IMoonrakerClient& client, DiscoveryHooks
                 n,
                 hw_changed,
                 discovery_print_active(
-                    lv_subject_get_int(
-                        get_printer_state().print_state().get_print_active_subject()) != 0,
+                    job_holds_machine(get_printer_state().print_state().get_print_lifecycle()),
                     *status)};
             ctx.status_generation = status_generation;
             run_discovery_steps(discovery_core_steps(), ctx);
@@ -151,12 +156,21 @@ void wire_discovery(IMoonrakerAPI& api, IMoonrakerClient& client, DiscoveryHooks
                 history->on_discovery_complete();
             }
             // The last motor ripple sweep and the calibration history are this
-            // printer's: a switch or a reconnect drops them and reads them back
-            // from Moonraker.
+            // printer's, and read back from Moonraker after every discovery. The
+            // history drops its cache only for another printer: after a restart it
+            // may still hold a result that is not written.
             calibration::ripple::RippleResultCache::instance().clear();
             calibration::ripple::RippleResultCache::instance().load(*a);
-            calibration::CalibrationHistory::instance().clear();
-            calibration::CalibrationHistory::instance().load(*a);
+            calibration::CalibrationHistory::instance().load(
+                *a, Config::get_instance()->get_active_printer_id());
+#if !defined(HELIX_PLATFORM_ESP32)
+            if (auto* accel = helix::ui::get_toolpath_accel_limit()) {
+                accel->load(*a);
+            }
+            if (auto* skew_ring = helix::ui::get_skew_ring_runner()) {
+                skew_ring->load(*a);
+            }
+#endif
             tour::FirstRunTour::instance().on_printer_ready();
             spdlog::info("[Discovery] applied: {} heaters, {} fans, {} sensors, {} initial-status "
                          "keys",

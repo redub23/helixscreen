@@ -8,7 +8,6 @@
 #include "ui_ams_slot.h"
 #include "ui_bypass_spool_widget.h"
 #include "ui_filament_path_canvas.h"
-#include "ui_humidity_drop.h"
 #include "ui_nav_manager.h"
 #include "ui_panel_ams.h"
 #include "ui_panel_ams_overview.h"
@@ -24,13 +23,9 @@
 #include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "display_settings_manager.h"
-#include "scoped_geometry.h"
 #include "src/ui/filament/ui_filament_path_internal.h"
 #include "src/ui/filament/ui_system_path_plan.h"
-#include "theme_manager.h"
 
-#include <array>
-#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -275,13 +270,6 @@ class PagingFixture : public LVGLUITestFixture {
         return lv_subject_get_string(AmsState::instance().get_ams_page_unit_name_subject());
     }
 
-    /// The unit view's env chip; the overview's cards carry chips of the same name.
-    lv_obj_t* view_chip() {
-        lv_obj_t* chip = lv_obj_find_by_name(named("unit_detail_container"), "env_indicator");
-        REQUIRE(chip != nullptr);
-        return chip;
-    }
-
     bool hidden(const char* name) {
         return lv_obj_is_hidden(named(name));
     }
@@ -321,13 +309,6 @@ class PagingFixture : public LVGLUITestFixture {
     bool slot_menu_open() {
         lv_obj_t* backdrop = lv_obj_find_by_name(test_screen(), "context_backdrop");
         return backdrop != nullptr && !lv_obj_is_hidden(backdrop);
-    }
-
-    /// The canvas's hub box.
-    lv_area_t hub_box() {
-        lv_area_t box;
-        REQUIRE(ui_filament_path_canvas_get_hub_box(named("detail_path_canvas"), &box));
-        return box;
     }
 
     bool animations_were_enabled_ = true;

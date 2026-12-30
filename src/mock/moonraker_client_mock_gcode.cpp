@@ -470,6 +470,16 @@ MoonrakerClientMock::Impl::gcode_u1_feeding(const std::string& gcode) {
         } else if (has_token(gcode, "NOODLE_ENABLE=1")) {
             u1_noodle_enable_ = true;
         }
+        if (has_token(gcode, "NOODLE_SENSITIVITY=low")) {
+            u1_noodle_low_ = true;
+        } else if (has_token(gcode, "NOODLE_SENSITIVITY=high")) {
+            u1_noodle_low_ = false;
+        }
+        if (has_token(gcode, "CLEAN_BED_SENSITIVITY=low")) {
+            u1_clean_bed_low_ = true;
+        } else if (has_token(gcode, "CLEAN_BED_SENSITIVITY=high")) {
+            u1_clean_bed_low_ = false;
+        }
         if (has_token(gcode, "MAIN_ENABLE=0")) {
             u1_defect_main_enable_ = false;
         } else if (has_token(gcode, "MAIN_ENABLE=1")) {
@@ -1486,6 +1496,9 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
     if (is_mock_u1_snapswap() && (r = gcode_u1_snapswap(g))) {
         return *r;
     }
+    if (is_mock_m1d() && (r = gcode_m1d(g))) {
+        return *r;
+    }
     if (mock_toolchanger_selected() && !is_mock_reforge_afc() && (r = gcode_toolchanger(g))) {
         return *r;
     }
@@ -1494,6 +1507,15 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
     }
     if ((r = gcode_respond(raw_gcode))) {
         return *r;
+    }
+    if (is_command(g, "ECHO")) {
+        dispatch_gcode_response("// " + raw_gcode);
+        return 0;
+    }
+    // Klipper knows no such command unless helix_macros.cfg defines it.
+    if (is_command(g, "HELIX_DEBUG_BUNDLE")) {
+        dispatch_gcode_response("// Unknown command:\"HELIX_DEBUG_BUNDLE\"");
+        return 0;
     }
     if (printer_type_ == PrinterType::FLASHFORGE_CREATOR5_ZMOD) {
         gcode_pa_adjust(raw_gcode);
@@ -1652,6 +1674,9 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
         }
     } else if (has_token(g, "SET_PRESSURE_ADVANCE")) {
         gcode_set_pressure_advance(g);
+    }
+    if (is_command(g, "SET_EXTRUDER_ROTATION_DISTANCE")) {
+        gcode_set_rotation_distance(g);
     }
     if (is_command(g, "PRINT_PA_TOWER")) {
         if (auto tower = gcode_print_pa_tower(g)) {

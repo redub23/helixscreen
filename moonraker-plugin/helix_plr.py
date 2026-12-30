@@ -6,9 +6,10 @@ Design and protocol: docs/devel/POWER_LOSS_RECOVERY.md, "Inside the plugin".
 
 This module holds the save side (storage-safety verdict, PLR profile and
 switch, the two-slot snapshot store, the save policy) and the offer rules.
-helix_plr_scan.py finds the resume point, helix_plr_render.py renders the
-resume scripts, and HelixPlr at the bottom is the Moonraker-facing component
-helix_print.py creates. Everything above HelixPlr is pure and touches no
+helix_plr_homing.py reads whether G28 X Y leaves Z alone, helix_plr_scan.py
+finds the resume point, helix_plr_render.py renders the resume scripts, and
+HelixPlr at the bottom is the Moonraker-facing component helix_print.py
+creates. Everything above HelixPlr is pure and touches no
 Moonraker object. Python 3.8, stdlib only.
 """
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import struct
 import threading
@@ -27,6 +29,8 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 # helix_print.py loads its siblings into sys.modules in dependency order.
 import helix_gcode_reader
+import helix_printer_cfg
+import helix_plr_homing
 import helix_plr_render
 import helix_plr_scan
 
@@ -232,80 +236,11 @@ def user_enabled(record: Any) -> Optional[bool]:
 
 
 # ============================================================================
-# XY-homing safety
+# Which printers it may act on
 # ============================================================================
 
-
-class HomingCheck(NamedTuple):
-    xy_home_safe: bool
-    # "override_homes_z" | "override_sets_z" | "override_unknown" | "delta_kinematics" | None
-    reason: Optional[str]
-    # A [homing_override] runs for G28 X Y (it may home only unhomed axes).
-    has_override: bool = False
-
-
-# Commands a homing_override may run without making `G28 X Y` unsafe. Anything
-# else (a macro, SET_KINEMATIC_POSITION, a probe) may home or move Z, and the
-# override cannot be read further.
-_OVERRIDE_SAFE_COMMANDS = frozenset((
-    "G0", "G1", "G4", "G90", "G91", "M400", "M204", "M220", "M221", "M114", "M117", "M118",
-    "RESPOND", "SET_VELOCITY_LIMIT", "SET_TMC_CURRENT", "SAVE_GCODE_STATE",
-    "RESTORE_GCODE_STATE",
-))
-
-
-def _override_problem(gcode: str) -> Optional[str]:
-    """Why a homing_override's gcode makes `G28 X Y` unsafe, or None: a G28
-    that homes Z (or a bare G28), or any command not known to be harmless.
-    Template tags ({% ... %}, {{ ... }}) are dropped and the commands
-    around them read, so a one-line `{% if %}_HOME_Z{% endif %}` counts."""
-    import re
-    for line in gcode.splitlines():
-        line = re.sub(r"\{%.*?%\}|\{\{.*?\}\}|\{.*?\}", " ", line.split(";", 1)[0])
-        words = line.upper().split()
-        if not words:
-            continue
-        if words[0] == "G28":
-            axes = [w for w in words[1:] if w[:1] in ("X", "Y", "Z")]
-            if not axes or any(w[:1] == "Z" for w in axes):
-                return "override_homes_z"
-            continue
-        if words[0] not in _OVERRIDE_SAFE_COMMANDS:
-            return "override_unknown"
-    return None
-
-
-def check_xy_homing(configfile_settings: Any, kinematics: str) -> HomingCheck:
-    """Whether `G28 X Y` homes only X and Y.
-
-    A delta cannot home XY alone. A [homing_override] that runs for X or Y
-    and whose gcode homes Z would bring the nozzle down onto the part.
-    """
-    if kinematics in ("delta", "rotary_delta", "deltesian"):
-        return HomingCheck(False, "delta_kinematics")
-    override = None
-    if isinstance(configfile_settings, dict):
-        override = configfile_settings.get("homing_override")
-    if not isinstance(override, dict):
-        return HomingCheck(True, None)
-    axes = override.get("axes", "xyz")
-    if isinstance(axes, list):
-        axes = "".join(str(a) for a in axes)
-    axes = str(axes).lower()
-    if "x" not in axes and "y" not in axes:
-        return HomingCheck(True, None)
-    if override.get("set_position_z") is not None:
-        # Klipper declares Z after the override runs, replacing the frame
-        # prepare declared from the snapshot.
-        return HomingCheck(False, "override_sets_z", True)
-    gcode = override.get("gcode", "")
-    if isinstance(gcode, list):
-        gcode = "\n".join(str(g) for g in gcode)
-    problem = _override_problem(str(gcode))
-    if problem is not None:
-        return HomingCheck(False, problem, True)
-    return HomingCheck(True, None, True)
-
+HomingCheck = helix_plr_homing.HomingCheck
+check_xy_homing = helix_plr_homing.check_xy_homing
 
 # Status fields a firmware's own power-loss recovery publishes; mainline
 # Klipper has none of them.
@@ -360,13 +295,34 @@ def firmware_prompts_recovery(configfile_settings: Any, save_variables: Any = No
 GUARD_UNREAD = "klipper_config_unread"
 
 
+# The longest screw lead trusted to stay where it stopped without power (mm).
+Z_HOLDS_LEAD_MM = 4.0
+
+
+def z_can_tilt(configfile_settings: Dict[str, Any]) -> bool:
+    """Whether separate Z motors could settle unevenly without power. The user
+    jogs down to one point of the part, so an even drop cancels out, but a tilt
+    stays, and leveling again probes over the part.
+
+    rotation_distance is what one turn of the screw or belt pulley travels: a
+    screw's lead, or a belt drive's pulley circumference (24 mm for the
+    smallest common one). gear_ratio only says how the motor turns it, and
+    dividing by it would make a geared belt (40 mm at 80:12) read as a 6 mm
+    screw. A drive that cannot be read counts as able to tilt."""
+    motors = [cfg for name, cfg in configfile_settings.items()
+              if re.match(r"stepper_z\d*$", str(name))]
+    if len(motors) < 2:
+        return False
+    leads = [_num(m.get("rotation_distance")) if isinstance(m, dict) else None for m in motors]
+    return any(lead is None or not 0 < lead <= Z_HOLDS_LEAD_MM for lead in leads)
+
+
 def unlisted_guard(configfile_settings: Any, status: Any, firmware_resume: bool) -> Optional[str]:
     """Why a printer the app's database does not list must not act at its
     default tier, or None.
 
-    - `gantry_drops`: a [quad_gantry_level] gantry hangs on four Z motors.
-      On belts it drops and racks when the power goes, and levelling it
-      again probes over the part.
+    - `gantry_drops`: a [quad_gantry_level] gantry hangs on four Z motors,
+      or z_can_tilt().
     - `firmware_recovery`: the firmware runs its own recovery (one of
       FIRMWARE_RECOVERY_FIELDS or FIRMWARE_RECOVERY_SECTIONS, or a firmware
       the print_state adapter serves).
@@ -383,6 +339,8 @@ def unlisted_guard(configfile_settings: Any, status: Any, firmware_resume: bool)
             fields = status.get(obj)
             if isinstance(fields, dict) and fields.get(field) is not None:
                 return "firmware_recovery"
+    if isinstance(configfile_settings, dict) and z_can_tilt(configfile_settings):
+        return "gantry_drops"
     return None
 
 
@@ -403,10 +361,18 @@ SNAPSHOT_SCHEMA = 1
 # Persist at most this often while file_position moves.
 SAVE_INTERVAL_S = 1.0
 
+# How long an answer about skew correction stands for frames that give none.
+SKEW_KEEP_S = 30.0
+
+# How far from the X and Y endstops to park. A sensorless endstop is the frame:
+# a CoreXY sent to both at once skipped 0.3 to 0.9 mm there (Voron 0.2).
+PARK_MARGIN_MM = 5.0
+
 # Klipper objects a snapshot reads, besides the per-name families below.
 SNAPSHOT_OBJECTS = (
     "print_stats", "virtual_sdcard", "toolhead", "motion_report", "gcode_move",
     "heater_bed", "fan", "firmware_retraction", "exclude_object", "bed_mesh",
+    "skew_correction",
 )
 _HEATER_PREFIXES = ("heater_generic ", "temperature_fan ")
 _FAN_PREFIXES = ("fan_generic ",)
@@ -507,6 +473,7 @@ def build_record(status: Dict[str, Any], now: float,
         "print_duration": _num(ps.get("print_duration")),
         "filament_used": _num(ps.get("filament_used")),
         "gcode_offset": _vec(gm.get("homing_origin")),
+        "skew": _obj(status, "skew_correction").get("current_profile_name") or None,
         "abs_coord": gm.get("absolute_coordinates"),
         "abs_extrude": gm.get("absolute_extrude"),
         "speed": _num(gm.get("speed")),
@@ -929,42 +896,24 @@ def offer_verdict(i: OfferInputs) -> OfferVerdict:
 def mesh_include_present(text: str) -> bool:
     """True when printer.cfg's text carries the include line, whosever hand
     added it: a resume then reloads the saved mesh."""
-    return any(line.strip() == MESH_INCLUDE_LINE for line in text.splitlines())
+    return helix_printer_cfg.include_present(text, MESH_INCLUDE_LINE)
 
 
-def add_mesh_include(text: str) -> Optional[str]:
-    """`text` with the marker and include appended, or None when the include
-    is already there. A marker left behind by a hand-removed include is
-    dropped first, so the file never carries two."""
-    if mesh_include_present(text):
-        return None
-    if any(line.strip() == MESH_INCLUDE_MARKER for line in text.splitlines()):
-        text, _ = strip_mesh_include(text)
-    prefix = text if text == "" or text.endswith("\n") else text + "\n"
-    return prefix + MESH_INCLUDE_MARKER + "\n" + MESH_INCLUDE_LINE + "\n"
+def add_mesh_include(text: str) -> helix_printer_cfg.IncludeAdd:
+    """The marker and include placed above Klipper's SAVE_CONFIG block, with
+    the block repaired when it was broken: `.text` is None when the include
+    is already there."""
+    return helix_printer_cfg.plan_include(text, MESH_INCLUDE_MARKER, MESH_INCLUDE_LINE)
 
 
 def strip_mesh_include(text: str) -> Tuple[str, int]:
-    """`text` without the marker and include lines, and how many lines went.
-    Only a line whose stripped text is exactly one of ours is taken."""
-    lines = text.splitlines(True)
-    kept = [l for l in lines
-            if l.strip() not in (MESH_INCLUDE_MARKER, MESH_INCLUDE_LINE)]
-    return "".join(kept), len(lines) - len(kept)
+    """`text` without the marker and include lines, and how many lines went."""
+    return helix_printer_cfg.strip_include(text, MESH_INCLUDE_MARKER, MESH_INCLUDE_LINE)
 
 
 def write_mesh_include_change(path: Path, old_text: str, new_text: str,
                               replace: Callable[[str, str], None] = os.replace) -> None:
-    """Back `path` up to its single rolling .helixscreen-bak beside it, then
-    write `new_text` atomically. The backup is the text the caller read, so
-    it is the file as it stood; a failure at any point leaves `path` as it
-    was, and a half-written config never exists."""
-    backup = path.with_name(path.name + PRINTER_CFG_BACKUP_SUFFIX)
-    with open(str(backup), "wb") as f:
-        f.write(old_text.encode("utf-8"))
-        f.flush()
-        os.fsync(f.fileno())
-    helix_gcode_reader.atomic_write_text(str(path), new_text, replace=replace)
+    helix_printer_cfg.write_change(path, old_text, new_text, replace=replace)
 
 
 def uninstall_mesh_include(config_dir: Path) -> Optional[str]:
@@ -1022,7 +971,7 @@ MESH_INCLUDE_MARKER = (
     "# Added by HelixScreen: lets a power-loss resume reload the print's bed mesh")
 MESH_INCLUDE_LINE = "[include helix-plr/*.cfg]"
 # printer.cfg's single rolling backup, beside the file.
-PRINTER_CFG_BACKUP_SUFFIX = ".helixscreen-bak"
+PRINTER_CFG_BACKUP_SUFFIX = helix_printer_cfg.BACKUP_SUFFIX
 
 # How long the switch's answer is reused by the 4 Hz status path.
 SWITCH_CACHE_S = 5.0
@@ -1070,6 +1019,9 @@ class HelixPlr:
         self._prompt_macros = False
         self.gantry_settings = None  # type: Optional[Dict[str, Any]]
         self._writing = False
+        # (job id, live_pos) of the last snapshot saved.
+        self._saved_live = (None, None)  # type: Tuple[Optional[str], Optional[list]]
+        self._skew_seen = (None, None, 0.0)  # type: Tuple[Any, Optional[bool], float]
         self._macro_vars = {}  # type: Dict[str, Tuple[str, ...]]
         self.follower = None  # type: Optional[LayerFollower]
         self._follow_future = None  # type: Optional[Any]
@@ -1090,6 +1042,8 @@ class HelixPlr:
         self.bed_max = None  # type: Optional[list]
         self.mesh_fade = None  # type: Optional[Dict[str, Any]]
         self.park_xy = None  # type: Optional[Tuple[float, float]]
+        # printer.cfg's [skew_correction] and its saved profiles, values as text.
+        self.skew_sections = {}  # type: Dict[str, Dict[str, Any]]
         self._plan = None  # type: Optional[Any]
         self._plan_seq = None  # type: Optional[int]
         self._plan_executor = None  # type: Optional[Any]
@@ -1417,10 +1371,15 @@ class HelixPlr:
         await self._note_print_path()
         record = build_record(self.status, now, self._macro_vars)
         record["job_id"] = self.job.get("job_id")
+        # The save before this one, for helix_plr_scan.locate_by_x_share.
+        job_id, prev_live = self._saved_live
+        record["prev_live"] = prev_live if job_id == record["job_id"] else None
+        self._note_skew(now, record)
         reason = self.policy.decide(now, state, record)
         if reason is None:
             return
         await self._persist(now, record)
+        self._saved_live = (record["job_id"], record["live_pos"])
         await self._maybe_save_mesh(record)
         if self.qidi is not None and self._active_backend == "qidi_print_state":
             try:
@@ -1831,6 +1790,7 @@ class HelixPlr:
         self._ready_settled = False
         self._ready_token = None
         self._klippy_generation += 1
+        self._z_frame_lost()
 
     def _klippy_connection_ready(self) -> bool:
         conn = self.server.lookup_component("klippy_connection", None)
@@ -1873,9 +1833,14 @@ class HelixPlr:
     async def _refresh_homing(self) -> Optional[Dict[str, Any]]:
         """Read the homing, axis and mesh config; returns configfile's
         settings, or None when Klipper gave none."""
-        status = await self._query({"configfile": ["settings"],
+        status = await self._query({"configfile": ["settings", "config"],
                                     "toolhead": ["axis_minimum", "axis_maximum"]})
         settings = _obj(status, "configfile").get("settings")
+        # `settings` leaves out a section with no options, as [skew_correction] is.
+        # It also lowers names, so two profiles can share one entry there.
+        config = _obj(_obj(status, "configfile"), "config")
+        self.skew_sections = {n: _obj(config, n) for n in config
+                              if str(n).lower().split(" ", 1)[0] == "skew_correction"}
         kinematics = ""
         if isinstance(settings, dict) and isinstance(settings.get("printer"), dict):
             kinematics = str(settings["printer"].get("kinematics", ""))
@@ -1893,8 +1858,48 @@ class HelixPlr:
         sx = settings.get("stepper_x") if isinstance(settings.get("stepper_x"), dict) else {}
         sy = settings.get("stepper_y") if isinstance(settings.get("stepper_y"), dict) else {}
         px, py = _num(sx.get("position_endstop")), _num(sy.get("position_endstop"))
-        self.park_xy = (px, py) if px is not None and py is not None else None
+        self.park_xy = self._park_inside((px, py)) if px is not None and py is not None else None
         return self.gantry_settings
+
+    def _skew_factors(self, record: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+        """(xy, xz, yz) of the record's skew profile. None without one, or when
+        printer.cfg does not hold it: loaded, never saved, and gone with the power."""
+        section = self.skew_sections.get("skew_correction %s" % record.get("skew"), {})
+        try:
+            return (float(section["xy_skew"]), float(section["xz_skew"]),
+                    float(section["yz_skew"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _note_skew(self, now: float, record: Dict[str, Any]) -> None:
+        """Set the record's skew_on. A frame that does not tell takes the last
+        answer for the same job and profile, for SKEW_KEEP_S."""
+        key = (record.get("job_id"), record.get("skew"))
+        on = helix_plr_scan.skew_applied(record, self._skew_factors(record))
+        if on is not None:
+            self._skew_seen = (key, on, now)
+        seen_key, seen, at = self._skew_seen
+        record["skew_on"] = seen if seen_key == key and now - at <= SKEW_KEEP_S else None
+
+    def _park_inside(self, endstop: Tuple[float, float]) -> Tuple[float, float]:
+        """PARK_MARGIN_MM from the endstops, toward the middle of travel. That
+        also leaves room for a skew correction loaded at startup."""
+        if self.axis_min is None or self.axis_max is None:
+            return endstop
+        x, y = (p - PARK_MARGIN_MM if 2 * p > lo + hi else p + PARK_MARGIN_MM
+                for p, lo, hi in zip(endstop, self.axis_min, self.axis_max))
+        return x, y
+
+    def _skew_to_restore(self, snapshot: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        """(ResumePlan.skew, whether the correction the print had is unknown)."""
+        if not self.skew_sections:
+            return None, False
+        on = snapshot.get("skew_on")
+        if on is False:
+            return "", False
+        if on and self._skew_factors(snapshot) is not None:
+            return snapshot["skew"], False
+        return None, True
 
     async def _newest_job_status(self, newest: Optional[Dict[str, Any]]) -> Optional[str]:
         if not newest:
@@ -2063,6 +2068,10 @@ class HelixPlr:
                                   or any(v is None for v in live[:4])):
             # The measured nozzle position is the Z prepare declares; never guess it.
             raise self._error("plr_scan_failed", "no_live_position", 400)
+        mesh_z = 0.0
+        if isinstance(live, list) and len(live) >= 3 and None not in live[:3]:
+            mesh_z = helix_plr_render.mesh_adjustment((self.job or {}).get("mesh"), live[0],
+                                                      live[1], live[2], self.mesh_fade) or 0.0
         self._plan = None
         self._sequence = None
         plan_id = "%s-%d-%d" % (self.job["job_id"], snapshot["seq"], int(self.clock() * 1000))
@@ -2073,7 +2082,9 @@ class HelixPlr:
         import asyncio
         future = self._plan_submit(
             _scan_and_locate, path, snapshot["file_position"], index_path,
-            identity, snapshot, profile.resume_skip_fraction, self.print_archive())
+            identity, helix_plr_scan.unskewed(
+                snapshot, self._skew_factors(snapshot) if snapshot.get("skew_on") else None),
+            profile.resume_skip_fraction, self.print_archive(), mesh_z)
         self._pending = future
         self._pending_id = plan_id
         try:
@@ -2131,6 +2142,9 @@ class HelixPlr:
                 mesh_loadable = MESH_SECTION
             else:
                 warnings.append("mesh_unavailable")
+        skew, skew_unknown = (None, False) if qidi else self._skew_to_restore(snapshot)
+        if skew_unknown:
+            warnings.append("skew_unknown")
         heaters = snapshot.get("heaters") or {}
         bed_target = (heaters.get("heater_bed") or {}).get("target") or 0.0
         # The snapshot's target, or the file's at the resume point when higher:
@@ -2152,8 +2166,17 @@ class HelixPlr:
         macro_vars = snapshot.get("macro_vars")
         if "macro_vars" in (snapshot.get("overflow") or []):
             macro_vars = (job.get("overflow") or {}).get("macro_vars")
+        if point.tallest is not None and qidi:
+            # QIDI's resume homes and travels at a height of its own.
+            raise self._error("plr_scan_failed", "finished_object_taller: the resume cannot be "
+                              "kept clear of an object finished earlier", 400)
+        part_top = _part_top_z(scan, point)
         purge = None
-        if not profile.purge_gcode and not qidi:
+        purge_at_bed = helix_plr_render.purge_clears(
+            point.state.gcode_position()[2], part_top, point.tallest)
+        if not purge_at_bed and not qidi:
+            warnings.append("no_purge_location")
+        elif not profile.purge_gcode and not qidi:
             bed = self._bed_limits(job.get("mesh"))
             if bed is not None:
                 purge = helix_plr_render.generic_purge_xy(objects, bed[0], bed[1])
@@ -2161,18 +2184,29 @@ class HelixPlr:
                 warnings.append("no_purge_location")
         excluded = list(snapshot.get("excluded") or [])
         self._check_open_object(point.state.current_object, excluded)
+        self._check_open_object(point.state.xy_object, excluded)
         if qidi:
             self._check_qidi_landing(snapshot, job.get("mesh"))
-        if tier == 1 and not qidi and purge is None and self.park_xy is None:
-            # Nowhere known to be off the part: the nozzle would heat and ooze
-            # over the resume point the jog left it at.
-            raise self._error("plr_scan_failed", "no_purge_location: no purge line and no XY "
-                              "homing position to heat the nozzle at", 400)
-        part_top = _part_top_z(scan, point)
-        if tier == 1 and part_top is None and not qidi:
-            raise self._error("plr_scan_failed", "no_part_top: no extrusion before the resume point",
-                              400)
+        touch_xy = None
+        if tier == 1 and not qidi:
+            if point.touch is None:
+                raise self._error("plr_scan_failed", "no_touch_point: nothing shows where the part "
+                                  "still being printed was last printed on", 400)
+            touch_xy, part_top = point.touch[:2], point.touch[2]
+            resume_xy = point.state.gcode_position()[:2]
+            if "mesh_unavailable" in warnings and helix_plr_render.mesh_z_at(mesh, *touch_xy) is None \
+                    and any(abs(a - b) > 0.001 for a, b in zip(touch_xy, resume_xy)):
+                raise self._error("plr_scan_failed", "mesh_unknown: the height at the resume "
+                                  "point cannot be told from the one touched", 400)
         live = snapshot.get("live_pos") or [0.0, 0.0, 0.0, 0.0]
+        highest = live[2]
+        if point.tallest is not None:
+            highest = max(highest, point.tallest + (snapshot.get("gcode_offset") or [0.0] * 3)[2])
+        lift_mm = helix_plr_render.lift_height(profile.z_lift_mm, highest,
+                                               self.axis_max[2] if self.axis_max else None)
+        if point.tallest is not None and lift_mm < helix_plr_render.MIN_LIFT_MM:
+            raise self._error("plr_scan_failed", "finished_object_taller: no room under the top "
+                              "of travel to pass over it", 400)
         bed_now = _num(_obj(status, "heater_bed").get("temperature"))
         warnings, bed_cold = bed_warnings(warnings, bed_target, bed_now)
         filename = job.get("filename", "")
@@ -2184,16 +2218,19 @@ class HelixPlr:
             layer=_resume_layer(point.state, snapshot.get("layer")),
             total_layers=snapshot.get("total_layers"),
             tier=tier, z_physical=live[2],
-            lift_mm=helix_plr_render.lift_height(
-                profile.z_lift_mm, live[2], self.axis_max[2] if self.axis_max else None),
+            lift_mm=lift_mm,
             snapshot=snapshot, object_defines=list(scan.object_defines),
             excluded=excluded, mesh=mesh,
-            mesh_loadable=mesh_loadable, purge_xy=purge, nozzle_target=nozzle,
+            mesh_loadable=mesh_loadable,
+            skew=skew,
+            purge_xy=purge, nozzle_target=nozzle,
             bed_target=bed_target, chamber=chamber, macro_vars=macro_vars or {},
             method=point.method, retrace_estimate_mm=point.retrace_estimate_mm,
             skip_estimate_mm=point.skip_estimate_mm, warnings=warnings,
             requires=helix_plr_render.required_confirmations(tier, warnings, bed_cold),
-            part_top_z=part_top, mesh_fade=self.mesh_fade, park_xy=self.park_xy,
+            part_top_z=part_top, touch_xy=touch_xy, tallest_z=point.tallest,
+            purge_at_bed=purge_at_bed,
+            mesh_fade=self.mesh_fade, park_xy=self.park_xy,
             backend=backend,
         )
         self._check_renders(plan, profile)
@@ -2240,9 +2277,10 @@ class HelixPlr:
                               "qidi_landing_below_part: %.3f mm" % landing, 400)
 
     def _check_open_object(self, name: Optional[str], excluded: List[str]) -> None:
-        """The resume must not start inside an excluded object's block:
-        neither backend would skip it (helix_plr_scan.leave_excluded_object
-        moves the point past it). Refuse a plan that still does."""
+        """The resume must not start in an excluded object's block, nor lower
+        the nozzle onto one: neither backend would avoid it
+        (helix_plr_scan.leave_excluded_object moves the point past it).
+        Refuse a plan that still does."""
         keys = {helix_gcode_reader.object_key(e) for e in excluded}
         if name and helix_gcode_reader.object_key(name) in keys:
             raise self._error("plr_scan_failed", "excluded_object_open: %s" % name, 400)
@@ -2455,6 +2493,8 @@ class HelixPlr:
                 profile = await self.profile()
                 motion = self._prepare_motion(plan, homed, z_now) \
                     if plan.backend == "generic" else None
+                if plan.backend == "generic":
+                    await self._check_seek(plan)
             except Exception:
                 self._sequence = previous
                 raise
@@ -2464,22 +2504,26 @@ class HelixPlr:
                     await self.qidi.prepare(self._heat_wait(plan, skip_chamber, nozzle_in_place=True))
                     # No lift: QIDI declares Z from its row and lands on it.
                     await self._send(plan_id, "nozzle_standby",
-                                     helix_plr_render.nozzle_standby_lines(plan, profile))
+                                     helix_plr_render.nozzle_standby_lines(
+                                         plan, profile, not self._standby_retracted()))
+                    await self._set_standby_retracted(True)
                 else:
                     await self._heat(plan, skip_chamber, nozzle_in_place=True)
                 if motion is not None:
                     declare, lift = motion
                     for step, lines in helix_plr_render.render_prepare_script(
-                            plan, profile, declare, lift):
+                            plan, profile, declare, lift, not self._standby_retracted()):
                         if step == "home_xy":
                             await self._check_set_homed(homed, profile)
+                        if step == "position":
+                            # It can go down here, and the jog does.
+                            await self._forget_lift()
                         await self._send(plan_id, step, lines)
+                        if step == "nozzle_standby":
+                            await self._set_standby_retracted(True)
                         if step == "lift":
                             await self._note_lift((declare if declare is not None else z_now)
-                                                  + lift)
-                    if plan.tier == 1:
-                        # The jog moves the nozzle down from here.
-                        await self._forget_lift()
+                                                  + lift, self._frame_shift(plan))
                 self._check_abort()
             except Exception:
                 if self._sequence == "preparing":
@@ -2501,24 +2545,51 @@ class HelixPlr:
         travel). Z unhomed: the snapshot's Z on the first prepare, the
         recorded lifted Z when nothing has moved the nozzle since that lift,
         and otherwise nothing is known: refuse.
+
+        At tier 2 the frame is also shifted by _frame_shift: a Z that is homed
+        without the shift, or with another one, is declared again.
         """
-        if "z" in homed:
-            room = plan.lift_mm
-            if self.axis_max and z_now is not None:
-                room = min(room, self.axis_max[2] - z_now - helix_plr_render.SAG_ALLOWANCE_MM)
-            return None, max(0.0, room)
+        shift = self._frame_shift(plan)
         lifted = (self.job or {}).get("lifted")
         if not isinstance(lifted, dict) or lifted.get("seq") != self._plan_seq:
-            return plan.z_physical, plan.lift_mm
+            lifted = {}
+        applied = _num(lifted.get("shift")) or 0.0
+        if "z" in homed:
+            declare = None
+            if z_now is not None:
+                more = shift - (applied if lifted.get("in_force") else 0.0)
+                if abs(more) > 1e-6:
+                    declare = z_now = z_now - more
+            room = plan.lift_mm if z_now is None else helix_plr_render.lift_from(plan, z_now)
+            if self.axis_max and z_now is not None:
+                room = min(room, self.axis_max[2] - z_now - helix_plr_render.SAG_ALLOWANCE_MM)
+            return declare, max(0.0, room)
+        if not lifted:
+            z = plan.z_physical - shift
+            return z, helix_plr_render.lift_from(plan, z)
         if lifted.get("valid") and _num(lifted.get("z")) is not None:
-            return _num(lifted.get("z")), 0.0
+            return _num(lifted.get("z")) + applied - shift, 0.0
+        self._z_frame_lost()
         raise self._error("plr_stale_plan", "position_unknown: the nozzle moved after its lift "
                           "and Klipper lost Z; home Z away from the part, then resume", 409)
 
-    async def _note_lift(self, z: float) -> None:
-        """The nozzle is lifted at kinematic `z`, valid until something moves it down."""
+    def _frame_shift(self, plan: Any) -> float:
+        """How far below the true height prepare declares Z. A tier-1 commit
+        declares its own Z, so only tier 2 needs it."""
+        return helix_plr_render.lost_mesh_z(plan) if plan.tier != 1 else 0.0
+
+    def _z_frame_lost(self) -> None:
+        """Klipper forgot the Z it was given: one homed later is a true one."""
+        lifted = (self.job or {}).get("lifted")
+        if isinstance(lifted, dict):
+            lifted["in_force"] = False
+
+    async def _note_lift(self, z: float, shift: float) -> None:
+        """The nozzle is lifted at kinematic `z`, valid until something moves
+        it down, in a frame declared `shift` low."""
         if self.job is not None:
-            self.job["lifted"] = {"seq": self._plan_seq, "z": z, "valid": True}
+            self.job["lifted"] = {"seq": self._plan_seq, "z": z, "valid": True,
+                                  "shift": shift, "in_force": True}
             await self._ns_put(JOB_KEY, self.job)
 
     async def _forget_lift(self) -> None:
@@ -2527,6 +2598,16 @@ class HelixPlr:
         lifted = (self.job or {}).get("lifted")
         if isinstance(lifted, dict) and lifted.get("valid"):
             lifted["valid"] = False
+            await self._ns_put(JOB_KEY, self.job)
+
+    def _standby_retracted(self) -> bool:
+        """Whether the filament is still pulled back by an earlier prepare,
+        which a restart does not undo."""
+        return bool((self.job or {}).get("standby_retracted"))
+
+    async def _set_standby_retracted(self, on: bool) -> None:
+        if self.job is not None and self._standby_retracted() != on:
+            self.job["standby_retracted"] = on
             await self._ns_put(JOB_KEY, self.job)
 
     async def _check_set_homed(self, homed_before: str, profile: PlrProfile) -> None:
@@ -2573,6 +2654,7 @@ class HelixPlr:
                 await self._forget_lift()
                 if plan.backend == "qidi_print_state":
                     await self._commit_qidi(plan)
+                    await self._set_standby_retracted(False)
                 else:
                     # Rendered before anything moves: a name it cannot send
                     # refuses the commit here, not after the purge.
@@ -2583,6 +2665,8 @@ class HelixPlr:
                     for step, lines in helix_plr_render.render_commit_script(
                             plan, profile, z_reference):
                         await self._send(plan_id, step, lines, done=step != "heat_nozzle")
+                        if step in ("purge", "move_to_resume"):
+                            await self._set_standby_retracted(False)
                         if step == "heat_nozzle":
                             await self._wait_temp(
                                 plan_id, step, "extruder",
@@ -2656,20 +2740,51 @@ class HelixPlr:
                 or (printed and Path(printed).resolve() != Path(name).resolve()):
             raise self._error("plr_scan_failed", "qidi_cache_mismatch: %s" % name, 409)
 
+    def _link_resume_file(self, plan: Any) -> None:
+        """Put RESUME_LINK in place when the plan starts through it."""
+        if plan.start_name != RESUME_LINK:
+            return
+        gc_path = self.helix.gc_path
+        link = gc_path / RESUME_LINK
+        target = (gc_path / (self.job or {}).get("filename", plan.filename)).resolve()
+        try:
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(target)
+        except OSError as e:
+            raise self._error("plr_klippy_error", "cannot link %s: %s" % (RESUME_LINK, e), 500)
+
+    def _unlink_resume_file(self, plan: Any) -> None:
+        if plan.start_name == RESUME_LINK:
+            try:
+                (self.helix.gc_path / RESUME_LINK).unlink()
+            except OSError:
+                pass
+
+    async def _check_seek(self, plan: Any) -> None:
+        """Select the file and seek as the start will, without starting, and
+        read the position back. On Kalico's bleeding-edge-v2, M26 counts only
+        inside a running print: M24 would print the file from its first line,
+        with the part still on the bed. Nothing heats or moves here."""
+        self._link_resume_file(plan)
+        try:
+            await self.helix.klippy_apis.run_gcode(helix_plr_render.render_seek(plan))
+            vsd = _obj(await self._query({"virtual_sdcard": ["file_position"]}), "virtual_sdcard")
+            await self.helix.klippy_apis.run_gcode("SDCARD_RESET_FILE")
+        except Exception as e:
+            if getattr(e, "plr_code", None):
+                raise
+            raise self._error("plr_klippy_error", str(e), 500)
+        finally:
+            self._unlink_resume_file(plan)
+        if vsd.get("file_position") != plan.resume_offset:
+            raise self._error("plr_klippy_error", "seek_ignored: this Klipper starts a file at "
+                              "its first line whatever M26 says, so it can't resume", 409)
+
     async def _start(self, plan: Any, start: str) -> None:
         """Mark the job helix-initiated, then the single start command."""
         self._check_abort()
-        gc_path = self.helix.gc_path
-        link = None
-        if plan.start_name == RESUME_LINK:
-            link = gc_path / RESUME_LINK
-            target = (gc_path / (self.job or {}).get("filename", plan.filename)).resolve()
-            try:
-                if link.is_symlink() or link.exists():
-                    link.unlink()
-                link.symlink_to(target)
-            except OSError as e:
-                raise self._error("plr_klippy_error", "cannot link %s: %s" % (RESUME_LINK, e), 500)
+        self._link_resume_file(plan)
         # Read back by the resumed job's history event, also after a restart.
         await self._ns_put(RESUMING_KEY, {"start_name": plan.start_name,
                                           "history_name": plan.history_name})
@@ -2680,11 +2795,7 @@ class HelixPlr:
             await self.helix.klippy_apis.run_gcode(start)
         except Exception as e:
             self.helix.unmark_helix_initiated(plan.start_name)
-            if link is not None:
-                try:
-                    link.unlink()
-                except OSError:
-                    pass
+            self._unlink_resume_file(plan)
             self._notify(PROGRESS_EVENT, {"plan_id": plan.plan_id, "step": "start", "state": "failed"})
             raise self._error("plr_klippy_error", str(e), 500)
         self._notify(PROGRESS_EVENT, {"plan_id": plan.plan_id, "step": "start", "state": "done"})
@@ -2736,19 +2847,52 @@ class HelixPlr:
             return {"present": mesh_include_present(text)}
         if action not in ("add", "remove"):
             raise self._error("plr_bad_action", "unknown action '%s'" % action, 400)
-        if action == "add":
-            new_text = add_mesh_include(text)
+        if getattr(self.helix, "firmware_managed", False) is True:
+            raise self._error("plr_firmware_managed",
+                              "the firmware owns printer.cfg; it carries the include", 403)
+        added = add_mesh_include(text) if action == "add" else None
+        if added is not None:
+            if added.repair.error:
+                raise self._error(
+                    "plr_autosave_unreadable",
+                    "printer.cfg's SAVE_CONFIG block cannot be read: %s" % added.repair.error,
+                    409)
+            new_text = added.text
         else:
             stripped, removed = strip_mesh_include(text)
             new_text = stripped if removed else None
         if new_text is None:
             return {"present": mesh_include_present(text), "changed": False}
+        # Rewriting Klipper's SAVE_CONFIG block waits for the printer to be
+        # idle, and keeps a timestamped backup the next rolling one never
+        # overwrites.
+        edits_block = added is not None and added.edits_block
+        if edits_block:
+            # A failed query refuses (plr_klippy_error): an edit while a print
+            # may be running is the one outcome this guard exists to prevent.
+            # With no Klippy connection at all, _query answers {} and nothing
+            # can be printing.
+            status = await self._query({"print_stats": ["state"]})
+            state = _obj(status, "print_stats").get("state")
+            if state in ("printing", "paused"):
+                raise self._error("plr_busy", "printer is %s" % state, 409)
         try:
-            await loop.run_in_thread(write_mesh_include_change, path, text, new_text)
+            await loop.run_in_thread(helix_printer_cfg.write_checked, path, text, new_text,
+                                     edits_block, self.clock(), write_mesh_include_change)
+        except helix_printer_cfg.PrinterCfgMoved as e:
+            raise self._error("plr_config_moved", str(e), 409)
         except OSError as e:
             raise self._error("plr_config_write", "printer.cfg unwritable: %s" % e, 500)
         logging.info("HelixPrint: PLR %s the mesh include in printer.cfg", action)
-        return {"present": mesh_include_present(new_text), "changed": True}
+        reply: Dict[str, Any] = {"present": mesh_include_present(new_text), "changed": True}
+        if added is not None and added.repair.changed:
+            logging.warning("HelixPrint: PLR repaired printer.cfg's SAVE_CONFIG block: %s",
+                            added.repair.message())
+            reply["repaired"] = added.repair.to_json()
+        if added is not None and added.message():
+            reply["message"] = added.message()
+            reply["restart_required"] = True
+        return reply
 
 
 # Notifications to clients: notify_plr_progress, notify_plr_plan_ready,
@@ -2995,14 +3139,17 @@ def _resume_layer(state: Any, snapshot_layer: Optional[int]) -> Optional[int]:
 def _scan_and_locate(path: Path, file_position: int, index_path: Optional[str],
                      identity: Optional[Dict[str, Any]], snapshot: Dict[str, Any],
                      skip_fraction: float,
-                     archive: Optional[Tuple[Path, Optional[int]]] = None) -> Tuple[Any, Any]:
+                     archive: Optional[Tuple[Path, Optional[int]]] = None,
+                     mesh_z: float = 0.0) -> Tuple[Any, Any]:
     """The resume scan, on the plan thread. @p archive: the .3mf and plate
     @p path is extracted from first (HelixPlr.print_archive)."""
     if archive is not None:
         ensure_plate(archive[0], archive[1], path)
     with open(str(path), "rb") as f:
         scan = helix_plr_scan.scan_for_resume(f, file_position, index_path, identity)
-        point = helix_plr_scan.resume_point(f, scan, snapshot, skip_fraction, SAVE_INTERVAL_S)
+        point = helix_plr_scan.resume_point(f, scan, snapshot, skip_fraction, SAVE_INTERVAL_S,
+                                            mesh_z)
         if point is not None:
             point = helix_plr_scan.leave_excluded_object(f, point, snapshot.get("excluded") or [])
+            point = helix_plr_scan.find_tallest(f, point, scan.offset, index_path, identity)
     return scan, point

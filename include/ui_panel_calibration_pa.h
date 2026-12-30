@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ams_types.h"
 #include "calibration_owned_heat.h"
 #include "core/observer_guard.h"
 #include "core/static_panel_registry.h"
@@ -11,12 +12,15 @@
 #include "overlay_base.h"
 #include "pa_calibration.h"
 #include "pa_calibration_run.h"
+#include "pa_result_store.h"
+#include "spoolman_types.h"
 #include "subject_managed_panel.h"
 
 #include <functional>
 #include <lvgl.h>
 #include <optional>
 #include <string>
+#include <utility>
 
 /**
  * @file ui_panel_calibration_pa.h
@@ -45,13 +49,14 @@
  *   IDLE --(Start, confirmed)--> HEATING --(at target)--> MEASURING
  *        <-------------------- COMPLETE / ERROR <--------'
  *
- * ## Nothing is applied and nothing is saved
+ * ## What happens to the number
  *
- * The printer reports a number; this panel does not send SET_PRESSURE_ADVANCE
- * and does not SAVE_CONFIG. The value belongs in the user's slicer profile,
- * per filament - which is the only place it can be right for the next spool
- * too. That is why COMPLETE carries one quiet button (Re-measure) instead of
- * three unequal acts dressed as equals.
+ * This panel never sends SET_PRESSURE_ADVANCE or SAVE_CONFIG; whether the
+ * printer keeps the value is the firmware's own behaviour, stated on the
+ * result. The panel records it in Moonraker for other clients and, when
+ * Spoolman names the spool it belongs to, offers Save to Spool: the filament
+ * then carries its K to every printer that activates it. Re-measure stays the
+ * quiet button.
  *
  * ## Subject bindings
  *
@@ -66,6 +71,7 @@
  * - pa_cal_phase_state_N (int 0=pending,1=now,2=done), _phase_name_N,
  *   _phase_meta_N (string)
  * - pa_cal_result / _result_sanity (string), pa_cal_result_plausible (int)
+ * - pa_cal_spool_text (string), pa_cal_can_save_spool (int)
  * - pa_cal_error_title / _detail / _hint (string)
  * - pa_cal_action_text (string), pa_cal_action_is_stop (int)
  * - intro: pa_cal_has_filament / pa_cal_filament_color (int), pa_cal_filament_name /
@@ -103,6 +109,8 @@ class PACalibrationPanel : public OverlayBase {
     static constexpr int kTempMax = 300;
     static constexpr int kTempStep = 5;
     static constexpr int kTempDefault = 245;
+    /// target_temp_ while neither a preset nor the loaded spool gives one.
+    static constexpr int kTempNotChosen = 0;
 
     /// Considered "at target" once within this many degrees. Klipper settles
     /// slowly and the firmware command does its own final wait.
@@ -126,7 +134,7 @@ class PACalibrationPanel : public OverlayBase {
     const char* xml_component() const override {
         return "calibration_pa_panel";
     }
-    /// Freed on close; the next open rebuilds it.
+    /// Freed on close, or kept for a fast reopen (OverlayRetention).
     bool destroy_on_close() const override {
         return true;
     }
@@ -151,6 +159,21 @@ class PACalibrationPanel : public OverlayBase {
     /// The measured value, or 0 when no run has completed this session.
     float last_result() const {
         return result_k_;
+    }
+
+    /// The nozzle temperature to measure a filament at: the middle of its
+    /// spool's range when the slot states one, else its material's
+    /// recommendation, on the panel's step and inside its limits.
+    static int temp_for_filament(const std::string& material, int nozzle_temp_min,
+                                 int nozzle_temp_max);
+
+    /// Ready the panel for the filament at the nozzle: its temperature, and
+    /// its material on the result. The run still starts from Start.
+    void prepare_for_filament(const std::string& material, int nozzle_temp_min,
+                              int nozzle_temp_max);
+    /// Opened for no filament in particular: the result names a preset or nothing.
+    void clear_filament() {
+        filament_material_.clear();
     }
 
     /// Ends a run while the client can still send, turning its heat off. Shutdown
@@ -196,11 +219,11 @@ class PACalibrationPanel : public OverlayBase {
     void on_error_for_test(const std::string& message) {
         on_error(message);
     }
+    void save_to_spool_for_test() {
+        save_to_spool();
+    }
     int target_temp_for_test() const {
         return target_temp_;
-    }
-    int selected_tool_for_test() const {
-        return selected_tool_;
     }
     lv_timer_t* eta_timer_for_test() const {
         return eta_timer_;
@@ -253,9 +276,24 @@ class PACalibrationPanel : public OverlayBase {
     /// The intro's filament card (the selected tool's filament and the last K)
     /// and its heat badge.
     void refresh_intro();
-    /// Selects the preset named like the selected tool's filament, and its
-    /// temperature, when there is one. Called as the screen opens.
+    /// Selects the preset that fits the measured filament and its temperature.
+    /// Without one, no preset and the spool's own temperature, or none.
     void adopt_loaded_preset();
+    /// adopt_loaded_preset() when another lane's filament is measured than the
+    /// preset was last chosen for. The preset is left alone while a run or its
+    /// result is on screen, and where a slot's Calibrate PA chose the filament.
+    void follow_measured_lane();
+    /// One tap on a temperature arrow, from the default when none is chosen.
+    void step_temp(int delta);
+    /// The lane whose filament a run extrudes: the picked tool's where there is a
+    /// picker, else the lane in the nozzle. Nullopt when the filament system names none.
+    [[nodiscard]] std::optional<SlotInfo> measured_lane() const;
+    /// Find the spool the result belongs to, record the result for other
+    /// clients, and offer Save to Spool when the spool can hold it.
+    void store_result(const std::string& provider_id);
+    void save_to_spool();
+    /// The line under Save to Spool: what the spool lookup found, and the lane it also writes to.
+    std::string spool_status_text(std::optional<helix::pa::SpoolLookup> found) const;
 
     /// Split a firmware refusal into a short title and the verbatim detail.
     /// The machine's own sentence is the most valuable text on the screen when
@@ -296,9 +334,18 @@ class PACalibrationPanel : public OverlayBase {
     bool have_result_ = false;
     /// Tool and temperature the stored result came from. A K with no material
     /// or temperature attached to it is nearly useless a week later.
-    int result_tool_ = 0;
+    /// The lane measured, as it was when the result came. Nullopt when none fed
+    /// the nozzle, and then no lane takes the result.
+    std::optional<SlotInfo> result_lane_;
     int result_temp_ = 0;
     std::string result_material_;
+    /// The material of the filament the panel was opened for, named on the
+    /// result when no preset chip is selected.
+    std::string filament_material_;
+    /// The spool the result belongs to, when Spoolman named one.
+    std::optional<SpoolInfo> result_spool_;
+    /// The lane Save to Spool writes to, when one feeds the measured tool and holds a spool.
+    std::optional<helix::pa::LaneTarget> lane_target_;
 
     /// The run in progress, whatever kind the printer needs. Its stop() ends it
     /// at the next safe point and sends what the printer is owed.
@@ -375,6 +422,11 @@ class PACalibrationPanel : public OverlayBase {
     helix::Subject action_text_{};
     char action_text_buf_[24] = {};
 
+    /// Where Save to Spool writes, or why it cannot.
+    helix::Subject spool_text_{};
+    char spool_text_buf_[96] = {};
+    helix::Subject can_save_spool_{};
+
     helix::Subject filament_name_{};
     char filament_name_buf_[64] = {};
     helix::Subject filament_sub_{};
@@ -385,6 +437,10 @@ class PACalibrationPanel : public OverlayBase {
     /// Follows the printer's own active tool, so the chips show what is
     /// actually mounted rather than what was last tapped.
     ObserverGuard active_tool_observer_;
+    ObserverGuard current_slot_observer_;
+    ObserverGuard filament_loaded_observer_;
+    /// The measured lane and its material the preset was last chosen for.
+    std::pair<int, std::string> preset_lane_{-1, {}};
 
     // Heat-up tracking
     ObserverGuard temp_observer_;
@@ -400,5 +456,9 @@ inline PACalibrationPanel& get_global_pa_cal_panel() {
 
 /// Open the PA calibration panel over @p parent_screen, wired to the active API.
 void open_pa_cal_panel(lv_obj_t* parent_screen);
+
+/// Open it ready to measure the filament at the nozzle (a slot's Calibrate PA).
+void open_pa_cal_panel_for_filament(lv_obj_t* parent_screen, const std::string& material,
+                                    int nozzle_temp_min, int nozzle_temp_max);
 
 } // namespace helix::ui
