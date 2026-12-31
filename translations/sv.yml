@@ -934,6 +934,8 @@ translations:
   C: C
   CANCELED: AVBRUTEN
   CAPABILITIES: FUNKTIONER
+  "CFS bus": "CFS bus"
+  "CFS error": "CFS error"
   CFS is busy: CFS är upptaget
   CFS motor overloaded: CFS-motorn är överbelastad
   CFS system error: Systemfel i CFS
@@ -2517,6 +2519,7 @@ translations:
   First it heats and homes, about {}: Först värms den upp och körs till referensläget, cirka {}
   First pull: Första draget
   First-Layer Coach: Förstalagersguide
+  "First-layer check": "First-layer check"
   First-layer coach: Förstalagersguide
   Fit how the part fan cools the nozzle: Anpassa modellen för hur detaljfläkten kyler munstycket
   Fit the heater model with the part fan off: Anpassa värmarmodellen med detaljfläkten avstängd
@@ -4628,6 +4631,7 @@ translations:
   Print Tuning: Utskriftsjustering
   Print Was Terminated: Utskriften avslutades i förtid
   Print a flat ring and measure it with a caliper. It shows your printer's skew and your filament's shrinkage.: Skriv ut en plan ring och mät den med ett skjutmått. Den visar skrivarens skevhet och filamentets krympning.
+  "Print a test row and pick the first-layer height with the toolhead camera": "Print a test row and pick the first-layer height with the toolhead camera"
   Print a test tower and tune K by eye: Skriv ut ett testtorn och justera K med ögonmått
   Print a test tower instead: Skriv ut ett testtorn i stället
   Print again: 'Skriv ut igen'
@@ -7408,6 +7412,7 @@ translations:
   Wait for config to load: Vänta tills konfigurationen har lästs in
   Wait for current operation to complete or use cancel: Vänta tills den aktuella åtgärden är klar eller avbryt den
   Wait for it to finish, or cancel it first.: Vänta tills den är klar eller avbryt den först.
+  "Wait for the bed to settle before measuring the mesh": "Wait for the bed to settle before measuring the mesh"
   Wait for the current filament operation to finish: Vänta tills den aktuella filamentåtgärden är klar
   Wait for the current operation to complete: Vänta tills den aktuella åtgärden är klar
   Wait for the current operation to complete or cancel it first: Vänta tills den aktuella åtgärden är klar eller avbryt den först

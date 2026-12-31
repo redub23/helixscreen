@@ -839,6 +839,8 @@
   <translation tag="C" sv="C"/>
   <translation tag="CANCELED" sv="AVBRUTEN"/>
   <translation tag="CAPABILITIES" sv="FUNKTIONER"/>
+  <translation tag="CFS bus" sv="CFS bus"/>
+  <translation tag="CFS error" sv="CFS error"/>
   <translation tag="CFS is busy" sv="CFS är upptaget"/>
   <translation tag="CFS motor overloaded" sv="CFS-motorn är överbelastad"/>
   <translation tag="CFS system error" sv="Systemfel i CFS"/>
@@ -2341,6 +2343,7 @@
   <translation tag="First it heats and homes, about {}" sv="Först värms den upp och körs till referensläget, cirka {}"/>
   <translation tag="First pull" sv="Första draget"/>
   <translation tag="First-Layer Coach" sv="Förstalagersguide"/>
+  <translation tag="First-layer check" sv="First-layer check"/>
   <translation tag="First-layer coach" sv="Förstalagersguide"/>
   <translation tag="Fit how the part fan cools the nozzle" sv="Anpassa modellen för hur detaljfläkten kyler munstycket"/>
   <translation tag="Fit the heater model with the part fan off" sv="Anpassa värmarmodellen med detaljfläkten avstängd"/>
@@ -4360,6 +4363,7 @@
   <translation tag="Print Tuning" sv="Utskriftsjustering"/>
   <translation tag="Print Was Terminated" sv="Utskriften avslutades i förtid"/>
   <translation tag="Print a flat ring and measure it with a caliper. It shows your printer&apos;s skew and your filament&apos;s shrinkage." sv="Skriv ut en plan ring och mät den med ett skjutmått. Den visar skrivarens skevhet och filamentets krympning."/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" sv="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" sv="Skriv ut ett testtorn och justera K med ögonmått"/>
   <translation tag="Print a test tower instead" sv="Skriv ut ett testtorn i stället"/>
   <translation tag="Print again" sv="Skriv ut igen"/>
@@ -7037,6 +7041,7 @@
   <translation tag="Wait for config to load" sv="Vänta tills konfigurationen har lästs in"/>
   <translation tag="Wait for current operation to complete or use cancel" sv="Vänta tills den aktuella åtgärden är klar eller avbryt den"/>
   <translation tag="Wait for it to finish, or cancel it first." sv="Vänta tills den är klar eller avbryt den först."/>
+  <translation tag="Wait for the bed to settle before measuring the mesh" sv="Wait for the bed to settle before measuring the mesh"/>
   <translation tag="Wait for the current filament operation to finish" sv="Vänta tills den aktuella filamentåtgärden är klar"/>
   <translation tag="Wait for the current operation to complete" sv="Vänta tills den aktuella åtgärden är klar"/>
   <translation tag="Wait for the current operation to complete or cancel it first" sv="Vänta tills den aktuella åtgärden är klar eller avbryt den först"/>
