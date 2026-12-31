@@ -26,7 +26,7 @@ AFC hardware types register as different Klipper object prefixes:
 
 The rows after Toolchanger are read from the unit templates on AFC's DEV branch; ACE, ACE 2
 and CFS are not in v1.2.0. HelixScreen needs no per-type code for them: every AFC object that
-is not a lane, hub, buffer, extruder or LED is subscribed as a unit and read for its `lanes`,
+is not a lane, hub, buffer, extruder, LED or filament switch is subscribed as a unit and read for its `lanes`,
 `extruders`, `hubs` and `buffers` arrays (`src/printer/ams_backend_afc.cpp#"required_status_objects(const std::vector<std::string>& afc_objects)"`).
 
 **Critical: OpenAMS uses `AFC_lane`, not `AFC_stepper`.** Both have the same JSON schema and are parsed through the same `apply_lane_status()` function. We subscribe to both object types.
@@ -76,6 +76,36 @@ unit object has been parsed (lane-only frames arrive first, and the object-forma
 never populates the roster). A single Box Turtle in toolchanger mode therefore reports
 `PARALLEL` system-wide and draws four toolheads rather than one nozzle behind a hub.
 
+### Units that join at runtime
+
+`AFC.units` can grow while Klipper runs: BridgeBox keeps pooled spare bays (an
+`AFC_BambuAMS` object and its `AFC_lane` objects from startup, in neither `AFC.units` nor
+`AFC.lanes`) and fills one when a unit is plugged in. A lane no unit lists is not a slot,
+so a spare's lanes stay off screen until its unit claims them. When `AFC.units` changes,
+each unit keeps the lanes, extruders, hubs and buffers its object last sent, since
+Moonraker never resends an unchanged object. A unit that joins, or a unit object that
+brings in new lanes, makes `schedule_roster_refresh_locked()` query every AFC object once
+the frame is done: the joined unit's object may have landed before `AFC.units` named it,
+and its lanes' state before they were slots.
+
+**A lane keeps its slot number while the app is connected.** Edits, waiting loads and open
+dialogs hold slot numbers, so `reorganize_slots()` never moves a lane once the numbers are set.
+
+- Until AFC has listed its units and every one of them has sent its lanes, the numbers are
+  provisional: one slot per discovered lane, spares included. That first complete list sets
+  them, units ordered by their lowest lane number (`lane_order_`). An empty `units` beside an
+  empty `lanes` counts too: no slots.
+- A unit that joins later goes after the existing ones, wherever its lanes would sort.
+- A unit that leaves keeps its slots and is marked `AmsUnit::absent`, as a missing CFS box is:
+  its bays read EMPTY, carry no tool, and take no commands. Back again, it has its old numbers.
+  AFC wipes a released lane's spool; those frames are skipped (`lane_released_locked()`), so
+  they are not read as an eject.
+- The next connect, or a Klipper restart (`AmsBackendAfc::on_klipper_restarted`), numbers the
+  slots anew from the units' lists, in lane order. So a unit or lane removed from the config
+  goes away at the restart that applies the change.
+- Only a lane that moves to another unit, or a unit other than the last that gains lanes, still
+  numbers the slots anew. BridgeBox does neither: a bay's lanes are fixed.
+
 ### The `map` Field Problem
 
 AFC assigns each lane a virtual tool number via the `map` field (e.g., `"T4"`). **For HUB units, AFC gives each lane a unique map value even though all lanes physically feed the same extruder.**
@@ -100,6 +130,11 @@ Real production data from a 6-toolhead mixed system:
 **The `map` field represents virtual tool numbers for AFC's internal routing, not physical toolheads.** The UI must use topology to determine physical tool count for drawing nozzles:
 - PARALLEL: `tool_count = max_tool - min_tool + 1` (each map value = different nozzle)
 - HUB: `tool_count = 1` (all map values = same nozzle)
+
+**A lane can carry several tools** (AFC's virtual-tools firmware). `map` then lists them and
+`current_map` names the one in use. The slot resolves tool changes through one of them, the
+`current_map` tool, else the lowest listed, and keeps the whole list in `SlotInfo::lane_tools`
+for display (`src/printer/ams_backend_afc_status.cpp#apply_lane_status`).
 
 **Multiple tool mapping refuses remaps here.** AFC's `enable_multiple_mapping` (turned on
 with `AFC_ENABLE_MULTIPLE_MAPPING`, published as the `multiple_tool_mapping` value on the
@@ -134,12 +169,12 @@ Status values observed in production and their mapping to `SlotStatus`:
 | `"Tooled"` | any | Actively loaded in toolhead (OpenAMS) | LOADED |
 | `"Loaded"` | true | Filament loaded to toolhead | LOADED |
 | `"Loaded"` | false | Filament loaded to hub (not toolhead) | AVAILABLE |
-| `"Ready"` | false | Filament present, sensors triggered | AVAILABLE |
+| `"Tool Loaded"` | any | Filament past the pre-extruder sensor | LOADED |
 | `"None"` | false | No filament, no sensors | EMPTY |
-| `"Error"` | any | Lane error | AVAILABLE + SlotError |
+| `"Error"` | false | Lane error, reported separately as a SlotError | AVAILABLE with prep or load set, else EMPTY |
 | `""` (empty) | false | No data yet | EMPTY |
 
-**Critical**: AFC's `"Loaded"` status means hub-loaded, NOT toolhead-loaded. The `tool_loaded` boolean is the authoritative indicator of toolhead presence. Only `tool_loaded: true` or `status: "Tooled"` maps to `SlotStatus::LOADED`. The `"Loaded"` status string alone (with `tool_loaded: false`) maps to `AVAILABLE`.
+**Critical**: AFC's `"Loaded"` status means hub-loaded, NOT toolhead-loaded. The `tool_loaded` boolean is the authoritative indicator of toolhead presence. Only `tool_loaded: true`, `"Tooled"` or `"Tool Loaded"` maps to `SlotStatus::LOADED`. The `"Loaded"` status string alone (with `tool_loaded: false`) maps to `AVAILABLE`.
 
 ### Lane motion outside a load
 
@@ -174,7 +209,7 @@ registers, so none of them is offered as a standalone runout switch in sensor se
 setup wizard: the bare `tool_start` / `tool_end`, `quiet_mode`, each lane's `<lane>_prep`,
 `<lane>_load` and `<lane>_selector`, each hub's `<hub>_Hub`, each buffer's `<buffer>_expanded` /
 `<buffer>_compressed`, every `*_home_pin`, and each `[AFC_extruder <name>]`'s `<name>_tool_start` /
-`<name>_tool_end`. On a CANVAS it also claims the stock `filament_sensor` and `filament_motion`.
+`<name>_tool_end`. On a CANVAS whose config has removed the stock `filament_sensor` switch or `filament_motion` sensor (COSMOS's `canvas.cfg` removes both), it also claims that name.
 The per-extruder names are matched against `PrinterDiscovery::afc_extruder_names()`, collected
 from the `AFC_extruder <name>` objects. Claiming them is a safety matter, not tidiness: AFC DEV's
 `pin_tool_start: virtual` sensor is a software switch whose `ENABLE` sets AFC's toolhead load
@@ -199,7 +234,7 @@ reader, `afc::read_lane_identity`, and apply it through one step,
 | `load` | bool | Load sensor triggered (AFC calls this `raw_load_state` internally) |
 | `loaded_to_hub` | bool | **DO NOT USE — see "Fields that do not mean what they say"** |
 | `tool_loaded` | bool | Filament loaded to toolhead |
-| `status` | string | "Loaded", "Tooled", "Ready", "None", "Error" |
+| `status` | string | "Loaded", "Tooled", "Tool Loaded", "None", "Error" |
 | `color` | string | Filament color hex (`#RRGGBB`) |
 | `material` | string | Material type from Spoolman |
 | `spool_id` | int | Spoolman spool ID |
@@ -284,7 +319,8 @@ writes `lane_data` on AFC. The lane shows what AFC reports (`AFC_stepper` / `AFC
   an empty id clears it. HelixScreen never writes `lane_data`: AFC publishes the id itself.
 - **Fields AFC cannot hold** (color name, catalog pick, total weight, and the vendor and name
   above where AFC cannot take them) go to HelixScreen's extras namespace
-  `helix-screen-afc-overrides`, read by the same 10 s poll as every lane record; a spool id,
+  `helix-screen-afc-overrides`, one record per lane name (`docs/devel/FILAMENT_SLOT_METADATA.md`),
+  read by the same 10 s poll as every lane record; a spool id,
   material or color found there is ignored.
 - **No Spoolman on AFC** (its status `spoolman` is `false` or null): `SET_SPOOL_ID` does nothing
   and still answers OK (in AFC's AFC_spool.py, cmd_SET_SPOOL_ID runs only with Spoolman configured), so a
@@ -400,7 +436,7 @@ returned it, nothing on that unit owns the obstruction, no lane reset can ever c
 comes out by hand. AFC reaches the same conclusion on the load path: AFC.py raises *"Hub not
 clear when trying to load. Please check that hub does not contain broken filament and is
 clear"*. This case is not exotic; it occurred twice in one evening on the `.112` rig. A recovery
-flow modelled only on "which lane is it" never terminates here.
+flow modeled only on "which lane is it" never terminates here.
 
 **`AFC_LANE_RESET`'s toolhead guard does not actually stop it.** In v1.2.0 (`a06f14d`) the
 hub-clear guard has a `return`; the toolhead guard does not:
@@ -653,7 +689,7 @@ and substring-matches, so `AFC_Brush: Clean Nozzle`, `AFC Brush - Clean nozzle` 
 | `// AFC_Brush: …` (`Clean Nozzle`, `Move to Brush.`, `Y Brush Moves`, `X Brush Moves`) | `brush` |
 | `// AFC_Poop: …` (`Starting poop`, `Move To Purge Location`) | `poop` |
 | `// AFC_Kick: …` | `kick` |
-| `// AFC_Park: Park Toolhead` | *(none)* — AFC's park has no step in the template, so it stays unmatched rather than borrowing a neighbour. Adding it would mean adding a real phase. |
+| `// AFC_Park: Park Toolhead` | *(none)* — AFC's park has no step in the template, so it stays unmatched rather than borrowing a neighbor. Adding it would mean adding a real phase. |
 | `// Smart Park location: N,N.`, `// Moving filament tip N.Nmms`, `// DESCRIBE_COLOR: …`, `// TOOLCHANGE: filament …`, `// Run Current: …`, `// pressure_advance: N`, `//      Change N out of N` | *(none)* |
 
 `// KAMP purge is not using firmware retraction…` does match `poop` via the loose `purg` needle.
@@ -686,7 +722,7 @@ When neither matcher claims a line, `INarrationMatcher::is_narration_drift_candi
 is worth a deduped `debug` log. AFC's answer is deliberately looser than its matchers (any line
 naming `afc` or a `lane` — the hint exists to catch *rewording*, which by definition no matcher
 recognizes) minus the lines it emits every toolchange that have no phase by design (`tool change`,
-`already loaded`, `total change time`, `rotation distance reset`). Grep `[GcodeNarration] no phase
+`toolchange`, `already loaded`, `total change time`, `rotation distance reset`). Grep `[GcodeNarration] no phase
 matched` after an AFC upgrade.
 
 #### Channel 3 — `!!` lane faults, and the position diagram welded to them
@@ -746,21 +782,21 @@ to the int subject `fault_path_segment` and returns the stripped text:
 | `printer.AFC.message` -> `AmsAction::ERROR` -> `AmsPanel` | `AmsLoadingErrorModal` | `ui_panel_ams.cpp` `show_loading_error_modal()` |
 
 All three can fire for the same fault. The graphic itself is `ui_xml/components/fault_path.xml` —
-four labelled checkpoints joined by the three **gaps** between them, all bound to
+four labeled checkpoints joined by the three **gaps** between them, all bound to
 `fault_path_segment` alone; 0 (`PathSegment::NONE`) hides the whole component.
 
 **The gap, not the checkpoint, is what gets marked**, and that is not cosmetic. AFC's own art is
 three sections under four labels (`Spool`→`Lane`, `Lane`→`Hub`, `Hub`→`Toolhead`), which is why it
 is so often misread as being off by one. The source settles it: `did not trigger hub sensor` fires
 *after* `cur_lane.loaded_to_hub = True`, and `pre extruder gear toolhead sensor` fires while homing
-down the bowden past an already-cleared hub. Both are failures *between* checkpoints. Colouring the
+down the bowden past an already-cleared hub. Both are failures *between* checkpoints. Coloring the
 checkpoint red would tell the user the hub failed, about a hub the filament passed cleanly. The one
 exception is `post extruder gear toolhead sensor`, which genuinely fails *at* the toolhead — the
 filament cleared the sensor and jammed in the extruder gears — so `TOOLHEAD` marks the node itself.
 
 Position alone is not enough on its own, though: it says which element differs from its
-neighbours, not that the difference means failure, and red-against-green is precisely the pair a
-colourblind user cannot separate (#1196). So the label row names the failure in words: *Stopped*
+neighbors, not that the difference means failure, and red-against-green is precisely the pair a
+colorblind user cannot separate (#1196). So the label row names the failure in words: *Stopped*
 sits under the failing gap, between the two checkpoint names that bound it, and for `TOOLHEAD`
 *Jammed* takes the toolhead's own label, since that fault happens at a node rather than in a gap.
 Each word is bound to one segment value, so exactly one shows and the strip stays two rows tall.
@@ -830,7 +866,8 @@ punctuation:
 | `clean nozzle`, `cleaning nozzle`, `brush` | `brush` | `config/macros/Brush.cfg` (`AFC_BRUSH`) |
 | `purg`, `poop` | `poop` | `AFC_POOP`, in AFC's shipped `config/macros/` |
 | `kick` | `kick` | `AFC_KICK`, same |
-| `cut` | `cut` | `AFC_CUT`, same |
+| `cut`, a line starting `afc cut ` | `cut` | `AFC_CUT`, same |
+| `tip form` | `form_tip` | extras/AFC_form_tip.py |
 | `retract` | `unload` | `AFC_CUT`'s retract step (#1046) |
 | `to hub`, `feed`, `loading lane` | `feed` | extras/AFC_functions.py, extras/AFC_BoxTurtle.py |
 | `heat` | `heat` | toolhead heat-up narration |
@@ -1101,7 +1138,7 @@ absent from `src/` and `include/`, and is recorded here so the reasoning is not 
 | Bypass Mode | Yes | Hardware sensor (auto-detect on Box Turtle) |
 | Spoolman | Yes | -- |
 | Auto-Heat on Load | Yes | AFC uses `default_material_temps` from config |
-| Dryer | ACE units only | `AFC_ACE_DRY` / `AFC_ACE_DRY_STOP` on AFC's DEV branch (AFC #879; see [ACE Pro units](#ace-pro-units-afc_ace-name-afc_ace2-name)) |
+| Dryer | ACE and Bambu AMS units | `AFC_ACE_DRY` / `AFC_ACE_DRY_STOP` on AFC's DEV branch (AFC #879; see [ACE Pro units](#ace-pro-units-afc_ace-name-afc_ace2-name)); `AFC_BAMBU_HEATER_START` / `AFC_BAMBU_HEATER_STOP` (see [Bambu AMS units](#bambu-ams-units-afc_bambuams-name)) |
 | Device Actions | Yes | Setup, Speed, Toolhead, Maintenance, Hub & Cutter, Purge & Wipe, Print Behavior (see [Device Operations Overlay](FILAMENT_MANAGEMENT.md#device-operations-overlay)) |
 | Tip forming tuning | `ITipForming`, with `[AFC_form_tip]` and `form_tip_cmd: AFC` | `SET_TIP_FORMING` at runtime, `AFC_TOGGLE_MACRO FORM_TIP=` for unloads, AFC.cfg written on Save (`src/printer/ams_backend_afc_tip_forming.cpp`; the tuner is in [CALIBRATION.md](CALIBRATION.md#the-tip-forming-tuner)) |
 | Hub & Cutter settings | `cut`, `cut_dist`, `afc_bowden_length`, `assisted_retract` of the hub the bowden slider sets (`bowden_hub_unlocked`) | Read from and saved, one key at a time, to the file holding that hub's `[AFC_hub <name>]`: AFC.cfg, else any other `AFC/*.cfg`. AFC's installer puts it in the unit's own `AFC/AFC_<unit>.cfg` (templates/AFC_Turtle_1.cfg), reached through printer.cfg's `[include AFC/*.cfg]`, so HelixScreen lists `AFC/` rather than following AFC.cfg's includes (`src/printer/ams_backend_afc_config_files.cpp`) |
@@ -1193,12 +1230,75 @@ backend is an `IDryer`: `get_dryer_info(unit)` answers for the ACE units that ha
 
 | Action | Command |
 |--------|---------|
-| Start | `AFC_ACE_DRY UNIT=<name> TEMP=<°C> DURATION=<minutes>`. Refused while anything is under way (`src/printer/ams_backend_afc_jobs.cpp#dryer_start_gcode_locked`); a stop is not. `FAN` is left at AFC's default: the ACE Pro firmware ignores it and runs its fan at 7000 rpm. `ROTATE=1` is not offered |
+| Start | `AFC_ACE_DRY UNIT=<name> TEMP=<°C> DURATION=<minutes>`. Refused while anything is under way (`src/printer/ams_backend_afc_jobs.cpp#dryer_start_gcode_locked`); a stop is not. `FAN` is left at AFC's default: the ACE Pro firmware ignores it and runs its fan at 7000 rpm. `ROTATE=1` with the overlay's Rotate on, offered where the unit publishes `ace_dry_rotate` |
 | Stop | `AFC_ACE_DRY_STOP UNIT=<name>` |
 | Change temp or time | Stop, then start again with what is left (`src/ui/filament/ui_ams_environment_overlay.cpp#restart_cycle`) |
 
 AFC also registers a `temperature_ace` sensor type for `[temperature_sensor]` sections; such
 a sensor is an ordinary Klipper temperature sensor and needs nothing AFC-specific.
+
+#### Bambu AMS units (`AFC_BambuAMS <name>`)
+
+A Bambu AMS run through AFC by a BridgeBox (AFC_BambuAMS.py on the `BridgeBox`
+branch of [J0eB0l/AFC-Klipper-Add-On](https://github.com/J0eB0l/AFC-Klipper-Add-On)) is a
+unit of type `BambuAMS` whose lanes are `AFC_lane` objects. Its unit object adds the AMS's
+dryer and climate:
+
+| Field | Meaning | Lands on |
+|-------|---------|----------|
+| `has_heater` | Whether the unit can dry: true on an AMS 2 Pro or AMS HT, false on an AMS or AMS lite. Its key is what makes the unit read as a Bambu AMS | `DryerInfo::supported`, with `dry_max_temp` above 0 |
+| `dry_max_temp` | The hottest it dries at, °C: 65 on an AMS 2 Pro, 85 on an AMS HT | `DryerInfo::max_temp_c` |
+| `drying` | A cycle runs | `DryerInfo::active` |
+| `dry_target` | The cycle's setpoint, °C; null with no cycle | `DryerInfo::target_temp_c` |
+| `dry_remaining` / `dry_minutes` | Time left in seconds, rounded up to minutes, and the cycle's length in minutes; null with no cycle | `DryerInfo::remaining_min` / `duration_min` |
+| `dry_rotate` | 1 while the cycle turns the spools | `DryerInfo::rotating`: the overlay shows Rotate on, so a cycle it restarts still turns them |
+| `temperature` / `humidity` | The box's readings | `AmsUnit::environment`; the temperature is also `DryerInfo::current_temp_c` |
+| `ams_model` | The hardware: `ams1`, `ams2`, `ht`, `lite`, or `boxed` for an AMS of unknown generation | `AmsUnit::model`, which picks the unit's drawing |
+| `fw_version` / `fw_model` | The firmware the unit reports; null until it answers. A BMCU runs as an `ams1`, but its firmware is `AMS08` at version 10 or later, or at 00.00.00.00 (`afc::is_bmcu_firmware`) | `AmsUnit::model` reads `bmcu` |
+
+`afc::parse_unit_object` reads them into `afc::BambuUnitDelta`, and
+`AmsBackendAfc::apply_bambu_unit` keeps them per unit. A unit with no heater still
+publishes its climate, so it shows as a passive box. A null `temperature` or `humidity` drops
+the reading. The dryer takes 35 °C up to `dry_max_temp` and up to 24 hours: AFC refuses a `TIME`
+over 1440 minutes, while the 35 °C floor is HelixScreen's own (AFC takes any `TEMP` from 0).
+
+| Action | Command |
+|--------|---------|
+| Start | `AFC_BAMBU_HEATER_START UNIT=<name> TEMP=<°C> TIME=<minutes>`, and `ROTATE=1` with the overlay's Rotate on. The unit turns every spool free to spin (AFC drops the flag while a lane has filament in the feeder), so the dryer reports `supports_rotation` without `supports_gate_selection` and the overlay offers Rotate with no lane chips |
+| Stop | `AFC_BAMBU_HEATER_STOP UNIT=<name>` |
+| Change temp or time | The overlay stops the cycle and starts it again with what it shows |
+
+#### Filament switches (`AFC_BridgeBox_switch <name>`)
+
+A filament switch (AFC_BridgeBox_switch.py on the `BridgeBox-Switch` branch of the
+same fork) routes the lanes of the units on its two inlets to either of two extruders, its
+outlets. It is not a unit: `required_status_objects()` subscribes it for `answering`,
+`calibrated`, `outlets` (outlet letter to AFC extruder) and `lanes` (lane to the AFC
+extruder it loads into now), which `afc::parse_switch` reads.
+
+Through `ILoadHeadChoice`, `AmsBackendAfc::load_heads_for_slot()` offers a lane on a switch that answers and is
+calibrated both outlets' heads, the one the lane feeds now first. It offers nothing where an
+outlet is on no head the backend knows. With two heads offered, the AMS panel's Load
+(`AmsOperationSidebar::handle_load_with_preheat`) asks which before anything moves, and
+`load_into_head()` runs that one load with the pick in its `JobRequest`, so nothing of it is left
+for a later load, refused or not. Picking the other head sends two scripts:
+
+```
+AFC_BRIDGEBOX_SWITCH_ASSIGN LANE=<lane> EXTRUDER=<extruder> UNLOAD=1
+CHANGE_TOOL LANE=<lane>
+```
+
+The assign moves the lane to that extruder, unloading it first where it is loaded, and AFC
+keeps the choice outside a print. Outside a print a refused assign raises, which ends the load.
+In a paused print AFC reports the refusal as its own error and still answers ok
+(AFC_BridgeBox_switch.py `_refuse`), so Klipper's answer proves nothing: `AmsBackendAfc::send_job()`
+sends the assign alone, waits with `M400` until Klipper's queue is through, asks for the switch's
+`lanes` and `pause_resume`, and sends the `CHANGE_TOOL` only when they show the lane on the picked
+head's extruder. Otherwise the load ends in ERROR and nothing is loaded. The assign can take
+minutes, so the print is checked again: a load asked for in a paused print ends the same way once
+the print is no longer paused (a Resume from any screen), as does any load while a print runs, and
+an assign that outlasts its command timeout, once Klipper is through it. Picking the head the lane
+feeds now sends the load alone.
 
 #### Spool tags from ACE and CFS units
 
@@ -1214,13 +1314,20 @@ view and Reset to tag work as on the native ACE and CFS backends. A TD-1 scan is
 measurement (`scanned_color_rgb`), shown on the editor's own Measured row. AFC applies a tag itself (`SET_COLOR` / `SET_MATERIAL` /
 `SET_SPOOL_ID`), so nothing here writes one back.
 
+#### Scanning a tag on request (`AFC_RFID_scan`)
+
+The `AFC_RFID_scan` object's `lanes` names every lane with a tag reader, each true while a read
+can run. The backend answers `IRfidScan` (`include/ams_rfid_scan.h`) from it: **Scan Spool Tag**
+in the slot menu shows on those lanes and sends `AFC_RFID_SCAN LANE=<lane>`. What it reads
+arrives as the lane's ordinary spool data.
+
 #### Unit drawings
 
 The `kShellRows` table in `src/ui/filament/ams_unit_shell.cpp` matches AFC's type token at the
 start of the unit's name: an `ACE <name>` or `ACE2 <name>` unit draws as the ACE Pro (one
 drawing serves the ACE Pro and the ACE Pro 2), and a `CFS <name>` unit as the CFS. A
-`Claymore` unit keeps the generic tray: no drawing of it exists, and the HTLF drawing is
-deliberately not matched to it. A `canvas <name>` unit draws as the Elegoo CANVAS.
+`Claymore <name>` unit (the HTLF 2) has its own drawing, and `AFC_BambuAMS` and BMCU units
+draw as the model AFC reports. A `canvas <name>` unit draws as the Elegoo CANVAS.
 
 #### Elegoo CANVAS (`AFC_canvas <name>`)
 
@@ -1342,9 +1449,9 @@ Only one of the three missing capabilities is unavailable by any other route:
 |---|---|---|
 | Filament name / vendor | **Available** — `SpoolmanManager::find_identity()` resolves them from the lane's `spool_id`, and `resolve_filament_label()` (`ams_state.cpp`) already consumes it. Bundle L53W5PKG rendered "LDO Industry Blue" on a pre-1.2.0 lane. | Needs the upgrade |
 | Weights | Available — the Spoolman poll updates slot weights directly | Needs the upgrade |
-| Multi-colour swatch | **Needs the upgrade.** The automatic lane sync only ever takes `multi_color_hexes` from `lane_data`; `apply_spool_to_slot()`, the one path that copies Spoolman's copy of it, serves manual external-spool assignment rather than the AFC lane refresh. | Needs the upgrade |
+| Multi-color swatch | **Needs the upgrade.** The automatic lane sync only ever takes `multi_color_hexes` from `lane_data`; `apply_spool_to_slot()`, the one path that copies Spoolman's copy of it, serves manual external-spool assignment rather than the AFC lane refresh. | Needs the upgrade |
 
-So the toast leads with multi-colour and qualifies names as needing Spoolman otherwise. It is
+So the toast leads with multi-color and qualifies names as needing Spoolman otherwise. It is
 deliberately **not** branched on `is_spoolman_available()`: the feature probe and Spoolman
 discovery both land during startup with no ordering guarantee, and the notice is latched to
 fire once ever, so a mis-timed read would pin the wrong variant permanently.
@@ -1355,7 +1462,7 @@ AFC's `lane_data_enabled` reports whether Moonraker has the (now unused) `[lane_
 section, not whether the namespace holds data; `send_lane_data()` writes regardless. A
 live BoxTurtle on 2026-07-26 had `lane_data_enabled=false` with a fully populated
 namespace. Lanes are initialized from `PrinterCapabilities` discovery first, so the query
-only ever supplements colours / materials / spool ids; a missing namespace just errors and
+only ever supplements colors / materials / spool ids; a missing namespace just errors and
 the probe stays silent.
 
 ---

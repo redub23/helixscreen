@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Prints a shipped toolpath (toolpath_print.h) on this printer: which filament it prints
-// from, whether the printer can print it now, writing the file, uploading it, starting it
-// and following its job. Whoever owns one decides what each event means to its screen.
-// Main thread only.
+// Prints a shipped toolpath (toolpath_print.h), or a file its owner generates, on this printer:
+// which filament it prints from, whether the printer can print it now, writing the file, uploading
+// it, starting it and following its job. Whoever owns one decides what each event means to its
+// screen. Main thread only.
 
 #include "async_lifetime_guard.h"
 #include "core/observer_guard.h"
@@ -35,6 +35,7 @@ enum class ToolpathRefusal : int {
     JobHoldsMachine,
     NotReady,
     StartCommands, ///< test_print_start_refusal() says why
+    NoPreset,      ///< the loaded filament fits no preset and none is picked
 };
 
 /// Keeps the printer's own acceleration limit across every print of a shipped toolpath, the
@@ -62,6 +63,10 @@ class ToolpathAccelLimit {
     /// Takes @p own, read while no job runs, as the limit to put back. A limit read during
     /// one may be what homing or the start macro set for itself.
     void remember(double own);
+    /// The printer's own limit as last read; 0: unknown.
+    [[nodiscard]] double own() const {
+        return own_;
+    }
 
   private:
     void on_print_state(PrintJobState job);
@@ -90,6 +95,11 @@ class ToolpathPrinter {
         std::string asset;           ///< the toolpath, under the data root
         std::string thumbnail_asset; ///< its thumbnail comment block; empty for none
         std::string filename;        ///< uploaded and printed under this name
+        /// Writes the whole file for a print made on the printer's own numbers, in place of
+        /// model, asset and thumbnail. Runs off the main thread: it must own what it uses.
+        std::function<std::string(const toolpath::PrintJob&)> generate;
+        /// Why generate had no file for the printer's numbers, ready to show.
+        std::string no_file_text;
         bool clear_skew = false;
         /// Keep the uploaded file once its print has ended.
         bool keep_file = false;
@@ -108,10 +118,12 @@ class ToolpathPrinter {
 
     // The filament
 
+    /// Back to what is loaded, for a test that opens: the filament picked last time may be gone.
+    void forget_filament_picks();
     void select_preset(int slot);
-    [[nodiscard]] int preset() const {
-        return preset_;
-    }
+    /// The preset picked, else the one that fits the loaded filament: -1 when none does. The
+    /// first when the loaded filament is not known.
+    [[nodiscard]] int preset() const;
     /// The lanes a part can print from: loaded, reachable by a tool, and with known
     /// temperatures. Empty without a filament system, while it is bypassed, and on a tool
     /// changer, where the part prints from the mounted head: the presets apply there.
@@ -160,6 +172,9 @@ class ToolpathPrinter {
   private:
     [[nodiscard]] bool job_holds() const;
     void write(const toolpath::PrintJob& job, const std::string& dir);
+    void write_generated(const toolpath::PrintJob& job, const std::string& out);
+    void written(bool ok, uint64_t gen, const std::string& local_path,
+                 const std::string& reason = {});
     void upload(const std::string& local_path);
     void start();
     void fail(const std::string& reason);
@@ -169,7 +184,7 @@ class ToolpathPrinter {
 
     PrinterState& state_;
     Events events_;
-    int preset_ = 0;
+    std::optional<int> preset_;
     std::optional<int> lane_;
     std::optional<int> marks_lane_;
     Request request_;

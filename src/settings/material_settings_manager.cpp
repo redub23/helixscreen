@@ -100,7 +100,7 @@ void MaterialSettingsManager::init() {
     load_from_overlay();
     load_presets_from_config();
     initialized_ = true;
-    spdlog::info("[MaterialSettingsManager] Initialized with {} override(s)", overrides_.size());
+    spdlog::debug("[MaterialSettingsManager] Initialized with {} override(s)", overrides_.size());
 }
 
 const filament::MaterialOverride*
@@ -379,7 +379,8 @@ void MaterialSettingsManager::clear_preset_filament(int index) {
 namespace {
 
 constexpr const char* kColdPullPath = "/cold_pull";
-constexpr const char* kColdPullMaterialKeys[kColdPullMaterialCount] = {"pla", "nylon", "cleaning"};
+constexpr const char* kColdPullMaterialKeys[kColdPullMaterialCount] = {"pla", "nylon", "cleaning",
+                                                                       "petg"};
 /// A stored temperature above this is corrupt, not a hot nozzle.
 constexpr int kMaxStoredNozzleC = 500;
 

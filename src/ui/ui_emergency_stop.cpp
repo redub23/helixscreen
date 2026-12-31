@@ -21,6 +21,7 @@
 #include "firmware_fault_codes.h"
 #include "gcode_error_router.h"
 #include "helix_psram_attr.h"
+#include "led/led_auto_state.h"
 #include "lvgl.h"
 #include "notice.h"
 #include "power_device_state.h"
@@ -30,6 +31,7 @@
 #include "printer_print_state.h"
 #include "printer_recovery_service.h"
 #include "printer_state.h"
+#include "safety_settings_manager.h"
 
 #include <spdlog/spdlog.h>
 
@@ -133,6 +135,8 @@ EmergencyStopOverlay& EmergencyStopOverlay::instance() {
 void EmergencyStopOverlay::init(PrinterState& printer_state, IMoonrakerAPI* api) {
     printer_state_ = &printer_state;
     api_ = api;
+    helix::led::LedAutoState::instance().set_expected_restart_probe(
+        [] { return EmergencyStopOverlay::instance().is_expected_restart(); });
     spdlog::debug("[EmergencyStop] Initialized with dependencies");
 }
 
@@ -148,6 +152,7 @@ void EmergencyStopOverlay::init_subjects() {
 
     // Initialize visibility subject (default hidden)
     UI_MANAGED_SUBJECT_INT(estop_visible_, 0, "estop_visible", subjects_);
+    UI_MANAGED_SUBJECT_INT(machine_held_, 0, "machine_held", subjects_);
 
     // Recovery dialog subjects (bound in klipper_recovery_dialog.xml)
     UI_MANAGED_SUBJECT_STRING(recovery_title_subject_, recovery_title_buf_, "Printer Shutdown",
@@ -244,6 +249,7 @@ void EmergencyStopOverlay::deinit_subjects() {
     klippy_state_observer_.reset();
     klippy_message_observer_.reset();
     wizard_observer_.reset();
+    always_visible_observer_.reset();
 
     // Same reasoning as the dialog pointers above, one level up: init() stored
     // borrowed pointers, and neither object survives what this runs ahead of.
@@ -423,11 +429,17 @@ void EmergencyStopOverlay::create() {
     wizard_observer_ = observe<int>(
         &get_wizard_active_subject(), this,
         [](EmergencyStopOverlay* self, int active) {
+            self->update_visibility();
             if (!active) {
                 self->surface_reported_klippy_fault();
             }
         },
         get_app_globals_subjects_lifetime());
+
+    always_visible_observer_ = observe<int>(
+        SafetySettingsManager::instance().subject_estop_always_visible(), this,
+        [](EmergencyStopOverlay* self, int /*always*/) { self->update_visibility(); },
+        SafetySettingsManager::instance().get_subjects_lifetime());
 
     // Initial visibility update
     update_visibility();
@@ -452,14 +464,26 @@ void EmergencyStopOverlay::update_visibility() {
     const auto lifecycle = printer_state_->print_state().get_print_lifecycle();
 
     // A script the app sent holds the machine with no job to report it.
-    int new_value = (job_holds_machine(lifecycle) || machine_busy_count_ > 0) ? 1 : 0;
-    int current_value = lv_subject_get_int(&estop_visible_);
+    const int held = (job_holds_machine(lifecycle) || machine_busy_count_ > 0) ? 1 : 0;
+    // "Always show E-Stop" stays out of setup and touch calibration, which cover
+    // the navbar and the button kept over it.
+    const bool always = SafetySettingsManager::instance().get_estop_always_visible() &&
+                        !is_wizard_active() && !navbar_covered_;
+    const int visible = (held || always) ? 1 : 0;
 
-    if (new_value != current_value) {
-        lv_subject_set_int(&estop_visible_, new_value);
-        spdlog::debug("[EmergencyStop] Visibility changed: {} (lifecycle={})", new_value,
-                      static_cast<int>(lifecycle));
+    // Unchanged values notify nobody. Held goes first, so a button that appears
+    // is never briefly grayed out for a job.
+    lv_subject_set_int(&machine_held_, held);
+    if (lv_subject_get_int(&estop_visible_) != visible) {
+        lv_subject_set_int(&estop_visible_, visible);
+        spdlog::debug("[EmergencyStop] Visibility changed: {} (lifecycle={}, held={})", visible,
+                      static_cast<int>(lifecycle), held);
     }
+}
+
+void EmergencyStopOverlay::set_navbar_covered(bool covered) {
+    navbar_covered_ = covered;
+    update_visibility();
 }
 
 void EmergencyStopOverlay::acquire_machine_busy() {
@@ -504,8 +528,8 @@ bool EmergencyStopOverlay::advance_lock_hold() {
     if (!lock_hold_armed_) {
         return false;
     }
-    // The job ended under the finger: the button is hidden and an idle printer
-    // has nothing to stop.
+    // The button left the screen under the finger (the job ended and it does not
+    // stay up when idle), so the hold stops nothing.
     if (lv_subject_get_int(&estop_visible_) == 0) {
         reset_lock_hold();
         return false;
@@ -945,6 +969,10 @@ void EmergencyStopOverlay::recovery_recheck_cb(lv_timer_t* /*timer*/) {
 
     spdlog::info("[KlipperRecovery] Expected-restart window ended with {} still pending",
                  recovery_reason_str(static_cast<RecoveryReason>(pending)));
+    if (inst.recovery_recheck_retries_ == 0) {
+        // The status lights held back their error state for the same window.
+        helix::led::LedAutoState::instance().evaluate();
+    }
     // Already on the main thread: this is an lv_timer callback.
     if (inst.show_recovery_for_main(static_cast<RecoveryReason>(pending))) {
         inst.recovery_recheck_retries_ = 0;
@@ -1348,13 +1376,13 @@ void EmergencyStopOverlay::advanced_estop_clicked(lv_event_t* e) {
 void EmergencyStopOverlay::advanced_restart_klipper_clicked(lv_event_t* e) {
     LV_UNUSED(e);
     spdlog::info("[Advanced] Restart Klipper clicked from Advanced panel");
-    EmergencyStopOverlay::instance().restart_klipper();
+    EmergencyStopOverlay::instance().request_restart(RestartKind::Klipper);
 }
 
 void EmergencyStopOverlay::advanced_firmware_restart_clicked(lv_event_t* e) {
     LV_UNUSED(e);
     spdlog::info("[Advanced] Firmware Restart clicked from Advanced panel");
-    EmergencyStopOverlay::instance().firmware_restart();
+    EmergencyStopOverlay::instance().request_restart(RestartKind::Firmware);
 }
 
 void EmergencyStopOverlay::advanced_restart_moonraker_clicked(lv_event_t* e) {
@@ -1374,24 +1402,42 @@ void EmergencyStopOverlay::advanced_restart_moonraker_clicked(lv_event_t* e) {
 void EmergencyStopOverlay::home_firmware_restart_clicked(lv_event_t* e) {
     LV_UNUSED(e);
     spdlog::info("[Home] Firmware Restart clicked from Home panel");
+    EmergencyStopOverlay::instance().request_restart(RestartKind::Firmware);
+}
 
-    // If Klipper is in SHUTDOWN or ERROR, restart immediately (no confirmation needed —
-    // printer is already stopped). For READY or STARTUP, show confirmation since
-    // restarting could interrupt active operations or connection attempts.
-    lv_subject_t* klippy = lv_xml_get_subject(nullptr, "klippy_state");
-    int klippy_val = klippy ? lv_subject_get_int(klippy) : 0;
-    bool in_error_state = (klippy_val == static_cast<int>(KlippyState::SHUTDOWN) ||
-                           klippy_val == static_cast<int>(KlippyState::ERROR));
-
-    if (in_error_state) {
-        EmergencyStopOverlay::instance().firmware_restart();
-    } else {
-        helix::ui::modal_confirm(
-            lv_tr("Restart Firmware?"),
-            lv_tr("This will restart Klipper firmware. Any active operations will be interrupted."),
-            ModalSeverity::Warning, lv_tr("Restart"),
-            [] { EmergencyStopOverlay::instance().firmware_restart(); });
+void EmergencyStopOverlay::request_restart(RestartKind kind) {
+    if (refuse_restart_in_flight()) {
+        return;
     }
+
+    auto send = [kind] {
+        auto& instance = EmergencyStopOverlay::instance();
+        kind == RestartKind::Klipper ? instance.restart_klipper() : instance.firmware_restart();
+    };
+
+    // A halted Klipper has nothing left to interrupt. SHUTDOWN is also the subject's
+    // placeholder before the first report, when a job may well be running.
+    bool job_at_risk = false;
+    if (printer_state_) {
+        const auto klippy = static_cast<KlippyState>(
+            lv_subject_get_int(printer_state_->network_state().get_klippy_state_subject()));
+        if (printer_state_->network_state().klippy_state_reported() &&
+            (klippy == KlippyState::SHUTDOWN || klippy == KlippyState::ERROR)) {
+            send();
+            return;
+        }
+        job_at_risk =
+            lv_subject_get_int(printer_state_->print_state().get_job_holds_machine_subject()) != 0;
+    }
+
+    const bool klipper = kind == RestartKind::Klipper;
+    const char* body =
+        job_at_risk ? lv_tr("This will restart Klipper. The running print will be lost.")
+        : klipper   ? lv_tr("This will restart Klipper.")
+                    : lv_tr("This will restart Klipper firmware. Any active operations will be "
+                              "interrupted.");
+    helix::ui::modal_confirm(klipper ? lv_tr("Restart Klipper?") : lv_tr("Restart Firmware?"), body,
+                             ModalSeverity::Warning, lv_tr("Restart"), send);
 }
 
 namespace helix {

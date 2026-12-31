@@ -93,7 +93,7 @@ A handler that runs on the faulting stack has no room when that stack is what ov
 
 A crash signal the handler never caught gets a minimal record from `helix-watchdog` (`recorded_by:watchdog`, no backtrace). So does a SIGKILL (the OOM killer, a stop timeout, a `kill -9`) unless the watchdog was asked to stop or the app left the update-restart marker: `name:SIGKILL`, `uptime`, and `kill_*` lines holding only numbers read unprivileged when the watchdog reaps the app (MemTotal/MemAvailable, memory PSI avg10, peak RSS from `wait4`, OOM-kill counter deltas from `/proc/vmstat` and the cgroup's `memory.events`). `kill_cause` names the OOM killer only when one of those counters moved; otherwise it is `unknown`. Which OOM killer (`src/diagnostics/crash_record.cpp#oom_scope`): the kernel report's constraint decides when it was read, `oom_kill_in_cgroup` for `CONSTRAINT_MEMCG` (or a "Memory cgroup out of memory" kill line) and `oom_kill_on_system` for any other; without it, the cgroup's `oom` (limit hit) counter. The cgroup's `oom_kill` cannot decide: a machine-wide OOM's kill of the app counts there too, so every install in a non-root cgroup (a systemd service) would read as a cgroup kill. After an OOM kill the watchdog also reads the kernel log (as `dmesg` does, so it needs root or `dmesg_restrict` off) for the report that ended by killing the app, and records `kill_oom_invoker` (the task whose allocation invoked the OOM killer), `kill_oom_function` (a kworker's work function, else the first call-trace frame past the allocator), `kill_oom_order`, `kill_oom_constraint` (the `oom-kill:` line's `CONSTRAINT_*`), `kill_oom_memcg` (its `oom_memcg`, the cgroup whose limit was hit) and `kill_oom_memcg_limit_kb` (the report's `memory: usage ..., limit N kB` line), with `kill_cgroup_mem_peak_kb` (the app's own cgroup's `memory.peak`, read at the reaping wherever the app runs in a non-root cgroup on Linux 5.19 or later), cut to a plain charset so a task name cannot forge a record line (`src/diagnostics/crash_record.cpp#feed`). It also keeps that whole report as `kill_oom_report:` lines (printable ASCII, at most `kOomReportMaxLines` (400) lines plus the closing ones), so the Mem-Info, free lists and task table outlive a reboot that empties the kernel log; the debug bundle moves them out of `crash_txt` into `kill_oom_report` (prestonbrown/helixscreen#2314). Two more readings separate a full machine from free memory the failed allocation could not use: MemFree, CmaTotal, CmaFree, Shmem and AnonPages from the same `/proc/meminfo` read (`kill_mem_free_kb`, `kill_mem_cma_total_kb`, `kill_mem_cma_free_kb`, `kill_mem_shmem_kb`, `kill_mem_anon_kb`; MemAvailable counts free CMA, which an unmovable kernel allocation cannot use), and the app's GPU memory, which RSS leaves out. A dead process's fdinfo is gone, so the watchdog waits on the child through a pidfd and reads its `/dev/dri` fds' `/proc/<pid>/fdinfo` every `kGpuSampleIntervalMs` (5 s): `kill_gpu_drivers` (each `drm-driver`, or the node name where the kernel prints no DRM fdinfo stats), `kill_gpu_mem_kb` (the last sample, summed `drm-resident-*`, else `drm-total-*`, else `drm-memory-*`, once per `drm-client-id`) and `kill_gpu_mem_peak_kb` (`src/diagnostics/crash_record.cpp#read_gpu_memory`). A kernel before 5.3 has no pidfd, and its watchdog takes no samples; nor does one whose app has opened no `/dev/dri` node after a minute. A stop request is checked before every wait and after every sample (`src/diagnostics/crash_record.cpp#wait_for_child`). Every record the watchdog or the app writes carries `boot_id:` (`/proc/sys/kernel/random/boot_id`), so a bundle can tell a crash in this boot from one before a reboot. A record too large for the filesystem (ENOSPC, a file size limit) is written again without its `kill_oom_report:` lines (`src/diagnostics/crash_record.cpp#write_record_if_absent`). `read_crash_file()` reads `kill_cause`, the invoker, function and order, and every `kill_*` number and the GPU drivers into the report JSON (`CrashReporter::report_to_json`), and the worker files the kill as one (§ GitHub Issue Format). An app started without the watchdog (PAXX's own U1 package) gets no such record.
 
-The OOM killer's kills come in bursts: the first victim rarely frees what the failing allocation needs (on a kernel without compaction, an order-3 request can fail with tens of MB free in smaller blocks). A relaunch inside the burst is the next victim, so after a kill by the machine's OOM killer the watchdog shows the recovery dialog as for any crash, then holds the relaunch until `/proc/vmstat`'s `oom_kill` has not moved for `kOomFirstQuietSec` (30 s) while the app's kill is the only one, or `kOomQuietSec` (45 s) from the latest kill once another follows, at most `kOomSettleMaxSec` (180 s) after the death, logging each further kill and why it went on (`include/watchdog_restart_policy.h#observe`). The time the dialog was up counts toward the wait, and the splash is shown for the rest on boards that have one (`src/helix_watchdog.cpp#settle_before_relaunch`). A kill bounded by a memory cgroup's limit (`oom_scope` is `Cgroup`) has no episode to wait out: the rest of the machine has memory (`src/diagnostics/crash_record.cpp#killed_by_system_oom`). An OOM kill counts as the app's only when the kernel log, if readable, names its pid (`kill_oom_victim_logged`); an OOM kill of another process during the run leaves `kill_cause:unknown`.
+The OOM killer's kills come in bursts: the first victim rarely frees what the failing allocation needs (on a kernel without compaction, an order-3 request can fail with tens of MB free in smaller blocks). A relaunch inside the burst is the next victim, so after a kill by the machine's OOM killer the watchdog shows the recovery dialog as for any crash, then holds the relaunch until `/proc/vmstat`'s `oom_kill` has not moved for `kOomFirstQuietSec` (30 s) while the app's kill is the only one, or `kOomQuietSec` (45 s) from the latest kill once another follows, at most `kOomSettleMaxSec` (180 s) after the death, logging each further kill and why it went on (`include/watchdog_restart_policy.h#observe`). The time the dialog was up counts toward the wait, and the splash is shown for the rest on boards that have one (`src/helix_watchdog.cpp#settle_before_relaunch`). After either kind of OOM kill, the recovery dialog (`src/helix_watchdog.cpp#create_crash_dialog`) and the crash report dialog after the relaunch (`src/ui/notify/ui_crash_report_modal.cpp#show_modal`) say in words whether the machine ran out of memory or a memory cgroup's limit was reached, in place of the signal line. A kill bounded by a memory cgroup's limit (`oom_scope` is `Cgroup`) has no episode to wait out: the rest of the machine has memory (`src/diagnostics/crash_record.cpp#killed_by_system_oom`). An OOM kill counts as the app's only when the kernel log, if readable, names its pid (`kill_oom_victim_logged`); an OOM kill of another process during the run leaves `kill_cause:unknown`.
 
 ---
 
@@ -107,7 +107,7 @@ Priority order - first success wins:
 
 ```
 Device → POST crash.helixscreen.org/v1/report → CF Worker → GitHub Issues API
-         (X-API-Key header)                      (GITHUB_TOKEN secret)
+         (X-API-Key header)                      (GitHub App)
 ```
 
 Uses the shared telemetry ingest key (`INGEST_API_KEY`). Not a true secret - it's baked into the binary to prevent casual spam, not to authenticate individual devices.
@@ -314,9 +314,15 @@ Set via `wrangler secret put`:
 | Secret | Purpose |
 |--------|---------|
 | `INGEST_API_KEY` | Shared with telemetry worker - validates device requests |
-| `GITHUB_TOKEN` | GitHub PAT with Issues: Read and write scope |
+| `GITHUB_APP_PRIVATE_KEY` | Private key (PEM) of the GitHub App that files the issues (`GITHUB_APP_ID` is a plain var) |
+| `ADMIN_API_KEY` | Reads, lists and replaces debug bundles (`X-Admin-Key`) |
+| `RESEND_API_KEY` | Sends the notification email; skipped when unset |
 
 `GITHUB_REPO` is set as a plain var in `wrangler.toml` (not a secret).
+
+### Rate Limits
+
+Per IP: 5 crash reports and 3 debug bundles per 60 seconds (`server/crash-worker/wrangler.toml`).
 
 ### Release-Version Gate
 
@@ -357,10 +363,10 @@ Node 20 or newer.
 
 ### Deduplication
 
-Before filing, the worker looks for an open `crash`-labelled issue whose body
+Before filing, the worker looks for an open `crash`-labeled issue whose body
 carries the same fingerprint (`findExistingIssue`); a hit gets an "Additional
-occurrence" comment instead of a new issue. The search matches the labelled
-`Fingerprint: ...` line rather than the bare key - GitHub tokenises the query,
+occurrence" comment instead of a new issue. The search matches the labeled
+`Fingerprint: ...` line rather than the bare key - GitHub tokenizes the query,
 and a symbol-keyed fingerprint also appears in the backtrace table of every
 issue whose crash merely passed through that function.
 
@@ -371,7 +377,7 @@ The fingerprint (`crashFingerprint`, `server/crash-worker/src/github-app.ts`) is
 gcode_viewer_occluder_delete_cb/0.99.116
 ```
 
-The symbol is normalised first - `+0x18` offset, GCC clone/specialisation
+The symbol is normalized first - `+0x18` offset, GCC clone/specialization
 suffixes (`[clone .lto_priv.0]`, `.isra.0`) and the C++ parameter list all come
 off, since each of those moves between architectures and between builds of the
 same source.
@@ -422,7 +428,9 @@ The worker creates issues with:
 cd server/crash-worker
 npm install
 wrangler secret put INGEST_API_KEY   # same key as telemetry
-wrangler secret put GITHUB_TOKEN     # GitHub PAT
+wrangler secret put GITHUB_APP_PRIVATE_KEY
+wrangler secret put ADMIN_API_KEY
+wrangler secret put RESEND_API_KEY
 wrangler deploy
 ```
 
@@ -525,11 +533,3 @@ Not all backtrace frames come from the main binary - some are in shared librarie
 - The Python telemetry tool (`scripts/telemetry-crashes.py`) has equivalent logic via `is_shared_lib_addr()`.
 
 Shared library frames are expected in crash backtraces - they indicate the crash unwind passed through system code (e.g., `__libc_start_main`, signal handlers).
-
----
-
-## Future Enhancements
-
-- **Rate limiting**: handled by the Worker's CF Rate Limiting binding (5 requests/IP/60s).
-- **Printer/Klipper info**: Populate `printer_model` and `klipper_version` if Moonraker connection is available at crash report time.
-- **Input sanitization**: Validate/truncate crash data fields in the worker before creating GitHub issues.

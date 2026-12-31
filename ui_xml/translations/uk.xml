@@ -63,12 +63,8 @@
   <translation tag="%s uses %s, which has filament but no material set. A calibration this print runs needs it."/>
   <translation tag="%s: %.0fg of %.0fg needed"/>
   <translation tag="%u layers"/>
-  <translation tag="%zu Spool"/>
-  <translation tag="%zu Spools"/>
   <translation tag="%zu events queued"/>
   <translation tag="%zu plugins failed to load"/>
-  <translation tag="%zu/%zu Spool"/>
-  <translation tag="%zu/%zu Spools"/>
   <translation tag="&apos;{}&apos; already exists. Replace the stored mesh?"/>
   <translation tag="&apos;{}&apos; and &apos;{}&apos; already exist. Replace the stored meshes?"/>
   <translation tag="(Auto: {})"/>
@@ -82,6 +78,7 @@
   <translation tag="(repeated {} times)"/>
   <translation tag="(too many folders to list them all)"/>
   <translation tag="(unnamed)"/>
+  <translation tag="* The firmware&apos;s own pick"/>
   <translation tag="+ Add"/>
   <translation tag="+ Add Preset"/>
   <translation tag="+ Add Printer"/>
@@ -92,7 +89,6 @@
   <translation tag=", also {}"/>
   <translation tag="- Check [resonance_tester] in printer.cfg"/>
   <translation tag="- Ensure ADXL345 is connected"/>
-  <translation tag="- Try Measure Noise first"/>
   <translation tag="-- A"/>
   <translation tag="-- V"/>
   <translation tag="-- W"/>
@@ -202,6 +198,7 @@
   <translation tag="A buzzer or speaker for alerts and sounds. Set what plays in the sound settings."/>
   <translation tag="A calibration is waiting to continue. Open it from Calibration."/>
   <translation tag="A camera Moonraker streams. Add the camera widget to the home screen to watch it, and see it during a print."/>
+  <translation tag="A careful guess: no limit is known"/>
   <translation tag="A clean taper. Save these values."/>
   <translation tag="A cold pull is already running."/>
   <translation tag="A command is malformed or names a device that does not exist."/>
@@ -237,12 +234,14 @@
   <translation tag="A large file can take a minute."/>
   <translation tag="A left, B right"/>
   <translation tag="A light knock with a knuckle teaches the toolhead&apos;s own ringing, so it is never read as a belt. Skip it if you like."/>
+  <translation tag="A limit of the printer changed, and the range with it. Check it, then print again."/>
   <translation tag="A load was asked for while the toolhead holds filament the Box has no record of."/>
   <translation tag="A lower, B upper"/>
   <translation tag="A macro already sets a skew of its own. Remove that line, then try again.&#10;&#10;{}"/>
   <translation tag="A macro printed stray template text &apos;{}&apos;: check its Jinja tags"/>
   <translation tag="A macro that wipes the nozzle. HelixScreen can run it before a print from the pre-print options."/>
   <translation tag="A material preset sets the bed and chamber along with the nozzle; off, it heats only the nozzle. A preheat macro that handles heating sets whatever heaters it sets"/>
+  <translation tag="A memory limit was reached, so HelixScreen was closed."/>
   <translation tag="A motor IO pin couldn&apos;t be restored. Power-cycle the printer to recover"/>
   <translation tag="A motor driver reported a fault such as overheating or a short."/>
   <translation tag="A motor&apos;s parameters couldn&apos;t be written. Power-cycle the printer to retry"/>
@@ -438,6 +437,7 @@
   <translation tag="After running the commands, tap Check Again below."/>
   <translation tag="After the cut and retract, the toolhead sensor still sees filament: the cut failed, the tip is stuck in the gears, or the sensor is dirty."/>
   <translation tag="After unload"/>
+  <translation tag="After: {}"/>
   <translation tag="Afterwards, Vertical Artifact Check in this menu shows how much it helped."/>
   <translation tag="Air filter"/>
   <translation tag="Alarm"/>
@@ -475,6 +475,7 @@
   <translation tag="Also waiting to be saved: {}. Save and Discard include them."/>
   <translation tag="Always Show Bypass Spool"/>
   <translation tag="Always show Android navigation bar instead of using gestures"/>
+  <translation tag="Always show E-Stop"/>
   <translation tag="Amber: the reading disagrees with where the filament should be."/>
   <translation tag="Ambient Transfer"/>
   <translation tag="AmsIdentify"/>
@@ -523,6 +524,8 @@
   <translation tag="App Background"/>
   <translation tag="App startup encountered an error. Some features may be unavailable."/>
   <translation tag="Appearance"/>
+  <translation tag="Applied for now. Save it, or the next print goes back to the old height."/>
+  <translation tag="Applied for now. The next print goes back to the old height."/>
   <translation tag="Applied for this session only: {}"/>
   <translation tag="Applied to {} as linear_advance, the nonlinear model&apos;s high-speed slope. Klipper forgets it on restart: enter {} as linear_advance in the extruder&apos;s config section."/>
   <translation tag="Applied to {}. Klipper forgets it on restart: enter {} as Pressure advance in your slicer&apos;s filament profile, or save it to the spool."/>
@@ -544,6 +547,9 @@
   <translation tag="Are you sure you want to cancel this print? All progress will be lost."/>
   <translation tag="Are you sure? This will power off or restart the printer."/>
   <translation tag="Are you sure? This will power off or restart this device."/>
+  <translation tag="Around OrcaSlicer&apos;s limit for this material"/>
+  <translation tag="Around your saved limit"/>
+  <translation tag="Around your toolhead&apos;s limit"/>
   <translation tag="Arrows"/>
   <translation tag="Arrows + Home"/>
   <translation tag="As sliced, the bed is {0} for the first layer, then {1}."/>
@@ -556,7 +562,6 @@
   <translation tag="Ask if it&apos;s the same spool"/>
   <translation tag="Asked for"/>
   <translation tag="Assign"/>
-  <translation tag="Assign Spool"/>
   <translation tag="Assign a role to enable sensor monitoring"/>
   <translation tag="Assign a slot first"/>
   <translation tag="Assign to next load failed"/>
@@ -701,6 +706,7 @@
   <translation tag="Before the test"/>
   <translation tag="Before unload"/>
   <translation tag="Before you start"/>
+  <translation tag="Before: {}"/>
   <translation tag="Below target"/>
   <translation tag="Belt A"/>
   <translation tag="Belt A reads far lower. Pluck both belts again at the same spot to confirm before turning anything"/>
@@ -729,7 +735,6 @@
   <translation tag="Big steps until the paper first drags, then 0.01. Never force the nozzle into the bed."/>
   <translation tag="Big steps: keep a finger on Back up one step."/>
   <translation tag="Black"/>
-  <translation tag="Blade change and parking"/>
   <translation tag="Blob"/>
   <translation tag="Block top to heatsink top"/>
   <translation tag="Blocked"/>
@@ -774,7 +779,6 @@
   <translation tag="Brother QL (Bluetooth)"/>
   <translation tag="Browse and play recorded timelapses"/>
   <translation tag="Browse and run your Klipper macros"/>
-  <translation tag="Browse catalog..."/>
   <translation tag="Browse guides, configuration references, and troubleshooting resources for HelixScreen."/>
   <translation tag="Brush filament dust out of the extruder gears"/>
   <translation tag="Brush nozzle"/>
@@ -1027,7 +1031,6 @@
   <translation tag="Change LED color based on printer state"/>
   <translation tag="Change PIN"/>
   <translation tag="Change Printer Host"/>
-  <translation tag="Change Spool"/>
   <translation tag="Change Tool"/>
   <translation tag="Change Tool While Paused"/>
   <translation tag="Change distance"/>
@@ -1044,6 +1047,7 @@
   <translation tag="Changes not saved"/>
   <translation tag="Changes printer.cfg and restarts Klipper first"/>
   <translation tag="Changing filament"/>
+  <translation tag="Changing to the chosen nozzle..."/>
   <translation tag="Check AFC configuration"/>
   <translation tag="Check Again"/>
   <translation tag="Check Klipper console for details"/>
@@ -1147,13 +1151,14 @@
   <translation tag="Choose Filament"/>
   <translation tag="Choose Layer"/>
   <translation tag="Choose Model"/>
-  <translation tag="Choose a Spool"/>
+  <translation tag="Choose Spool" uk="Обрати котушку"/>
   <translation tag="Choose a color to save this."/>
   <translation tag="Choose a discovered printer"/>
   <translation tag="Choose a filament to save this."/>
   <translation tag="Choose a lane"/>
   <translation tag="Choose a material to save this."/>
   <translation tag="Choose an existing filament, or tap + New to create one."/>
+  <translation tag="Choose both axes or one, then tap Measure resonances."/>
   <translation tag="Choose display language"/>
   <translation tag="Choose head"/>
   <translation tag="Choose how frames are captured during printing"/>
@@ -1212,6 +1217,7 @@
   <translation tag="Clear the bed and the nozzle, then restart the firmware."/>
   <translation tag="Clear the bed and the nozzle, then try again."/>
   <translation tag="Clear the bed first."/>
+  <translation tag="Clear the bed first. The extruder may click on the last patches."/>
   <translation tag="Clear the bed, then clean the plate and the nozzle tip."/>
   <translation tag="Clear the bed, then stay and watch each strip."/>
   <translation tag="Clear the bed: this replaces the readings typed so far."/>
@@ -1480,8 +1486,11 @@
   <translation tag="Could not save filament"/>
   <translation tag="Could not save the drying state"/>
   <translation tag="Could not save the drying state: nothing was heated"/>
+  <translation tag="Could not save the limit."/>
   <translation tag="Could not save the mesh as &apos;{}&apos;: {}"/>
   <translation tag="Could not save the printer image tags"/>
+  <translation tag="Could not save the request. Nothing was deleted."/>
+  <translation tag="Could not save the result."/>
   <translation tag="Could not set the WiFi country"/>
   <translation tag="Could not set the material: {}"/>
   <translation tag="Could not skip {}"/>
@@ -1599,6 +1608,8 @@
   <translation tag="Degraded"/>
   <translation tag="Delete"/>
   <translation tag="Delete File?"/>
+  <translation tag="Delete My Data"/>
+  <translation tag="Delete My Data?"/>
   <translation tag="Delete Print Record"/>
   <translation tag="Delete Profile?"/>
   <translation tag="Delete Spool?"/>
@@ -1610,6 +1621,8 @@
   <translation tag="Delete the layer indexes? Previews read each file again until it is analyzed again."/>
   <translation tag="Delete the rotated logs? The logs in use are kept, and debug bundles still work."/>
   <translation tag="Delete {}?"/>
+  <translation tag="Deletion requested on {}"/>
+  <translation tag="Deletion requested, waiting for a connection"/>
   <translation tag="Delta:"/>
   <translation tag="Density"/>
   <translation tag="Deny"/>
@@ -1683,6 +1696,7 @@
   <translation tag="Distance moved per jog button tap. The arrow layouts offer every distance as a step."/>
   <translation tag="Distance to the mark"/>
   <translation tag="Do not cold pull a coated nozzle. The cold pull runs on the active tool."/>
+  <translation tag="Do not cold pull a coated nozzle. The printer changes to the chosen nozzle first."/>
   <translation tag="Do not power off your printer."/>
   <translation tag="Do not touch the filament until this is done."/>
   <translation tag="Do not touch the filament yet."/>
@@ -1935,6 +1949,7 @@
   <translation tag="Everything else was saved. Rename the material as one word using letters, digits, and + - _ . ( ) /"/>
   <translation tag="Everything else was saved. Rename the material using letters, digits, spaces, and + - _ . ( ) /"/>
   <translation tag="Everything&apos;s ready"/>
+  <translation tag="Excellent"/>
   <translation tag="Excellent Accuracy"/>
   <translation tag="Exception: {}"/>
   <translation tag="Exclude"/>
@@ -2118,6 +2133,7 @@
   <translation tag="Failed: {}. Saves {}"/>
   <translation tag="Failure Reason"/>
   <translation tag="Faint lines: compensation off. Bright lines: compensation on."/>
+  <translation tag="Fair"/>
   <translation tag="Fair match"/>
   <translation tag="Fan"/>
   <translation tag="Fan Calibration"/>
@@ -2172,7 +2188,6 @@
   <translation tag="Filament Humidity"/>
   <translation tag="Filament In The Toolhead"/>
   <translation tag="Filament Jam"/>
-  <translation tag="Filament Management"/>
   <translation tag="Filament Mapping"/>
   <translation tag="Filament Mapping at print start"/>
   <translation tag="Filament Mapping cannot rewrite this .3mf. Print it without remapping."/>
@@ -2283,6 +2298,8 @@
   <translation tag="Find the print speeds that shake the printer"/>
   <translation tag="Finding the cutter"/>
   <translation tag="Finding where the print stopped..."/>
+  <translation tag="Finds how fast your hotend can melt this filament."/>
+  <translation tag="Finds outer wall speeds that print without fine vertical lines."/>
   <translation tag="Finds the filament cutter&apos;s position"/>
   <translation tag="Finds the speeds that leave fine vertical lines"/>
   <translation tag="Fine"/>
@@ -2290,6 +2307,7 @@
   <translation tag="Fine Outer"/>
   <translation tag="Fine-tune"/>
   <translation tag="Fine-tune it"/>
+  <translation tag="Finer steps"/>
   <translation tag="Finish"/>
   <translation tag="Finish or cancel the print before loading, unloading, or changing filament"/>
   <translation tag="Finish or cancel the print first"/>
@@ -2339,6 +2357,7 @@
   <translation tag="Flow calibration is on for a filament and nozzle pair that does not allow it."/>
   <translation tag="Flow calibration not allowed for {}"/>
   <translation tag="Flow ratios tuned in your slicer were set on the old value. Check them again."/>
+  <translation tag="Flow too high"/>
   <translation tag="Flow type"/>
   <translation tag="Flow: how much of the gear&apos;s feed the extruder takes."/>
   <translation tag="FlowGuard"/>
@@ -2354,6 +2373,7 @@
   <translation tag="For materials that need a warm enclosure, like ABS or ASA"/>
   <translation tag="For {0}, it is {1} for the first layer, then {2}."/>
   <translation tag="For {0}, it is {1}."/>
+  <translation tag="For {}" uk="Для: {}"/>
   <translation tag="For: {}"/>
   <translation tag="Force the MMU fans off or on, or follow Fan Control"/>
   <translation tag="Force/weight sensors"/>
@@ -2600,6 +2620,7 @@
   <translation tag="HelixScreen&apos;s Moonraker plugin is installed, which it uses to run pre-print options. Manage it on the Advanced screen."/>
   <translation tag="HelixScreen&apos;s helper macros are installed in the printer&apos;s config. Install updates on the Advanced screen."/>
   <translation tag="HelixScreen&apos;s helper macros are installed in the printer&apos;s config. Update or remove them on the Advanced screen."/>
+  <translation tag="Help"/>
   <translation tag="Help &amp; About"/>
   <translation tag="Help Improve HelixScreen"/>
   <translation tag="Help improve HelixScreen?"/>
@@ -2618,6 +2639,7 @@
   <translation tag="High flags a problem sooner"/>
   <translation tag="High flags objects on the bed sooner"/>
   <translation tag="High-temp"/>
+  <translation tag="Highest"/>
   <translation tag="Hold anywhere to cancel"/>
   <translation tag="Hold slicer prints that do not fit"/>
   <translation tag="Hold the chamber light on after a pause, error or cancel"/>
@@ -2704,7 +2726,7 @@
   <translation tag="How far filament is pushed back into the box on eject (mm)"/>
   <translation tag="How fast filament is pushed back on eject"/>
   <translation tag="How fast the head moves while changing tools"/>
-  <translation tag="How long after the screen sleeps the light goes off"/>
+  <translation tag="How long after that the light goes off"/>
   <translation tag="How long to hold before a press counts as a long-press, in ms (raise if edit mode or other long-press actions trigger by accident)"/>
   <translation tag="How many labels to print"/>
   <translation tag="How much a load pushes through the nozzle"/>
@@ -2718,6 +2740,7 @@
   <translation tag="Hub &amp; Cutter"/>
   <translation tag="Hub Bowden Length"/>
   <translation tag="Hub Cutter"/>
+  <translation tag="Hub cutter, Bowden distances and retraction"/>
   <translation tag="Hub output"/>
   <translation tag="Hub: clear"/>
   <translation tag="Hub: filament"/>
@@ -2766,6 +2789,7 @@
   <translation tag="If they are right, the gear ratio in the config probably belongs to another extruder."/>
   <translation tag="Ignore"/>
   <translation tag="Ignore the click that fires when you lift after scrolling"/>
+  <translation tag="Ignore the first lines on the left. Unsure? Peel one off: good lines stay joined."/>
   <translation tag="Ignored: never warns"/>
   <translation tag="Immediately"/>
   <translation tag="Import failed: {}"/>
@@ -2906,6 +2930,7 @@
   <translation tag="Joining Wi-Fi disconnects the wired network."/>
   <translation tag="Judge the front, the fast side. Note the height where it looks cleanest; light it from the side, the differences are small."/>
   <translation tag="Judge the left side, where the tower switches between slow and fast. Note the height where those changes look cleanest."/>
+  <translation tag="Judge the printed part"/>
   <translation tag="Just now"/>
   <translation tag="Just queued"/>
   <translation tag="Just right"/>
@@ -2934,6 +2959,7 @@
   <translation tag="Keep light on after a failed print"/>
   <translation tag="Keep outer walls out of these speeds (Orca: Outer wall speed; PrusaSlicer: External perimeters)."/>
   <translation tag="Keep pushing filament while it cools"/>
+  <translation tag="Keep the button up when nothing is printing"/>
   <translation tag="Keep the bypass spool visible when bypass is off"/>
   <translation tag="Keep the rotation distance sync feedback tunes"/>
   <translation tag="Keep waiting"/>
@@ -3025,7 +3051,7 @@
   <translation tag="Lane"/>
   <translation tag="Lane Settings"/>
   <translation tag="Lane name contains invalid characters"/>
-  <translation tag="Lane tests and motor resets"/>
+  <translation tag="Lane tests, blade change, parking and brush cleaning"/>
   <translation tag="Lane {1}&apos;s motor turns but its motion sensor sees no movement: a tangle on the spool, a kinked PTFE tube, or a slipping drive roller."/>
   <translation tag="Lane {1}&apos;s sensor lost the filament while feeding: the spool is empty, the filament broke, or it never went in past the sensor."/>
   <translation tag="Lane {}"/>
@@ -3048,6 +3074,8 @@
   <translation tag="Last print canceled"/>
   <translation tag="Last print failed"/>
   <translation tag="Last result, {}: {}"/>
+  <translation tag="Last result: no clean speed"/>
+  <translation tag="Last result: {} is clean"/>
   <translation tag="Last run {}"/>
   <translation tag="Last seen {}"/>
   <translation tag="Last strip"/>
@@ -3101,6 +3129,7 @@
   <translation tag="Length of filament to purge"/>
   <translation tag="Length:"/>
   <translation tag="Less ramming, or a higher band"/>
+  <translation tag="Less vibration is better. Less smoothing keeps more detail."/>
   <translation tag="Let a browser tap and drag on this screen"/>
   <translation tag="Let it cool, lower run_current for {1} or improve the cooling over the drivers, then restart the firmware."/>
   <translation tag="Let the printer&apos;s tensioners set the belts"/>
@@ -3134,6 +3163,7 @@
   <translation tag="Linear rails interval"/>
   <translation tag="Lines from other apps mix with tips"/>
   <translation tag="Lines from other apps replace tips"/>
+  <translation tag="Lines joined"/>
   <translation tag="Link Spools from Tags"/>
   <translation tag="Link a slot to the Spoolman spool its tag names"/>
   <translation tag="Link the tag on {} to Spoolman spool #{}? The printer then knows the spool when it reads the tag."/>
@@ -3269,6 +3299,7 @@
   <translation tag="Lower the microsteps or the maximum speed in the printer&apos;s configuration, then restart the firmware."/>
   <translation tag="Lower the nozzle until it just touches the print."/>
   <translation tag="Lower the temperature in the slicer&apos;s filament profile, or raise max_temp only if the hotend is rated for it."/>
+  <translation tag="Lowest"/>
   <translation tag="Lowest notification level that interrupts with a toast"/>
   <translation tag="M to toggle"/>
   <translation tag="MAC:"/>
@@ -3413,6 +3444,7 @@
   <translation tag="Measures each toolhead&apos;s X, Y and Z offset so every head prints in the same place. Takes about 20 minutes."/>
   <translation tag="Measures the bed at each adjustment screw and says how far to turn it. Run it on the Screws Tilt screen."/>
   <translation tag="Measures vibration for input shaping. Run resonance tests on the Input Shaper screen."/>
+  <translation tag="Measures your printer&apos;s vibration and picks a shaper to reduce ringing."/>
   <translation tag="Measuring"/>
   <translation tag="Measuring accelerometer noise..."/>
   <translation tag="Measuring again. Before: {}"/>
@@ -3454,7 +3486,7 @@
   <translation tag="Moonraker has no G-code folder."/>
   <translation tag="Moonraker has stopped on this printer, and HelixScreen has no way to restart it here. Turn the printer off and on again to restart it."/>
   <translation tag="Moonraker has stopped on this printer, so HelixScreen cannot reach Klipper. Restart it to reconnect."/>
-  <translation tag="Moonraker is connected to Spoolman, which tracks your spools and how much filament is left. Browse them on the Filament Management screen."/>
+  <translation tag="Moonraker is connected to Spoolman, which tracks your spools and how much filament is left. Browse them on the My Spools screen."/>
   <translation tag="Moonraker is not responding at {}. It runs on this printer, so check that the Klipper and Moonraker services started."/>
   <translation tag="Moonraker isn&apos;t running on {}. Restart it on that machine, or turn the printer off and on again."/>
   <translation tag="Moonraker keeps a queue of prints to run one after another. View it in the job queue."/>
@@ -3545,6 +3577,7 @@
   <translation tag="Needed for Web Setup, and for control when required"/>
   <translation tag="Needs a bigger tile"/>
   <translation tag="Needs a newer Moonraker to hold uploads."/>
+  <translation tag="Needs an accelerometer set up in your printer&apos;s configuration."/>
   <translation tag="Needs attention"/>
   <translation tag="Needs file analysis, which isn&apos;t running."/>
   <translation tag="Needs repair from a web interface"/>
@@ -3587,6 +3620,7 @@
   <translation tag="New spool"/>
   <translation tag="Next"/>
   <translation tag="Next Layer"/>
+  <translation tag="Next Load"/>
   <translation tag="Next Zone"/>
   <translation tag="Next Zone (~{} min)"/>
   <translation tag="Next load: #{}"/>
@@ -3635,6 +3669,7 @@
   <translation tag="No answer: check the IP address and that this device is on the printer&apos;s network."/>
   <translation tag="No backup"/>
   <translation tag="No buffer data available"/>
+  <translation tag="No button matches the loaded filament. Pick one."/>
   <translation tag="No camera — use USB barcode scanner"/>
   <translation tag="No cancel macro was found. Add these lines yourself."/>
   <translation tag="No chamber temperature sensor detected"/>
@@ -3728,7 +3763,6 @@
   <translation tag="No spools match your search"/>
   <translation tag="No spools match. Add it as a new spool below."/>
   <translation tag="No spools placed"/>
-  <translation tag="No spools to show. Add it as a new spool below."/>
   <translation tag="No start macro was found. Add these lines yourself."/>
   <translation tag="No step finished"/>
   <translation tag="No tape detected in printer"/>
@@ -3758,6 +3792,7 @@
   <translation tag="No width sensor detected"/>
   <translation tag="None"/>
   <translation tag="None (disable)"/>
+  <translation tag="None look clean"/>
   <translation tag="None of these"/>
   <translation tag="Nonlinear"/>
   <translation tag="Nonlinear Pressure Advance"/>
@@ -3821,6 +3856,7 @@
   <translation tag="Not undone: the lane changed since that save."/>
   <translation tag="Not undone: the printer changed since that save."/>
   <translation tag="Not undone: {}"/>
+  <translation tag="Not undone: {} changed since that save."/>
   <translation tag="Not while printing"/>
   <translation tag="Not while printing: starting or stopping Creality&apos;s services could disturb the print"/>
   <translation tag="Not yet available on this display"/>
@@ -3857,6 +3893,7 @@
   <translation tag="Notify when print finishes"/>
   <translation tag="Now"/>
   <translation tag="Now printing"/>
+  <translation tag="Now tap every other band you would accept"/>
   <translation tag="Noz max"/>
   <translation tag="Noz min"/>
   <translation tag="Noz rec"/>
@@ -3928,7 +3965,6 @@
   <translation tag="Offsets Saved"/>
   <translation tag="Offsets saved"/>
   <translation tag="Old logs"/>
-  <translation tag="Old setting on today&apos;s data: {} residual - now: {}"/>
   <translation tag="On"/>
   <translation tag="On a bed-slinger the Y motor is measured only with an accelerometer on the bed."/>
   <translation tag="On and Off macros must be different"/>
@@ -3948,6 +3984,7 @@
   <translation tag="One turn of the gear moves {:.3f} mm, not {:.3f}. With the new value Klipper turns it a little more."/>
   <translation tag="One-time setup"/>
   <translation tag="Only on {0}: {1} Hz"/>
+  <translation tag="Only one band is marked"/>
   <translation tag="Only skipped objects are left to print."/>
   <translation tag="Only what the steps you picked need, asked once"/>
   <translation tag="Only while this app is connected. Install the HelixPrint plugin to cover every print."/>
@@ -3992,7 +4029,7 @@
   <translation tag="Orrery"/>
   <translation tag="Oscillating... cycle %d/%d"/>
   <translation tag="Other"/>
-  <translation tag="Other…"/>
+  <translation tag="Other {}: which material?" uk="Інший {}: який матеріал?"/>
   <translation tag="Outcome"/>
   <translation tag="Outline"/>
   <translation tag="Output Device"/>
@@ -4123,6 +4160,7 @@
   <translation tag="Pick"/>
   <translation tag="Pick Color"/>
   <translation tag="Pick a lane that holds filament."/>
+  <translation tag="Pick a printed patch"/>
   <translation tag="Pick how HelixScreen behaves. You can change any of these later in Settings."/>
   <translation tag="Pick lane"/>
   <translation tag="Pick the Lane Here"/>
@@ -4139,6 +4177,7 @@
   <translation tag="Pick-up step cancelled; nothing was sent"/>
   <translation tag="Picking up or parking the head failed while checking its dock position."/>
   <translation tag="Picking up tool"/>
+  <translation tag="Pieces missing"/>
   <translation tag="Pill"/>
   <translation tag="Pin conflict in the configuration"/>
   <translation tag="Pin name not valid for this board"/>
@@ -4243,8 +4282,8 @@
   <translation tag="Preset ID: {}"/>
   <translation tag="Presets"/>
   <translation tag="Presets come from the WLED device. Edit them in the WLED app."/>
-  <translation tag="Press Abort to stop"/>
   <translation tag="Press Scan to search"/>
+  <translation tag="Press Stop to end the test"/>
   <translation tag="Press {}&apos;s lever and pull the filament out."/>
   <translation tag="Press {}&apos;s lever on {} and pull the filament out."/>
   <translation tag="Pressed"/>
@@ -4307,6 +4346,7 @@
   <translation tag="Print a test row and pick the first-layer height with the toolhead camera" uk="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye"/>
   <translation tag="Print a test tower instead"/>
+  <translation tag="Print again"/>
   <translation tag="Print canceled"/>
   <translation tag="Print complete"/>
   <translation tag="Print completed"/>
@@ -4341,10 +4381,13 @@
   <translation tag="Print the cube"/>
   <translation tag="Print the cube?"/>
   <translation tag="Print the first-layer test?"/>
+  <translation tag="Print the max flow test?"/>
   <translation tag="Print the ring"/>
   <translation tag="Print the ring again?"/>
   <translation tag="Print the ring?"/>
+  <translation tag="Print the test"/>
   <translation tag="Print the test tower?"/>
+  <translation tag="Print the wall speed test?"/>
   <translation tag="Print timed out waiting for completion"/>
   <translation tag="Printed %d time"/>
   <translation tag="Printed %d times"/>
@@ -4708,6 +4751,7 @@
   <translation tag="Replace the chamber air filter"/>
   <translation tag="Replace the filter element."/>
   <translation tag="Replace this page?"/>
+  <translation tag="Replaces {} for {}."/>
   <translation tag="Replay Welcome Tour"/>
   <translation tag="Replenish ignores color"/>
   <translation tag="Replenishing filament..."/>
@@ -4750,6 +4794,7 @@
   <translation tag="Reset tags"/>
   <translation tag="Reset this counter to 0? Do this after servicing the part."/>
   <translation tag="Reset to Default"/>
+  <translation tag="Reset to Tag" uk="Повернути мітку"/>
   <translation tag="Reset to defaults"/>
   <translation tag="Reset to original values"/>
   <translation tag="Reset to tag"/>
@@ -4864,7 +4909,7 @@
   <translation tag="Right belt"/>
   <translation tag="Role:"/>
   <translation tag="Roomy"/>
-  <translation tag="Rotate"/>
+  <translation tag="Rotate spools"/>
   <translation tag="Rotating tips for using your printer"/>
   <translation tag="Rotation"/>
   <translation tag="Rotation and flip for %s"/>
@@ -4975,6 +5020,7 @@
   <translation tag="Save changes to persist them across restarts?"/>
   <translation tag="Save failed: {}"/>
   <translation tag="Save for {}"/>
+  <translation tag="Save it, or print finer steps up to the next patch."/>
   <translation tag="Save keeps the values this pass ran. Try again runs the marked changes."/>
   <translation tag="Save offsets?"/>
   <translation tag="Save or discard your changes before scanning a spool"/>
@@ -4990,12 +5036,13 @@
   <translation tag="Save to Config and Discard both restart Klipper."/>
   <translation tag="Save to Config keeps Klipper running. Discard restarts it."/>
   <translation tag="Save to Config writes it to the extruder section; Klipper keeps it after a restart."/>
-  <translation tag="Save to Config writes them to the extruder section and restarts Klipper."/>
   <translation tag="Save to Spool"/>
   <translation tag="Save to Spoolman"/>
   <translation tag="Save to the printer config?"/>
   <translation tag="Save writes the print&apos;s material; off, it saves one offset for every print"/>
-  <translation tag="Save writes these values to the extruder&apos;s config section and restarts Klipper. Keep runs them until the next restart."/>
+  <translation tag="Save writes the shaper to your printer."/>
+  <translation tag="Save writes these values to the extruder&apos;s config section. Keep runs them until the next restart."/>
+  <translation tag="Save {}"/>
   <translation tag="Save {} mm for {}? Other materials keep their own offsets."/>
   <translation tag="Saved"/>
   <translation tag="Saved Z-Offset"/>
@@ -5017,10 +5064,13 @@
   <translation tag="Saved {} mm for {}"/>
   <translation tag="Saved {} mm, {} mm after Save"/>
   <translation tag="Saved, but Spoolman is offline, so price, location, lot and notes weren&apos;t."/>
+  <translation tag="Saved, but your toolhead&apos;s own limit of {} still applies."/>
   <translation tag="Saved, but {} could not be cleared and still shows this spool."/>
   <translation tag="Saved. It takes effect at the next Klipper restart."/>
   <translation tag="Saved. The Calibration screen shows the new results."/>
+  <translation tag="Saved. Try again with other speeds."/>
   <translation tag="Saves a camera photo after layer 2 and when each print ends, shown in print history."/>
+  <translation tag="Saves for {}."/>
   <translation tag="Saves the print position about once a second so a print can resume after a power cut. On an SD card this adds wear."/>
   <translation tag="Saves to Klipper config and restarts Klipper."/>
   <translation tag="Saves to Klipper config and restarts firmware."/>
@@ -5093,6 +5143,8 @@
   <translation tag="Scroll Buttons"/>
   <translation tag="Scroll Engage Distance"/>
   <translation tag="Scroll Guard"/>
+  <translation tag="Search %zu spool..." uk="Пошук котушок (%zu)..."/>
+  <translation tag="Search %zu spools..." uk="Пошук котушок (%zu)..."/>
   <translation tag="Search brand or product..."/>
   <translation tag="Search filename..."/>
   <translation tag="Search printers..."/>
@@ -5114,7 +5166,7 @@
   <translation tag="Section Detail"/>
   <translation tag="Section [{2}] needs the setting &apos;{1}&apos;, and the configuration does not have it."/>
   <translation tag="Security"/>
-  <translation tag="See exactly what data will be sent"/>
+  <translation tag="See or delete your telemetry data"/>
   <translation tag="See results"/>
   <translation tag="See the log"/>
   <translation tag="See the quick tour of HelixScreen again"/>
@@ -5125,7 +5177,6 @@
   <translation tag="Select Sensor"/>
   <translation tag="Select Sensors"/>
   <translation tag="Select Slot"/>
-  <translation tag="Select Spool"/>
   <translation tag="Select a filament slot to load"/>
   <translation tag="Select a valid number"/>
   <translation tag="Select a valid number ({}-{})"/>
@@ -5190,7 +5241,6 @@
   <translation tag="Session Start"/>
   <translation tag="Set "/>
   <translation tag="Set %s to %s"/>
-  <translation tag="Set Active"/>
   <translation tag="Set PIN"/>
   <translation tag="Set Up WiFi"/>
   <translation tag="Set a drying temperature and a duration, then start again."/>
@@ -5216,7 +5266,7 @@
   <translation tag="Set up"/>
   <translation tag="Set up your label printer in Settings"/>
   <translation tag="Set what is really selected and loaded. Nothing moves."/>
-  <translation tag="Sets the default for every filament on this extruder, and restarts Klipper."/>
+  <translation tag="Sets the default for every filament on this extruder."/>
   <translation tag="Sets the default for every filament on this extruder. A spool&apos;s or lane&apos;s saved value replaces it while that spool is loaded."/>
   <translation tag="Sets the printer up for work by hand.&#10;&#10;- The chamber light turns on and stays on.&#10;- Heaters turn off and the motors are released.&#10;- The toolhead stays powered: switch the printer off before unplugging anything.&#10;- Tap Service Mode again to leave."/>
   <translation tag="Setting the nozzle height"/>
@@ -5349,6 +5399,7 @@
   <translation tag="Smooth PEI"/>
   <translation tag="Smooth PEI Plate"/>
   <translation tag="Smooth PEI Plate (High Temp)"/>
+  <translation tag="Smoothing"/>
   <translation tag="Snapmaker SnapSwap"/>
   <translation tag="Snapmaker U1"/>
   <translation tag="Snapshot only"/>
@@ -5427,6 +5478,8 @@
   <translation tag="Spoolman is offline, so brand and material can&apos;t be saved."/>
   <translation tag="Spoolman is offline. Brand and material can change once it&apos;s back."/>
   <translation tag="Spoolman is set up through your printer&apos;s firmware, not on this screen."/>
+  <translation tag="Spoolman kept the new brand; a retry reuses it." uk="Новий бренд залишився в Spoolman; повторна спроба використає його."/>
+  <translation tag="Spoolman kept the new filament; a retry reuses it." uk="Новий філамент залишився в Spoolman; повторна спроба використає його."/>
   <translation tag="Spoolman needs a brand for this filament."/>
   <translation tag="Spoolman needs a color for this filament."/>
   <translation tag="Spoolman needs a material for this filament."/>
@@ -5617,6 +5670,7 @@
   <translation tag="Switching to MPC requires a config change and Klipper restart."/>
   <translation tag="Switching to {}"/>
   <translation tag="Switching to {}. The printer heats and purges it, then resumes the print."/>
+  <translation tag="Switching toolheads took too long, so nothing was loaded"/>
   <translation tag="Sync"/>
   <translation tag="Sync Feedback"/>
   <translation tag="Sync during printing"/>
@@ -5645,6 +5699,7 @@
   <translation tag="TZ V6 2.0"/>
   <translation tag="Tab"/>
   <translation tag="Tag Parts"/>
+  <translation tag="Tag scan failed"/>
   <translation tag="Take it off when it is cool. The side with the letter F is the front."/>
   <translation tag="Take the PEI sheet off the heated bed, then tap Next. The toolheads probe the bare bed."/>
   <translation tag="Take the build plate off first"/>
@@ -5672,6 +5727,7 @@
   <translation tag="Tap the bed&apos;s front-left corner"/>
   <translation tag="Tap the bed&apos;s front-right corner"/>
   <translation tag="Tap the crosshair (point %1$d of 3) — touch %2$d of %3$d"/>
+  <translation tag="Tap the highest number whose lines are still joined"/>
   <translation tag="Tap the light"/>
   <translation tag="Tap the nozzle tip"/>
   <translation tag="Tap the part cooling fan"/>
@@ -5712,7 +5768,6 @@
   <translation tag="Temporary adjustment for this print"/>
   <translation tag="Temporary adjustment for this print, unless saved on Controls panel"/>
   <translation tag="Temporary for this print; a tool change resets it"/>
-  <translation tag="Temps"/>
   <translation tag="Tension Belts"/>
   <translation tag="Tensioner: {}"/>
   <translation tag="Tensioning belts..."/>
@@ -5974,11 +6029,13 @@
   <translation tag="The heater will cycle on and off several times."/>
   <translation tag="The height where the left side is cleanest, then where the front is."/>
   <translation tag="The helper macros are installed and activate after Klipper restarts."/>
+  <translation tag="The highest patch is clean, so the real limit may be higher. Print again to test above it."/>
   <translation tag="The host computer did not send moves to the controller board in time, usually because it is overloaded: high CPU or swap use, a slow SD card, an unstable power supply, or a webcam stream."/>
   <translation tag="The host heard nothing from this board for several seconds: a loose or failed USB or CAN cable, the board losing power, or a CAN bus without termination."/>
   <translation tag="The hub is clear. {} can load now."/>
   <translation tag="The label didn&apos;t print: {}"/>
   <translation tag="The lane did not reach the toolhead"/>
+  <translation tag="The lane did not switch toolheads, so nothing was loaded"/>
   <translation tag="The lane forgets this spool. Nothing is unloaded."/>
   <translation tag="The lane is empty and ready for a new spool."/>
   <translation tag="The lane is loaded. Resume the print?"/>
@@ -6025,6 +6082,7 @@
   <translation tag="The nozzle waited too long; start again."/>
   <translation tag="The number on each color is its backup on runout."/>
   <translation tag="The old filament would not purge"/>
+  <translation tag="The other speeds will be saved as ones to avoid. Mark every band you would accept."/>
   <translation tag="The part on the bed is too tall to clear. Remove it, then tap Cleared."/>
   <translation tag="The pass stopped"/>
   <translation tag="The peak of {0} left the zone. Check that only {1}&apos;s tensioner was turned. Not sure which is which? Tap the pencil to identify the belts."/>
@@ -6050,6 +6108,7 @@
   <translation tag="The print already moved to another toolhead"/>
   <translation tag="The print can no longer resume from here"/>
   <translation tag="The print changed while you were deciding, so nothing was canceled."/>
+  <translation tag="The print did not finish, so there is nothing to judge."/>
   <translation tag="The print ended before any layer was printed. Nothing was changed."/>
   <translation tag="The print ended before the first strip. Nothing was changed."/>
   <translation tag="The print file is damaged"/>
@@ -6091,6 +6150,7 @@
   <translation tag="The printer did not confirm the change, so it may or may not be saved. Check the setting before saving again."/>
   <translation tag="The printer did not confirm the print started ({}). It may still start: check the printer before starting it again."/>
   <translation tag="The printer did not finish the calibration."/>
+  <translation tag="The printer did not home every axis. Its console says why."/>
   <translation tag="The printer did not reach its temperature in time."/>
   <translation tag="The printer did not reply. Check that Klipper is running."/>
   <translation tag="The printer did not report its toolhead limits."/>
@@ -6152,6 +6212,7 @@
   <translation tag="The printer moves the toolhead and measures its motors. Clear the bed first."/>
   <translation tag="The printer needs homing first"/>
   <translation tag="The printer no longer has a print to resume."/>
+  <translation tag="The printer ran out of memory, so HelixScreen was closed."/>
   <translation tag="The printer records lane {} in the toolhead, not this one"/>
   <translation tag="The printer refused that port: check the port (Moonraker is usually 7125)."/>
   <translation tag="The printer refused the command that puts its speed limits back. Restart Klipper before printing."/>
@@ -6183,8 +6244,10 @@
   <translation tag="The printer&apos;s firmware chooses where to switch on runout"/>
   <translation tag="The printer&apos;s firmware does not allow tuning it"/>
   <translation tag="The printer&apos;s firmware sets this nozzle size"/>
+  <translation tag="The printer&apos;s load cell is not calibrated, so Z cannot home. Calibrate it, then try again."/>
   <translation tag="The printer&apos;s map changed"/>
   <translation tag="The printer&apos;s motors are calibrated. The switch is saved on the printer."/>
+  <translation tag="The printer&apos;s speed limits are too low for the test."/>
   <translation tag="The printer&apos;s state could no longer be read, so the remaining steps did not run."/>
   <translation tag="The printer&apos;s status isn&apos;t known yet, so a print may be running."/>
   <translation tag="The printer&apos;s tools changed. Reopen the Tool Map."/>
@@ -6229,6 +6292,7 @@
   <translation tag="The slot asked to eject still has its filament loaded in the toolhead."/>
   <translation tag="The slot chosen for this tool change has no filament at its inlet."/>
   <translation tag="The speed of one fan you choose"/>
+  <translation tag="The speed or flow was changed during the print, so its numbers are wrong. Print it again."/>
   <translation tag="The spool could not be put back on {}."/>
   <translation tag="The spool was added, but the lane didn&apos;t take it: {}."/>
   <translation tag="The spool&apos;s record was saved, but a different spool is here now."/>
@@ -6245,6 +6309,9 @@
   <translation tag="The tag was not remembered: the spool changed"/>
   <translation tag="The temperature was changed elsewhere."/>
   <translation tag="The tensioners pull each belt to its target"/>
+  <translation tag="The test does not fit this bed."/>
+  <translation tag="The test is made for 1.75 mm filament."/>
+  <translation tag="The test needs filament in the toolhead. Load it first."/>
   <translation tag="The test tower is not in the printer&apos;s config yet."/>
   <translation tag="The test tower needs filament in the toolhead. Load it from the Filament panel, then start again."/>
   <translation tag="The thermocouple or PT100 amplifier reported a fault or a reading out of range."/>
@@ -6254,6 +6321,7 @@
   <translation tag="The timelapse plugin is installed. Making videos also needs ffmpeg, which is not installed on this printer."/>
   <translation tag="The tool change under way finished, and the tool was not parked"/>
   <translation tag="The tool change under way finished, and {} was not put back on the carriage"/>
+  <translation tag="The tool left the carriage."/>
   <translation tag="The tool list is read when HelixScreen connects. Restart now to apply the change."/>
   <translation tag="The tool map on the printer changed since you opened this. Apply replaces it with yours. Reload starts over from the printer&apos;s map."/>
   <translation tag="The toolhead drives into the cutter to find its position"/>
@@ -6261,6 +6329,7 @@
   <translation tag="The toolhead has filament but no AMS slot reports it loaded. Pull it out manually before printing. Start anyway?"/>
   <translation tag="The toolhead has filament but no AMS slot reports it loaded. The printer may refuse to load a slot until it is cleared. Start anyway?"/>
   <translation tag="The toolhead homes if it needs to, runs the belts once around, and parks where the belts are measured. Its motors stay on, so each belt rings on its own span. Hands off."/>
+  <translation tag="The toolhead homes, then shakes loudly for a few minutes."/>
   <translation tag="The toolhead is already loaded"/>
   <translation tag="The toolhead is not homed, so this would home into the print"/>
   <translation tag="The toolhead is not loaded"/>
@@ -6294,6 +6363,7 @@
   <translation tag="The updater couldn&apos;t download or verify the release. Try again later."/>
   <translation tag="The updater couldn&apos;t join WiFi. Try again when it&apos;s back."/>
   <translation tag="The updater stopped. Try the update again."/>
+  <translation tag="The usual speeds for outer walls"/>
   <translation tag="The weight was saved on the lane, but not in the spool registry."/>
   <translation tag="The {0} motor was not measured: {1}."/>
   <translation tag="The {1} accelerometer did not answer with its expected ID. It is most likely unplugged, its cable is damaged, or its SPI pins are wrong."/>
@@ -6319,6 +6389,7 @@
   <translation tag="These tools have no filament loaded:"/>
   <translation tag="These tools have no matching filament loaded:"/>
   <translation tag="These would explain the result. Saving restarts Klipper."/>
+  <translation tag="Thin lines, dark slits"/>
   <translation tag="Third"/>
   <translation tag="This .3mf has no sliced plate to print."/>
   <translation tag="This .3mf has to be converted to G-code before it can be queued. Print it from here instead."/>
@@ -6342,6 +6413,7 @@
   <translation tag="This check runs Klipper&apos;s resonance test along each belt path and compares the two responses. Balanced belts give curves of the same shape, with peaks at the same frequencies.&#10;&#10;Each sweep takes a few minutes and moves the toolhead; keep clear of the printer while it runs."/>
   <translation tag="This clears every Endless Spool backup. The print will stop on runout until you set up Endless Spool again."/>
   <translation tag="This cold pull uses the filament loaded in this toolhead. The extruder and the top of its filament path must be reachable by hand."/>
+  <translation tag="This deletes the telemetry and debug bundles this device has sent, and turns sharing off. Our dashboard&apos;s copy expires within 90 days. Public crash reports and totals with no device ID stay. This can&apos;t be undone."/>
   <translation tag="This device has no wired network connection. If you turn WiFi off, it can only be turned back on from this screen."/>
   <translation tag="This device has only {} MB of RAM. Resonance calibration is memory-intensive and can make the printer firmware report a &quot;Timer Too Close&quot; error or restart mid-test. Continue anyway?"/>
   <translation tag="This device has very little RAM. Resonance calibration is memory-intensive and may cause a &quot;Timer Too Close&quot; error. Continue anyway?"/>
@@ -6357,6 +6429,7 @@
   <translation tag="This filament system does not report buffer or flow data."/>
   <translation tag="This filament system has no tip forming to tune"/>
   <translation tag="This filament system keeps its own spool records"/>
+  <translation tag="This filament&apos;s max flow is too low for the test."/>
   <translation tag="This file prints {0} and {1} through one nozzle. {0} can burn and clog the nozzle at {1} temperatures."/>
   <translation tag="This file prints {0} and {1} together. The chamber and bed heat {1} needs can soften {0} and jam its nozzle."/>
   <translation tag="This file was sliced for {} but {} is loaded."/>
@@ -6370,6 +6443,7 @@
   <translation tag="This is a lot of skew. Square the gantry first, then measure again."/>
   <translation tag="This is a shell on the machine running this screen, as the user &apos;{}&apos;. Commands typed here run with that user&apos;s rights and can change or break the system, including the printer&apos;s firmware."/>
   <translation tag="This is an emergency stop: the printer halts and Klipper restarts."/>
+  <translation tag="This is as fine as the test goes."/>
   <translation tag="This is exactly the data that will be sent"/>
   <translation tag="This is what data would be sent if enabled"/>
   <translation tag="This lane still shows as loaded, but its filament is out of the nozzle. Before printing, push it back through the extruder and extrude until it flows."/>
@@ -6435,6 +6509,7 @@
   <translation tag="This replaces the printer&apos;s helper macros with the current version and restarts Klipper."/>
   <translation tag="This replaces the printer&apos;s helper macros with the current version. A print is running, so Klipper restarts after it finishes."/>
   <translation tag="This replaces this screen&apos;s home layout for this printer with the one on the printer&apos;s own screen."/>
+  <translation tag="This result is for {}. Pick that filament first."/>
   <translation tag="This resume needs a newer version of HelixScreen."/>
   <translation tag="This screen"/>
   <translation tag="This screen can&apos;t download videos over HTTPS"/>
@@ -6447,6 +6522,7 @@
   <translation tag="This skew is saved. Prints run with it."/>
   <translation tag="This skew is too large to be real. Measure the ring again."/>
   <translation tag="This slot feeds no tool"/>
+  <translation tag="This spool can load into either toolhead."/>
   <translation tag="This spool is no longer here. Discard, put it back, then edit it."/>
   <translation tag="This spool ran out, so the CFS cannot pull the leftover filament back."/>
   <translation tag="This spool&apos;s details haven&apos;t loaded from Spoolman yet. Try Save again."/>
@@ -6475,6 +6551,7 @@
   <translation tag="This will reset all settings to defaults. This action cannot be undone."/>
   <translation tag="This will restart Klipper firmware. Any active operations will be interrupted."/>
   <translation tag="This will restart Klipper."/>
+  <translation tag="This will restart Klipper. The running print will be lost." uk="Це перезапустить Klipper. Поточний друк буде втрачено."/>
   <translation tag="This will restore the default jog step distances for all three modes."/>
   <translation tag="This will save the Z-offset and restart Klipper to write the configuration. The printer will briefly disconnect."/>
   <translation tag="This writes the tool offsets to the printer&apos;s config and restarts Klipper, which takes a few seconds. Until then they apply only to this session."/>
@@ -6540,6 +6617,7 @@
   <translation tag="To make videos, run this on your printer via SSH:"/>
   <translation tag="To map filament, HelixScreen rewrites the job file before printing it. This printer&apos;s Moonraker is too old for the HelixPrint plugin to restore the original filename afterwards, so the finished job is listed under the rewritten name. Filament Mapping itself works normally."/>
   <translation tag="To map filament, HelixScreen rewrites the job file before printing it. Without the HelixPrint plugin the rewritten copy is what lands in your print history, so finished jobs are listed under names like modified_1730824_benchy.gcode instead of the file you picked.&#10;&#10;Installing the plugin takes a moment and needs no restart."/>
+  <translation tag="To use another shaper, tap its name below the chart."/>
   <translation tag="To use the lanes, pull the filament out of the toolhead by hand."/>
   <translation tag="Today: {} · last tuned {}"/>
   <translation tag="Toggle"/>
@@ -6686,7 +6764,7 @@
   <translation tag="Turn off when idle"/>
   <translation tag="Turn on the lights your light buttons control. Off leaves them as they are."/>
   <translation tag="Turn the caliper over. Drop each small jaw into its slot, and rest the beam flat on the two low bars."/>
-  <translation tag="Turn the chamber light off after the screen sleeps and back on at wake. Idle printer only."/>
+  <translation tag="Turn the chamber light off after the screen dims, sleeps or shows a screensaver. Stays on during a print."/>
   <translation tag="Turn the extruder heater off after a load or unload finishes"/>
   <translation tag="Turn the nozzle heater off first"/>
   <translation tag="Turn the pairing code off on the printer&apos;s own screen."/>
@@ -6802,6 +6880,9 @@
   <translation tag="Up next: {} (+{})"/>
   <translation tag="Up to date"/>
   <translation tag="Up to date ({})"/>
+  <translation tag="Up to the printer&apos;s top speed"/>
+  <translation tag="Up to this filament&apos;s max flow"/>
+  <translation tag="Up to what the printer&apos;s acceleration reaches"/>
   <translation tag="Up: %s"/>
   <translation tag="Update"/>
   <translation tag="Update Available"/>
@@ -6857,7 +6938,7 @@
   <translation tag="Use DHCP"/>
   <translation tag="Use G10/G11 firmware retraction"/>
   <translation tag="Use Hyperlapse"/>
-  <translation tag="Use Measured Color"/>
+  <translation tag="Use Measured" uk="Взяти замір"/>
   <translation tag="Use New Address"/>
   <translation tag="Use Scan"/>
   <translation tag="Use Settings Instead"/>
@@ -6866,7 +6947,7 @@
   <translation tag="Use an existing spool?"/>
   <translation tag="Use as bypass"/>
   <translation tag="Use first HID scanner found"/>
-  <translation tag="Use for Next Load"/>
+  <translation tag="Use for {}" uk="Використати для: {}"/>
   <translation tag="Use printer type to select image"/>
   <translation tag="Use the default"/>
   <translation tag="Use the home layout set on the printer&apos;s own screen"/>
@@ -6874,6 +6955,8 @@
   <translation tag="Use {0} / {1}"/>
   <translation tag="Use {:.1f} mm"/>
   <translation tag="Use {}"/>
+  <translation tag="Use {} in"/>
+  <translation tag="Use..."/>
   <translation tag="Used for spools without a price in Spoolman. Set the same currency Spoolman uses."/>
   <translation tag="Used when a material has no entry"/>
   <translation tag="User Guide"/>
@@ -6912,7 +6995,7 @@
   <translation tag="Vertical artifact check"/>
   <translation tag="Vertical artifact compensation"/>
   <translation tag="Vibration"/>
-  <translation tag="Vibration compensation active"/>
+  <translation tag="Vibration left on today&apos;s measurement:"/>
   <translation tag="Video playback speed"/>
   <translation tag="View"/>
   <translation tag="View Changelog"/>
@@ -6968,6 +7051,8 @@
   <translation tag="Walk away, about {} min"/>
   <translation tag="Wall Speed Shakes This Printer"/>
   <translation tag="Wall offset"/>
+  <translation tag="Wall speed"/>
+  <translation tag="Wall speed saved: {}"/>
   <translation tag="Warm"/>
   <translation tag="Warm Bed"/>
   <translation tag="Warm the bed first"/>
@@ -7130,6 +7215,7 @@
   <translation tag="Your files"/>
   <translation tag="Your first layer today"/>
   <translation tag="Your icons"/>
+  <translation tag="Your own range"/>
   <translation tag="Your print keeps running."/>
   <translation tag="Your print start or end macro also sets LEDs. It and Automatic LED Control may override each other."/>
   <translation tag="Your printer at a glance"/>
@@ -7298,6 +7384,7 @@
   <translation tag="helixscreen.env ignored: untrusted symlink chain"/>
   <translation tag="helixscreen.env ignored: writable by other users"/>
   <translation tag="helixscreen.env ignored: {}"/>
+  <translation tag="here now"/>
   <translation tag="homes, then moves fast"/>
   <translation tag="homes, then probes"/>
   <translation tag="hotend"/>
@@ -7371,6 +7458,7 @@
   <translation tag="printer.cfg could not be read, so the start macro was not checked."/>
   <translation tag="printer.cfg could not be read. Check the config folder, then try again."/>
   <translation tag="printer.cfg loads more than {} config files; [{}] was not searched for in all of them"/>
+  <translation tag="printing"/>
   <translation tag="prints"/>
   <translation tag="pulling..."/>
   <translation tag="range {:.3f} mm"/>
@@ -7600,6 +7688,7 @@
   <translation tag="{} macro not configured"/>
   <translation tag="{} maintenance tasks are due"/>
   <translation tag="{} matches."/>
+  <translation tag="{} max flow saved: {}"/>
   <translation tag="{} may be half seated on the head. Check it by hand."/>
   <translation tag="{} may cause unintended changes. Are you sure?"/>
   <translation tag="{} measured: X {:.3f} Y {:.3f} Z {:.3f} mm"/>
@@ -7710,9 +7799,16 @@
   <translation tag="· changed"/>
   <translation tag="• Amber: the reading disagrees with where the filament should be."/>
   <translation tag="• Below 100%: the extruder pulls less than the gear feeds."/>
+  <translation tag="• Clicking near the end is normal. You can cancel then and still pick."/>
   <translation tag="• Disabled: ignored until switched back on, and the firmware remembers it."/>
   <translation tag="• Homing: a homing move is seeking this sensor."/>
   <translation tag="• It never means the nozzle over-extrudes."/>
+  <translation tag="• Look along the sides without numbers in slanting light."/>
+  <translation tag="• Look for fine, even vertical lines."/>
   <translation tag="• Marks on the Z side: 5, 10, 15 and 20 mm up, to place a flaw by height."/>
+  <translation tag="• Numbers are mm/s, as on the part."/>
+  <translation tag="• Prints labeled patches, each at a higher flow. You tap the best one."/>
+  <translation tag="• Prints one part with six labeled bands, each at its own speed. You tap the clean ones."/>
+  <translation tag="• Ripples right after a corner do not count."/>
   <translation tag="• X, Y and Z: 25.00 mm each. Measure with a caliper once it is cool."/>
 </translations>

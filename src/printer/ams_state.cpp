@@ -128,9 +128,10 @@ std::pair<std::string, std::string> head_card_lines(const helix::SlotInfo& slot,
                                                     const helix::SpoolIdentity* identity) {
     const helix::FilamentLabelParts parts = helix::resolve_filament_label_parts(
         without_tool_name_as_spool_name(slot), identity, /*color_fallback=*/{});
-    std::string colour = slot.color_name.empty()
-                             ? std::string(helix::ams::slot_color_name(slot.color_rgb))
-                             : slot.color_name;
+    std::string colour =
+        slot.color_name.empty()
+            ? std::string(helix::ams::slot_color_name(slot.color_rgb, slot.translucent))
+            : slot.color_name;
     // A name that is only the colour says nothing the second line does not.
     const bool named = !parts.name.empty() && parts.name != slot.color_name;
     std::string top = named ? parts.name : parts.material;
@@ -1052,6 +1053,7 @@ void AmsState::sync_tool_topology(AmsBackend* backend, const AmsSystemInfo& info
 }
 
 void AmsState::sync_filament_runout(const AmsSystemInfo& info) {
+    const bool was_loaded = lv_subject_get_int(&filament_loaded_) != 0;
     int new_loaded = info.filament_loaded ? 1 : 0;
     lv_subject_set_int(&filament_loaded_, new_loaded);
 
@@ -1115,7 +1117,8 @@ void AmsState::sync_filament_runout(const AmsSystemInfo& info) {
     }
     // Filament back at the toolhead retires the grace: it was armed for the
     // removal this unload caused, and anything after a reload is a new event.
-    if (info.filament_loaded) {
+    // Only the arrival counts: an unload can end before the sensor empties.
+    if (info.filament_loaded && !was_loaded) {
         runout_grace_.on_filament_loaded();
     }
 }
@@ -1552,10 +1555,14 @@ AmsState::UnitEnvIndicator AmsState::compute_unit_env_indicator(AmsBackend* back
                                                                 const AmsUnit& unit) {
     UnitEnvIndicator out;
     const bool has_env = unit.environment.has_value();
+    // No temperature reading is an em-dash: a drying-capable unit's indicator stays
+    // tappable, and a unit with only a humidity sensor does not read as 0 degrees.
+    out.temp_text =
+        has_env && unit.environment->has_temperature()
+            ? units::format_display_temp(static_cast<int>(unit.environment->temperature_c))
+            : "\xE2\x80\x94";
     char buf[kEnvIndTextBufSize];
     if (has_env) {
-        out.temp_text =
-            units::format_display_temp(static_cast<int>(unit.environment->temperature_c));
         snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(unit.environment->humidity_pct));
         out.humidity_text = buf;
         if (unit.environment->has_humidity)
@@ -1584,10 +1591,6 @@ AmsState::UnitEnvIndicator AmsState::compute_unit_env_indicator(AmsBackend* back
             else if (humidity_pct > most_restrictive_good)
                 out.humidity_status = 1;
         }
-    } else {
-        // No live reading: an em-dash keeps a drying-capable unit's indicator
-        // tappable instead of showing a blank temperature.
-        out.temp_text = "\xE2\x80\x94";
     }
 
     // Reachable with live environment data OR a supported dryer: a dryer-capable
@@ -2695,7 +2698,7 @@ void AmsState::sync_current_loaded_from_backend(const AmsSystemInfo& primary_inf
             auto ext_identity = SpoolmanManager::find_identity(ext.spoolman_id);
             std::string label = helix::resolve_filament_label(
                 ext, ext_identity ? &*ext_identity : nullptr,
-                helix::ams::slot_color_name(ext.color_rgb), lv_tr("External"));
+                helix::ams::slot_color_name(ext.color_rgb, ext.translucent), lv_tr("External"));
             set_current_material_text(label.c_str());
             // The bypass feeding is its spool's load: assert it as the active
             // spool the way a lane load does. A link saved while the bypass
@@ -2780,9 +2783,9 @@ void AmsState::sync_current_loaded_from_backend(const AmsSystemInfo& primary_inf
                 lv_subject_set_string(&current_slot_text_, top.c_str());
             }
         } else {
-            std::string label =
-                helix::resolve_filament_label(slot_info, identity ? &*identity : nullptr,
-                                              helix::ams::slot_color_name(slot_info.color_rgb));
+            std::string label = helix::resolve_filament_label(
+                slot_info, identity ? &*identity : nullptr,
+                helix::ams::slot_color_name(slot_info.color_rgb, slot_info.translucent));
             set_current_material_text(label.c_str());
         }
 

@@ -584,7 +584,7 @@ bool fill_missing_keys(json& target, const json& defaults) {
 /// @param moonraker_host Host address for printer
 /// @param include_user_prefs Include user preference fields (brightness, sounds, etc.)
 json get_default_config(const std::string& moonraker_host, bool include_user_prefs) {
-    // log_level intentionally absent - test_mode provides fallback to DEBUG
+    // log_level intentionally absent - resolve_log_level() supplies the default
     std::string printer_id = "default";
     json printer_data = get_default_printer_config(moonraker_host);
 
@@ -855,7 +855,7 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
 
     if (loaded_doc || load_read_failed) {
         // Load existing config
-        spdlog::info("[Config] Loading config from {}", path);
+        spdlog::debug("[Config] Loading config from {}", path);
 
         if (load_read_failed) {
             spdlog::error("[Config] Failed to read {}: {}", path, load_read_error);
@@ -1106,7 +1106,8 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
             ensure("heaters", {{"bed", "heater_bed"}, {"hotend", "extruder"}});
             ensure("temp_sensors", {{"bed", "heater_bed"}, {"hotend", "extruder"}});
             ensure("fans", {{"part", "fan"}, {"hotend", "heater_fan hotend_fan"}});
-            ensure("leds", {{"strip", "neopixel chamber_light"}});
+            // A strip name the machine lacks raises "Configured LED strip not found"
+            ensure("leds", {{"strip", ""}, {"selected", json::array()}});
 
             // Ensure leds/selected array exists (for multi-LED support)
             json& leds = printer["leds"];
@@ -1131,7 +1132,7 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
         config_modified = true;
     }
 
-    // log_level intentionally NOT migrated - absence allows test_mode fallback
+    // log_level intentionally NOT migrated - absence means the default level
 
     // Ensure display section exists with defaults
     if (json* display = helix::json_util::find_object(data, "display")) {
@@ -1190,7 +1191,7 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
 
 std::string Config::df() const {
     if (active_printer_id_.empty()) {
-        spdlog::warn("[Config] df() called with no active printer, using 'default'");
+        spdlog::debug("[Config] df() called with no active printer, using 'default'");
         return "/printers/default/";
     }
     return "/printers/" + active_printer_id_ + "/";

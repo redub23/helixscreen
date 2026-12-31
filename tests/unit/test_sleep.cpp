@@ -10,6 +10,7 @@
 #include "printer_discovery.h"
 #include "printer_network_state.h"
 #include "printer_state.h"
+#include "test_helpers/display_manager_test_access.h"
 
 #include <optional>
 #include <string>
@@ -141,16 +142,13 @@ namespace {
 struct FakeRig {
     bool enabled = true;
     int delay_sec = 300;
-    bool busy = false;
-    bool heating = false;
-    bool held = false;
+    bool busy = false, heating = false, held = false, ready = true;
     std::string light = "neopixel chamber_light";
     PowerState state = PowerState::On;
     LightLook look{true, 0.6, 0.5, 0.2, 0.1, {"led_effect glow"}};
     std::vector<bool> sent;          ///< power commands: false = off
     std::vector<LightLook> restored; ///< looks handed back on wake
     std::vector<uint32_t> scheduled; ///< delays asked for, ms
-    int cancels = 0;
 
     ChamberLightSleepFollower follower{{
         [this] { return enabled; },
@@ -160,60 +158,76 @@ struct FakeRig {
         [this] { return held; },
         [this] { return light; },
         [this](const std::string&) { return state; },
+        [this] { return ready; },
         [this](const std::string&) { return look; },
         [this](const std::string&) {
             sent.push_back(false);
             state = PowerState::Off;
         },
-        [this](const std::string&, const LightLook& l) {
+        [this](const std::string&, const LightLook& l, bool) {
             restored.push_back(l);
             state = PowerState::On;
         },
+        [](const std::string&, const LightLook&) {},
         [this](uint32_t ms) { scheduled.push_back(ms); },
-        [this] { ++cancels; },
+        [] {},
     }};
-
-    void sleep() {
-        follower.on_display_sleep(true);
-    }
-    void wake() {
-        follower.on_display_sleep(false);
-    }
 };
 
 } // namespace
 
-TEST_CASE("chamber light sleep: waking drops a timer still pending", "[chamber_light_sleep]") {
+TEST_CASE("chamber light sleep: the full delay runs again once the printer is idle",
+          "[chamber_light_sleep]") {
+    bool FakeRig::*blocker = GENERATE(&FakeRig::busy, &FakeRig::heating, &FakeRig::held);
     FakeRig rig;
-    rig.sleep();
-    rig.wake();
-    CHECK(rig.cancels == 1);
+    rig.delay_sec = 120;
+    rig.follower.on_screen_in_use(false);
+    rig.follower.fire();
+    rig.follower.on_screen_in_use(true);
+    rig.follower.fire(); // the return dropped the wait
+    rig.follower.on_screen_in_use(false);
+    rig.follower.fire();
+    rig.*blocker = true;
+    rig.follower.fire(); // the delay is up
+    rig.*blocker = false;
+    rig.follower.fire(); // idle: the delay starts here
     rig.follower.fire();
     CHECK(rig.sent.empty());
+    rig.follower.fire();
+    CHECK(rig.sent.size() == 1);
 }
 
-TEST_CASE("chamber light sleep: a second wake does not switch the light on again",
+TEST_CASE("chamber light sleep: an owed light waits for a printer that takes commands",
           "[chamber_light_sleep]") {
     FakeRig rig;
-    rig.sleep();
-    rig.follower.fire();
-    rig.wake();
-    rig.state = PowerState::Off; // the user switches it off by hand
-    rig.wake();
+    rig.state = PowerState::Off;
+    rig.ready = false;
+    rig.follower.owe(rig.light, rig.look);
+    CHECK(rig.restored.empty());
+    rig.ready = true;
+    rig.follower.on_printer_update();
     CHECK(rig.restored.size() == 1);
 }
 
-TEST_CASE("chamber light sleep: each sleep arms its own timer", "[chamber_light_sleep]") {
+#if HELIX_ENABLE_SCREENSAVER
+TEST_CASE_METHOD(LVGLTestFixture, "chamber light sleep: screensaver to sleep switches off once",
+                 "[chamber_light_sleep]") {
     FakeRig rig;
-    rig.sleep();
-    rig.follower.fire();
-    rig.wake();
     rig.delay_sec = 60;
-    rig.sleep();
-    CHECK(rig.scheduled == std::vector<uint32_t>{300000, 60000});
+    DisplayManager mgr;
+    mgr.set_dim_timeout(1);
+    mgr.register_screen_in_use_callback(
+        [&rig](bool in_use) { rig.follower.on_screen_in_use(in_use); });
+    lv_tick_inc(1200);
+    mgr.check_display_sleep(); // the screensaver starts
     rig.follower.fire();
-    CHECK(rig.sent.size() == 2);
+    DisplayManagerTestAccess::enter_sleep(mgr, 2);
+    mgr.check_display_sleep();
+    CHECK(rig.scheduled.size() == 1); // sleep does not start the delay again
+    mgr.wake_display();
+    CHECK(rig.restored.size() == 1);
 }
+#endif
 
 namespace {
 

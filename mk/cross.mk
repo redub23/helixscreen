@@ -685,9 +685,19 @@ endif
 # on the wrong word, and on freed memory once the library drops it - glibc's
 # "malloc(): unsorted double linked list corrupted" (#1732). Carrying our own
 # libstdc++ makes the inlined code and the library one build.
-ifneq ($(filter pi32 pi32-fbdev pi32-both,$(PLATFORM_TARGET)),)
+#
+# The 64-bit build carries its own for a GPU driver's sake. ARM's libmali has an old
+# libstdc++ built in, whose locale facet ids are unique symbols: the loader merges them with
+# those of a shared libstdc++.so.6. Once that one has set up its locale, the driver files its
+# facets under numbers past the end of its smaller table and aborts in its constructor with
+# "free(): invalid pointer". RTLD_LOCAL and RTLD_DEEPBIND do not keep unique symbols apart.
+ifneq ($(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both,$(PLATFORM_TARGET)),)
     TARGET_LDFLAGS += -static-libstdc++ -static-libgcc
 endif
+
+# What helix-splash and helix-watchdog link with. They open libdrm and never a GPU driver, so
+# on the 64-bit Pi they use the system's libstdc++: a copy in each costs the package 390 KB.
+COMPANION_LDFLAGS = $(if $(filter pi pi-fbdev pi-both,$(PLATFORM_TARGET)),$(filter-out -static-libstdc++ -static-libgcc,$(TARGET_LDFLAGS)),$(TARGET_LDFLAGS))
 
 # The Pi and x86 targets drop unreferenced code and data at link time, as every
 # embedded target above does: each function and object gets its own section and
@@ -2661,6 +2671,7 @@ endef
 define release-strip-pii
 	@rm -f $(1)/config/telemetry_device.json \
 	       $(1)/config/telemetry_queue.json \
+	       $(1)/config/telemetry_deletion*.json \
 	       $(1)/config/tool_spools.json \
 	       $(1)/config/filament_slot_overrides.json \
 	       $(1)/config/user_filaments.json \

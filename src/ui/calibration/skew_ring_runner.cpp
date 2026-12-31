@@ -133,6 +133,8 @@ std::string refusal_message(ToolpathRefusal refusal, const ToolpathPrinter& prin
         return lv_tr("The printer is not ready.");
     case ToolpathRefusal::StartCommands:
         return test_print_start_refusal(printer.machine_setup().macros);
+    case ToolpathRefusal::NoPreset:
+        return lv_tr("No button matches the loaded filament. Pick one.");
     }
     return {};
 }
@@ -437,7 +439,7 @@ void SkewRingRunner::select_marks_lane(std::optional<int> slot) {
 
 // Setup
 
-void SkewRingRunner::prepare_setup() {
+void SkewRingRunner::prepare_setup(bool again) {
     if (stage_ == SkewRingStage::Preparing || stage_ == SkewRingStage::Printing ||
         stage_ == SkewRingStage::Cooling) {
         publish();
@@ -450,6 +452,9 @@ void SkewRingRunner::prepare_setup() {
     save_.close();
     choosing_ = false;
     message_text_.clear();
+    if (!again) {
+        printer_.forget_filament_picks();
+    }
     if (!lanes_observer_) {
         AmsState& ams = AmsState::instance();
         lanes_observer_ = observe<int>(

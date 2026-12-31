@@ -13,16 +13,17 @@
 - **Before compiling, check for a build already running**: `pgrep -x -d' ' 'make|clang++|cc1plus'` (never `pgrep -f`), `free -h` (Mem `available`), `jobpool status`; ask whoever is building (`ListAgents` + `SendMessage`). Plain `make`, never `-jN`.
 - **A second `make` in one tree waits for the first's build**, naming the holder, and runs use a binary snapshot; goals the lock does not cover still race (`compile-prereqs` from the commit hook, the stamps, patching and `build/bin` files sanitizer and coverage builds share with the native one): `docs/devel/BUILD_SYSTEM.md` § "The build lock".
 - **Never `pkill helix-screen`** (nor `-x`, nor `-f`): it kills every session's instance. Resolve your PID from your own socket.
+- **Agent briefs, and any other text that names git commands, are written with the Write tool**, never a shell heredoc, `echo` or `python -c`: the guard hook reads the whole command line, so a brief that only mentions a guarded command stops at a permission prompt until Preston answers it.
 - **The main working tree is live.** Commit with `git commit -- <paths>` (new file: `git add -N` first), never `git add` then commit; never let git autostash.
 
 ```bash
 make                                 # Build ONLY the program binary (NOT tests)
-./build/bin/helix-screen --test -vv  # Mock printer + DEBUG logs (-v INFO, -vv DEBUG, -vvv TRACE; default WARN)
-HELIX_MOCK_AUTO_PRINT=1 ./build/bin/helix-screen --test --sim-speed 6 -vv
+./build/bin/helix-screen --test  # Mock printer, INFO logs; -vv (DEBUG) or -vvv (TRACE) only for a run whose lines you will read
+HELIX_MOCK_AUTO_PRINT=1 ./build/bin/helix-screen --test --sim-speed 6
 #   ACTIVE PRINT: 4-10x reaches Printing in ~15s; 50x+ also finishes it in ~8s (completion only).
 make t F='[tag]'                     # Build, then run ONE tag or case (the inner loop)
 make land-gate                       # THE pre-landing gate: ONCE per batch (procedure: helix-ops skill)
-scripts/syntax_check.py <file>...    # "does this compile?" in seconds; proves nothing about behaviour
+scripts/syntax_check.py <file>...    # "does this compile?" in seconds; proves nothing about behavior
 scripts/setup-worktree.sh feature/my-branch  # MAJOR work: .worktrees/, never EnterWorktree
 ```
 
@@ -38,7 +39,7 @@ scripts/setup-worktree.sh feature/my-branch  # MAJOR work: .worktrees/, never En
 > TREE=$(basename "$(git rev-parse --show-toplevel)")
 > export HELIX_SOCK="/tmp/helix-$TREE.sock" HELIX_CONFIG_DIR="/tmp/helix-config-$TREE"
 > mkdir -p "$HELIX_CONFIG_DIR"   # must exist: the app aborts otherwise
-> ./build/bin/helix-screen --test -vv --remote-socket "$HELIX_SOCK" > /tmp/helix-$TREE.log 2>&1 &
+> ./build/bin/helix-screen --test --remote-socket "$HELIX_SOCK" > /tmp/helix-$TREE.log 2>&1 &
 > ./build/bin/helix-screen ctl -s "$HELIX_SOCK" navigate settings
 > ```
 > **Keep `--test`.** An empty config dir restores settings from `~/.helixscreen/settings.json.backup`,
@@ -149,7 +150,7 @@ Doc index: `docs/devel/CLAUDE.md` (loads in `docs/devel/`). Start with `docs/dev
 
 ## Debugging
 
-Debug with `-vv` minimum; impossible values in the log mean the bug is upstream.
+Debug with `-vv` minimum (every other run stays at the INFO default); impossible values in the log mean the bug is upstream.
 
 **A plain `> file` redirect drops the console log, except under `--test`.** A non-`--test` background run needs `2>&1 | tee /tmp/x.log` or `HELIX_LOG_DEST=console`. `docs/devel/LOGGING.md` § "Console sink".
 

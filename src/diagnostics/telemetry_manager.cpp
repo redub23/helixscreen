@@ -43,13 +43,6 @@ using namespace telemetry_manager_detail;
 
 namespace {
 
-/// A mock printer's sessions describe a printer that does not exist, so counting them would
-/// invent devices in the fleet statistics. The user's choice is still saved as made.
-bool mock_printer_in_use() {
-    const RuntimeConfig* rc = get_runtime_config();
-    return rc != nullptr && rc->should_mock_moonraker();
-}
-
 /// Delta fields that add when two windows merge, and the one that takes the max.
 constexpr const char* kDeltaSummedFields[] = {"session_duration_sec", "overlay_open_count",
                                               "connect_count",        "disconnect_count",
@@ -105,6 +98,27 @@ void merge_older_delta(json& newer, const json& older) {
 } // namespace
 
 namespace helix::telemetry_manager_detail {
+
+bool set_aside_unreadable(const std::string& path) {
+    const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const std::string aside = fmt::format("{}.unreadable-{}", path, stamp);
+    std::error_code ec;
+    fs::rename(path, aside, ec);
+    if (ec) {
+        spdlog::error("[TelemetryManager] Could not set unreadable {} aside: {}", path,
+                      ec.message());
+        return false;
+    }
+    spdlog::warn("[TelemetryManager] Set unreadable {} aside as {}", path, aside);
+    return true;
+}
+
+bool mock_printer_in_use() {
+    const RuntimeConfig* rc = get_runtime_config();
+    return rc != nullptr && rc->should_mock_moonraker();
+}
 
 /// Strip instance suffix for aggregation (e.g., "favorite_macro:2" -> "favorite_macro")
 std::string strip_instance_suffix(const std::string& id) {
@@ -185,7 +199,7 @@ void TelemetryManager::init(const std::string& config_dir, const std::string& id
         return;
     }
 
-    spdlog::info("[TelemetryManager] Initializing with config dir: {}", config_dir);
+    spdlog::debug("[TelemetryManager] Initializing with config dir: {}", config_dir);
 
     config_dir_ = config_dir;
     helix::telemetry_context::load_persisted_gl_renderer();
@@ -202,6 +216,17 @@ void TelemetryManager::init(const std::string& config_dir, const std::string& id
         queue_.clear();
         in_flight_ = 0;
         attempted_ = 0;
+        retired_ids_.clear();
+    }
+    deletion_sending_ = false;
+    deletion_done_.store(false);
+    identity_unsaved_ = false;
+    deletion_backoff_hours_ = 0;
+    deletion_attempted_at_ = {};
+    if (!post_) {
+        post_ = [](const std::string& url, const std::string& body, int timeout_sec) {
+            return helix::ingest::post(url, body, timeout_sec);
+        };
     }
 
     // Reset session trackers
@@ -259,6 +284,9 @@ void TelemetryManager::init(const std::string& config_dir, const std::string& id
         identity_dir_ + "/" + helix::telemetry::kUsageHistoryFile);
     usage_history_->load();
 
+    // Before the enabled state is read and anything is recorded or sent.
+    resume_unfinished_deletion();
+
     // Load enabled state from settings.json via Config singleton (the single
     // source of truth shared with SystemSettingsManager). A telemetry_config.json
     // left by older installs is folded in by migrate_v13_to_v14() in
@@ -270,9 +298,9 @@ void TelemetryManager::init(const std::string& config_dir, const std::string& id
         Config* cfg = Config::get_instance();
         const bool user_enabled = cfg->get<bool>("/telemetry_enabled", false);
         enabled_.store(user_enabled && !mock_printer_in_use());
-        spdlog::info("[TelemetryManager] Loaded enabled state: {}{}",
-                     user_enabled ? "true" : "false",
-                     user_enabled && !enabled_.load() ? " (inactive: mock printer)" : "");
+        spdlog::debug("[TelemetryManager] Loaded enabled state: {}{}",
+                      user_enabled ? "true" : "false",
+                      user_enabled && !enabled_.load() ? " (inactive: mock printer)" : "");
     }
 
     // A wizard run the last process left open was abandoned there. With
@@ -311,7 +339,7 @@ void TelemetryManager::shutdown() {
         return;
     }
 
-    spdlog::info("[TelemetryManager] Shutting down...");
+    spdlog::debug("[TelemetryManager] Shutting down...");
 
     is_shutdown_snapshot_ = true;
 
@@ -333,7 +361,12 @@ void TelemetryManager::shutdown() {
     // Stop auto-send timer first (LVGL call — skip if LVGL already torn down)
     if (lv_is_initialized()) {
         stop_auto_send();
+        if (deletion_timer_) {
+            lv_timer_delete(deletion_timer_);
+            deletion_timer_ = nullptr;
+        }
     } else {
+        deletion_timer_ = nullptr;
         auto_send_timer_ = nullptr;
         snapshot_timer_ = nullptr;
         settings_debounce_timer_ = nullptr;
@@ -349,10 +382,14 @@ void TelemetryManager::shutdown() {
         spdlog::debug("[TelemetryManager] Joining send thread...");
         send_thread_.join();
     }
+    if (deletion_thread_.joinable()) {
+        deletion_thread_.join();
+    }
+    deletion_listener_ = nullptr;
 
     initialized_.store(false);
     shutting_down_.store(false);
-    spdlog::info("[TelemetryManager] Shutdown complete");
+    spdlog::debug("[TelemetryManager] Shutdown complete");
 }
 
 // Enable / Disable
@@ -360,8 +397,10 @@ void TelemetryManager::shutdown() {
 void TelemetryManager::set_enabled(bool enabled) {
     const bool active = enabled && !mock_printer_in_use();
     const bool was_active = enabled_.exchange(active);
-    spdlog::info("[TelemetryManager] Telemetry {}{}", enabled ? "enabled" : "disabled",
-                 enabled && !active ? " (inactive: mock printer)" : "");
+    // Startup re-asserts the loaded value; only a change is news.
+    spdlog::log(active != was_active ? spdlog::level::info : spdlog::level::debug,
+                "[TelemetryManager] Telemetry {}{}", enabled ? "enabled" : "disabled",
+                enabled && !active ? " (inactive: mock printer)" : "");
 
     // Start/stop auto-send timer based on enabled state.
     // The timer triggers DNS resolution (HTTP request to telemetry.helixscreen.org)
@@ -415,11 +454,32 @@ nlohmann::json TelemetryManager::get_queue_snapshot() const {
     return json(queue_);
 }
 
+void TelemetryManager::keep_only_newest_crash() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto crash = std::find_if(queue_.rbegin(), queue_.rend(), [](const json& queued) {
+            return helix::json_util::safe_string(queued, "event") == "crash";
+        });
+        std::remove_reference_t<decltype(queue_)> kept;
+        if (crash != queue_.rend()) {
+            kept.push_back(std::move(*crash));
+        }
+        spdlog::info("[TelemetryManager] Usage sharing is off: {} queued events dropped unsent",
+                     queue_.size() - kept.size());
+        queue_ = std::move(kept);
+        attempted_ = 0;
+        events_dropped_since_send_ = 0;
+    }
+    save_queue();
+}
+
 void TelemetryManager::clear_queue() {
     std::lock_guard<std::mutex> lock(mutex_);
     queue_.clear();
     filament_op_pool_.clear();
     attempted_ = 0;
+    in_flight_ = 0;
+    ++queue_generation_;
     // A purge ends the window the count describes. Carrying it forward would
     // mark the first batch after the next opt-in as incomplete when nothing
     // from that window was ever discarded.
@@ -446,8 +506,11 @@ nlohmann::json TelemetryManager::front_batch_locked() const {
     return json(std::vector<json>(queue_.begin(), queue_.begin() + static_cast<long>(batch_size)));
 }
 
-void TelemetryManager::remove_sent_events(size_t count) {
+bool TelemetryManager::remove_sent_events(size_t count, std::optional<uint64_t> generation) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (generation && *generation != queue_generation_) {
+        return false;
+    }
     size_t to_remove = std::min(count, queue_.size());
     queue_.erase(queue_.begin(), queue_.begin() + static_cast<long>(to_remove));
     in_flight_ = 0;
@@ -465,12 +528,14 @@ void TelemetryManager::remove_sent_events(size_t count) {
                      events_dropped_since_send_);
         events_dropped_since_send_ = 0;
     }
+    return true;
 }
 
 nlohmann::json TelemetryManager::claim_batch() {
     std::lock_guard<std::mutex> lock(mutex_);
     json batch = front_batch_locked();
     in_flight_ = batch.size();
+    claimed_generation_ = queue_generation_;
     attempted_ = std::max(attempted_, in_flight_);
     return batch;
 }
@@ -507,6 +572,12 @@ void TelemetryManager::try_send(bool force) {
         send_thread_.join();
     }
 
+    // Sharing is off, so this is a consented crash report: nothing else may go.
+    // After the join above, no send holds rows by their position.
+    if (!enabled_.load()) {
+        keep_only_newest_crash();
+    }
+
     auto batch = claim_batch();
     if (batch.empty()) {
         return;
@@ -515,7 +586,7 @@ void TelemetryManager::try_send(bool force) {
     last_send_time_ = now;
     send_attempted_ = true;
 
-    spdlog::info("[TelemetryManager] Sending batch of {} events", batch.size());
+    spdlog::debug("[TelemetryManager] Sending batch of {} events", batch.size());
 
     // Send on background thread; joined on next try_send() call or shutdown().
     // Wrap — EAGAIN under thread exhaustion throws std::system_error ([L083]).
@@ -569,8 +640,13 @@ void TelemetryManager::do_send(const nlohmann::json& batch) {
         nlohmann::json pending = batch;
 
         for (size_t attempt = 0; attempt < kMaxBatchesPerSend; ++attempt) {
+            uint64_t generation = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                generation = claimed_generation_;
+            }
             auto [status_code, resp_body] =
-                helix::ingest::post(kEndpointUrl, helix::json_util::safe_dump(pending), 30);
+                post_(kEndpointUrl, helix::json_util::safe_dump(pending), 30);
 
             if (shutting_down_.load()) {
                 spdlog::debug("[TelemetryManager] Shutting down, aborting send result processing");
@@ -590,9 +666,16 @@ void TelemetryManager::do_send(const nlohmann::json& batch) {
             // Success: remove sent events from queue and persist
             spdlog::info("[TelemetryManager] Successfully sent {} events (HTTP {})", pending.size(),
                          status_code);
-            remove_sent_events(pending.size());
-            save_queue();
             backoff_multiplier_.store(1);
+            if (!remove_sent_events(pending.size(), generation)) {
+                return; // the queue was cleared while this batch was being sent
+            }
+            save_queue();
+
+            // Sharing turned off while this ran: the rest stays unsent.
+            if (!enabled_.load()) {
+                return;
+            }
 
             pending = claim_batch();
             if (pending.empty()) {
@@ -643,8 +726,8 @@ void TelemetryManager::start_auto_send() {
         },
         kInitialSendDelayMs, this);
 
-    spdlog::info("[TelemetryManager] Auto-send timer started (initial delay: {}s, interval: {}s)",
-                 kInitialSendDelayMs / 1000, kAutoSendIntervalMs / 1000);
+    spdlog::debug("[TelemetryManager] Auto-send timer started (initial delay: {}s, interval: {}s)",
+                  kInitialSendDelayMs / 1000, kAutoSendIntervalMs / 1000);
 
     start_snapshot_timer();
     start_frame_perf_timer();
@@ -798,6 +881,12 @@ void TelemetryManager::load_queue() {
 void TelemetryManager::enqueue_event(nlohmann::json event) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!retired_ids_.empty() &&
+        std::find(retired_ids_.begin(), retired_ids_.end(),
+                  helix::json_util::safe_string(event, "device_id")) != retired_ids_.end()) {
+        return;
+    }
+
     if (queue_.size() >= kMaxQueueSize) {
         const size_t first_free = std::min(in_flight_, queue_.size());
         const std::string kind = helix::json_util::safe_string(event, "event");
@@ -851,8 +940,7 @@ void TelemetryManager::enqueue_event(nlohmann::json event) {
 }
 
 std::string TelemetryManager::get_hashed_device_id() const {
-    // Safe without mutex: device_uuid_ and device_salt_ are immutable after
-    // init() completes, and callers verify initialized_ flag before calling
+    std::lock_guard<std::mutex> lock(identity_mutex_);
     return hash_device_id(device_uuid_, device_salt_);
 }
 
@@ -872,10 +960,8 @@ std::string TelemetryManager::get_timestamp() const {
     return std::string(buf);
 }
 
-namespace {
+namespace helix::telemetry_manager_detail {
 
-/// The uuid and salt a device identity document holds, or nullopt when it is
-/// unreadable or lacks either.
 std::optional<std::pair<std::string, std::string>> read_device_identity(const std::string& path) {
     const json data = json::parse(helix::text_io::read_file(path).value_or(""), nullptr, false);
     if (!data.is_object()) {
@@ -889,7 +975,7 @@ std::optional<std::pair<std::string, std::string>> read_device_identity(const st
     return std::make_pair(std::move(uuid), std::move(salt));
 }
 
-} // namespace
+} // namespace helix::telemetry_manager_detail
 
 void helix::telemetry::move_device_identity(const std::string& from, const std::string& to) {
     std::error_code ec;
@@ -898,17 +984,10 @@ void helix::telemetry::move_device_identity(const std::string& from, const std::
     }
     const auto old_identity = read_device_identity(from);
     if (old_identity && fs::exists(to, ec) && !read_device_identity(to)) {
-        const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
-        const std::string aside = fmt::format("{}.unreadable-{}", to, stamp);
-        fs::rename(to, aside, ec);
-        if (ec) {
-            spdlog::error("[TelemetryManager] Keeping {}: could not set unreadable {} aside: {}",
-                          from, to, ec.message());
+        if (!set_aside_unreadable(to)) {
+            spdlog::error("[TelemetryManager] Keeping {}: {} is in the way", from, to);
             return;
         }
-        spdlog::warn("[TelemetryManager] Set unreadable device identity {} aside as {}", to, aside);
     }
     if (fs::exists(to, ec)) {
         if (old_identity && read_device_identity(to) == old_identity) {
@@ -935,7 +1014,7 @@ void helix::telemetry::move_device_identity(const std::string& from, const std::
 }
 
 void TelemetryManager::ensure_device_id() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(identity_mutex_);
 
     const std::string device_path = get_device_id_path();
     helix::telemetry::move_device_identity(
@@ -944,7 +1023,7 @@ void TelemetryManager::ensure_device_id() {
     if (const auto identity = read_device_identity(device_path)) {
         device_uuid_ = identity->first;
         device_salt_ = identity->second;
-        spdlog::info("[TelemetryManager] Loaded device identity from {}", device_path);
+        spdlog::debug("[TelemetryManager] Loaded device identity from {}", device_path);
         return;
     }
     if (std::error_code ec; fs::exists(device_path, ec)) {

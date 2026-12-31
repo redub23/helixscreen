@@ -144,7 +144,7 @@ class EmergencyStopOverlay {
      */
     void deinit_subjects();
 
-    /// The estop_visible subject (1 while a job holds the machine).
+    /// The estop_visible subject: 1 while the E-Stop buttons show.
     lv_subject_t* get_visible_subject() {
         return &estop_visible_;
     }
@@ -195,6 +195,10 @@ class EmergencyStopOverlay {
      */
     void acquire_machine_busy();
     void release_machine_busy();
+
+    /// A full-screen view that hides the navbar is up, so an idle E-Stop stays away.
+    /// One a job needs shows regardless.
+    void set_navbar_covered(bool covered);
 
     /**
      * @brief Set whether confirmation dialog is required
@@ -360,6 +364,9 @@ class EmergencyStopOverlay {
 
     // Visibility subject (1=visible, 0=hidden) - drives XML bindings
     helix::Subject estop_visible_{};
+    // 1 while a job or an app script holds the machine, whether or not the
+    // button also shows when idle.
+    helix::Subject machine_held_{};
 
     // Recovery dialog subjects (drive XML bindings in klipper_recovery_dialog.xml)
     helix::Subject recovery_title_subject_{};
@@ -383,6 +390,7 @@ class EmergencyStopOverlay {
 
     // Holds taken through acquire_machine_busy(). Main thread only.
     int machine_busy_count_ = 0;
+    bool navbar_covered_ = false; ///< set_navbar_covered()
 
     // RAII subject manager for automatic cleanup
     SubjectManager subjects_;
@@ -392,6 +400,7 @@ class EmergencyStopOverlay {
     ObserverGuard klippy_state_observer_;
     ObserverGuard klippy_message_observer_;
     ObserverGuard wizard_observer_;
+    ObserverGuard always_visible_observer_;
 
     // Event handlers
     void execute_emergency_stop();
@@ -481,6 +490,12 @@ class EmergencyStopOverlay {
     bool refuse_moonraker_restart();
     void restart_moonraker();
 
+    enum class RestartKind { Klipper, Firmware };
+    /// A restart button's tap. Sends at once when Klipper is already halted
+    /// (SHUTDOWN or ERROR), else asks first, saying so when a job would be lost.
+    /// Main thread only.
+    void request_restart(RestartKind kind);
+
   public:
     /// Restart Klipper (printer.restart): the host reloads its config and the MCUs
     /// keep running. Escalates to the recovery chain when Klippy's host is not
@@ -492,8 +507,7 @@ class EmergencyStopOverlay {
     /// printer.firmware_restart where that is right), guarded against a
     /// restart already in flight, with the recovery dialogs suppressed for
     /// the restart window. The restart is machine-moving, so a caller offers
-    /// it behind its own confirmation - the home panel's Firmware Restart
-    /// row is the shape to follow.
+    /// it behind a confirmation.
     void firmware_restart();
 
   private:

@@ -6,6 +6,7 @@
 #include "ui_panel_print_select.h"
 #include "ui_print_start_controller.h"
 
+#include "active_material_provider.h"
 #include "ams_backend.h"
 #include "ams_state.h"
 #include "app_globals.h"
@@ -20,6 +21,7 @@
 #include "json_utils.h"
 #include "material_settings_manager.h"
 #include "max_flow.h"
+#include "max_flow_test.h"
 #include "nozzle_size.h"
 #include "pa_tower_start.h"
 #include "panel_widget_manager.h"
@@ -36,6 +38,7 @@
 #include "test_cube_print.h"
 #include "tool_state.h"
 #include "translation_loader.h"
+#include "wall_speed_test.h"
 
 #include <spdlog/spdlog.h>
 
@@ -54,6 +57,12 @@ namespace {
 
 constexpr const char* kLogTag = "[ToolpathPrinter]";
 constexpr const char* kAccelLogTag = "[ToolpathAccelLimit]";
+/// Whether a test print sets @p accel for its own moves.
+bool is_test_accel(double accel) {
+    return toolpath::is_print_accel(accel) || std::fabs(accel - flow_test::kAccelMmS2) < 1.0 ||
+           std::fabs(accel - wall_test::kAccelMmS2) < 1.0;
+}
+
 constexpr const char* kAccelDbNamespace = "helix-screen";
 constexpr const char* kAccelDbKey = "toolpath_prints";
 /// How far a configured filament may be from the toolpaths' 1.75 mm.
@@ -104,7 +113,9 @@ ToolpathAccelLimit::ToolpathAccelLimit(PrinterState& state) : state_(state) {
 bool ToolpathAccelLimit::names_toolpath_print() const {
     const std::string& file = state_.print_state().get_effective_print_filename();
     return file.find(test_cube::kUploadFilename) != std::string::npos ||
-           file.find(skew_ring::upload_filename()) != std::string::npos;
+           file.find(skew_ring::upload_filename()) != std::string::npos ||
+           file.find(flow_test::upload_filename()) != std::string::npos ||
+           file.find(wall_test::upload_filename()) != std::string::npos;
 }
 
 void ToolpathAccelLimit::load(IMoonrakerAPI& api) {
@@ -130,8 +141,7 @@ void ToolpathAccelLimit::load(IMoonrakerAPI& api) {
                 }
                 if (job != PrintJobState::CANCELLED && job != PrintJobState::ERROR) {
                     remember(own);
-                } else if (names_toolpath_print() && toolpath::is_print_accel(live) &&
-                           own != live) {
+                } else if (names_toolpath_print() && is_test_accel(live) && own != live) {
                     put_back(own);
                 }
             },
@@ -159,7 +169,7 @@ void ToolpathAccelLimit::read(OnLimit on_limit, OnFailed on_failed) {
         lifetime_.bg_cb("ToolpathAccelLimit::live",
                         [this, on_limit, on_failed](const MachineLimits& limits) {
                             const double live = limits.max_accel;
-                            if (!toolpath::is_print_accel(live)) {
+                            if (!is_test_accel(live)) {
                                 on_limit(live, live);
                                 return;
                             }
@@ -264,10 +274,27 @@ ToolpathPrinter::ToolpathPrinter(PrinterState& state, Events events)
 
 // The filament
 
+void ToolpathPrinter::forget_filament_picks() {
+    if (preparing_) {
+        return; // the print being started still reads them
+    }
+    preset_.reset();
+    lane_.reset();
+    marks_lane_.reset();
+}
+
 void ToolpathPrinter::select_preset(int slot) {
     if (slot >= 0 && slot < presets::kPresetCount) {
         preset_ = slot;
     }
+}
+
+int ToolpathPrinter::preset() const {
+    if (preset_) {
+        return *preset_;
+    }
+    const auto loaded = get_active_material();
+    return loaded ? presets::slot_for_material(loaded->material_name) : 0;
 }
 
 std::vector<helix::AvailableSlot> ToolpathPrinter::lanes() const {
@@ -323,20 +350,20 @@ std::optional<helix::AvailableSlot> ToolpathPrinter::marks_lane() const {
 
 std::string ToolpathPrinter::material() const {
     const auto from = lane();
-    return from ? from->material : presets::name(preset_);
+    return from ? from->material : presets::name(preset());
 }
 
 std::string ToolpathPrinter::catalog_id() const {
     if (const auto from = lane()) {
         return AmsState::instance().get_backend()->get_slot_info(from->slot_index).catalog_id;
     }
-    const auto branded = MaterialSettingsManager::instance().get_preset_filament(preset_);
+    const auto branded = MaterialSettingsManager::instance().get_preset_filament(preset());
     return branded ? branded->filament_id : std::string();
 }
 
 tuning::MachineSetup ToolpathPrinter::machine_setup() const {
     tuning::MachineSetup m;
-    auto temps = presets::slot_temps(preset_);
+    auto temps = presets::slot_temps(preset());
     if (const auto from = lane()) {
         temps = lane_temps(AmsState::instance().get_backend()->get_slot_info(from->slot_index));
     }
@@ -390,6 +417,9 @@ ToolpathRefusal ToolpathPrinter::refusal(bool fits, bool has_toolpath) const {
     const FilamentOpHeater* heater = get_filament_op_heater();
     if (!printer_reachable(state_) || (heater && heater->pending())) {
         return ToolpathRefusal::NotReady;
+    }
+    if (!lane() && preset() < 0) {
+        return ToolpathRefusal::NoPreset;
     }
     if (!fits) {
         return ToolpathRefusal::DoesNotFit;
@@ -463,7 +493,8 @@ void ToolpathPrinter::begin(const Request& request) {
     job.clear_skew = request.clear_skew;
     job.define_object = state_.get_discovery().has_exclude_object();
 
-    const std::string dir = get_helix_cache_dir(std::string(request.model->object));
+    const std::string dir = get_helix_cache_dir(
+        request.generate ? std::string("test_print") : std::string(request.model->object));
     if (dir.empty()) {
         fail(lv_tr("No room to write the print file."));
         return;
@@ -498,6 +529,10 @@ void ToolpathPrinter::begin(const Request& request) {
 }
 
 void ToolpathPrinter::write(const toolpath::PrintJob& job, const std::string& dir) {
+    if (request_.generate) {
+        write_generated(job, dir + "/" + request_.filename);
+        return;
+    }
     const std::string source = asset_path(request_.asset);
     const std::string thumbnail =
         request_.thumbnail_asset.empty() ? std::string() : asset_path(request_.thumbnail_asset);
@@ -516,18 +551,36 @@ void ToolpathPrinter::write(const toolpath::PrintJob& job, const std::string& di
             file.good() && toolpath::assemble(*model, toolpath::lines_of_file(source), job, sink);
         file.close();
         ok = ok && file.good();
-        tok.defer("ToolpathPrinter::written", [this, ok, gen, out]() {
-            if (gen != gen_ || !preparing_) {
-                return;
-            }
-            if (ok) {
-                upload(out);
-            } else {
-                std::remove(out.c_str());
-                fail(lv_tr("Could not write the print file."));
-            }
-        });
+        tok.defer("ToolpathPrinter::written", [this, ok, gen, out]() { written(ok, gen, out); });
     });
+}
+
+void ToolpathPrinter::write_generated(const toolpath::PrintJob& job, const std::string& out) {
+    helix::http::HttpExecutor::slow().submit(
+        [this, tok = lifetime_.token(), gen = gen_, job, generate = request_.generate, out]() {
+            const std::string gcode = generate(job);
+            std::ofstream file(out, std::ios::binary | std::ios::trunc);
+            file << gcode;
+            file.close();
+            const bool none = gcode.empty();
+            const bool ok = !none && file.good();
+            tok.defer("ToolpathPrinter::generated", [this, ok, none, gen, out]() {
+                written(ok, gen, out, none ? request_.no_file_text : std::string());
+            });
+        });
+}
+
+void ToolpathPrinter::written(bool ok, uint64_t gen, const std::string& local_path,
+                              const std::string& reason) {
+    if (gen != gen_ || !preparing_) {
+        return;
+    }
+    if (ok) {
+        upload(local_path);
+    } else {
+        std::remove(local_path.c_str());
+        fail(reason.empty() ? std::string(lv_tr("Could not write the print file.")) : reason);
+    }
 }
 
 void ToolpathPrinter::upload(const std::string& local_path) {
@@ -686,7 +739,7 @@ void pick_toolpath_lane(lv_obj_t* trigger, const std::vector<helix::AvailableSlo
     FilamentSlotPicker::Options options;
     options.highlight_trigger = false;
     if (extra_choice) {
-        options.extra_choice = extra_choice;
+        options.extra_choices = {{extra_choice}};
     }
     options.cancel_choice = lv_tr("Cancel");
     picker->show(

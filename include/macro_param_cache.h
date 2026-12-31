@@ -44,6 +44,8 @@ struct TemplateTemperatureUse {
     /// The upper-case first word of each line once leading Jinja blocks are
     /// stripped: the commands and macros the template runs.
     std::vector<std::string> commands;
+    /// Those outside every {% if %} and {% for %}: they run each time the macro does.
+    std::vector<std::string> always_run;
     /// A line sets a bed target above 0 (M140, M190 or SET_HEATER_TEMPERATURE).
     bool heats_bed = false;
     /// One of those targets is a plain number, so no parameter decides it.
@@ -51,6 +53,8 @@ struct TemplateTemperatureUse {
     /// The commands run with no `{...}` in their line: whatever they do, this
     /// macro's parameters are not passed to them.
     std::set<std::string> commands_given_no_value;
+    /// The commands a line passes `{rawparams}`: they get every parameter this macro was given.
+    std::set<std::string> commands_given_rawparams;
 };
 
 /// What running a command does to the bed's target.
@@ -97,6 +101,11 @@ class MacroParamCache {
     /// Lookup cached info for a macro (case-insensitive).
     [[nodiscard]] CachedMacroInfo get(const std::string& macro_name) const;
 
+    /// The parameters a call of @p macro_name can pass: those its own template reads, then those
+    /// read by the macros it hands `{rawparams}` to (`PRINT_START` that only runs
+    /// `START_PRINT {rawparams}`). One of those that runs under a condition requires nothing.
+    [[nodiscard]] std::vector<MacroParam> call_params(const std::string& macro_name) const;
+
     /// True if the macro is registered with Klipper (case-insensitive). Used to
     /// gate features that require a specific gcode_macro to be defined in the
     /// firmware (e.g. K2 AI detect needs LOAD_AI_RUN — not all variants ship it).
@@ -118,6 +127,13 @@ class MacroParamCache {
     /// G28, even under a condition. nullopt when none is seen but the macro, or one it
     /// calls, has no body in configfile.
     [[nodiscard]] std::optional<bool> macro_homes(const std::string& macro_name) const;
+
+    /// Whether every run of @p macro_name purges: it, or a macro it calls, runs a command named as
+    /// a purge or prime (OperationCategory::PURGE_LINE) under no condition. A purge an option can
+    /// turn off does not count: a second purge costs less than a print that starts without one.
+    /// The command's name is trusted: one that skips its own purge (KAMP's LINE_PURGE below its
+    /// cross-section limit) still counts.
+    [[nodiscard]] bool macro_purges(const std::string& macro_name) const;
 
     /// What running @p command (case-insensitive) does to the bed, following the
     /// macros it calls.

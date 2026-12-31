@@ -95,9 +95,18 @@ struct PrintJob {
     double marks_flow_ratio = kSlicedFlowRatio;
 };
 
+/// The acceleration of every tall test print's first layer: its short lines hold at any speed the
+/// printer has.
+inline constexpr double kFirstLayerAccelMmS2 = 500.0;
+
 /// Whether @p accel is a limit the print file sets for its own moves, so a printer that
 /// reports it may still hold one a cut-short print left behind.
 [[nodiscard]] bool is_print_accel(double accel);
+
+/// What each tool uses, as a slicer's footer lists it: one value per tool from T0. A filament
+/// box reads it from the end of the file and refuses to map tools the file does not list.
+/// Writes nothing for a print of what is loaded.
+void tool_usage(const PrintJob& job, double body_mm, double marks_mm, const LineSink& out);
 
 /// Writes the whole print file to @p out. False when the toolpath cannot be
 /// read, has no header, or its part does not fit the bed; whatever reached

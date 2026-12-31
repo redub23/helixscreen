@@ -5,6 +5,7 @@
 #include "core/text_io.h"
 #include "json_utils.h"
 #include "klipper_extruder_naming.h"
+#include "operation_patterns.h"
 
 #include <spdlog/spdlog.h>
 
@@ -124,6 +125,26 @@ std::string_view skip_jinja_prefix(std::string_view line) {
     }
 }
 
+/// How many `{% if %}` and `{% for %}` blocks upper-cased @p text opens, less those it closes.
+int blocks_opened(std::string_view text) {
+    int opened = 0;
+    for (size_t at = text.find("{%"); at != std::string_view::npos; at = text.find("{%", at)) {
+        at += 2;
+        const size_t word = text.find_first_not_of(" \t-+", at);
+        if (word == std::string_view::npos) {
+            break;
+        }
+        size_t end = word;
+        while (end < text.size() && is_word_char(text[end])) {
+            ++end;
+        }
+        const std::string_view tag = text.substr(word, end - word);
+        opened += static_cast<int>(tag == "IF" || tag == "FOR") -
+                  static_cast<int>(tag == "ENDIF" || tag == "ENDFOR");
+    }
+    return opened;
+}
+
 /// The value of `key=` in an upper-cased command line, or empty.
 std::string_view param_value(std::string_view upper_line, std::string_view key) {
     for (size_t pos = upper_line.find(key); pos != std::string_view::npos;
@@ -176,9 +197,14 @@ TemplateTemperatureUse template_temperature_use(std::string_view gcode_template)
     TemplateTemperatureUse use;
     const std::string upper = helix::text_io::to_upper(gcode_template);
     std::string_view rest = upper;
+    int open_blocks = 0;
     while (!rest.empty()) {
         const size_t nl = rest.find('\n');
-        std::string_view line = skip_jinja_prefix(rest.substr(0, nl));
+        const std::string_view whole = rest.substr(0, nl);
+        const std::string_view line = skip_jinja_prefix(whole);
+        const int blocks_here =
+            open_blocks + blocks_opened(whole.substr(0, whole.size() - line.size()));
+        open_blocks += blocks_opened(whole);
         rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
 
         size_t word_end = 0;
@@ -190,8 +216,14 @@ TemplateTemperatureUse template_temperature_use(std::string_view gcode_template)
         }
         const std::string_view command = line.substr(0, word_end);
         use.commands.emplace_back(command);
+        if (blocks_here <= 0) {
+            use.always_run.emplace_back(command);
+        }
         if (line.find('{') == std::string_view::npos) {
             use.commands_given_no_value.emplace(command);
+        }
+        if (line.find("RAWPARAMS") != std::string_view::npos) {
+            use.commands_given_rawparams.emplace(command);
         }
         if (const auto target = bed_target(command, line)) {
             use.heats_bed = true;
@@ -299,8 +331,8 @@ void MacroParamCache::populate_from_configfile(
     }
 
     populated_ = true;
-    spdlog::info("[MacroParamCache] Populated: {} entries from configfile, {} unknown macros",
-                 config_count, unknown_count);
+    spdlog::debug("[MacroParamCache] Populated: {} entries from configfile, {} unknown macros",
+                  config_count, unknown_count);
 }
 
 namespace {
@@ -354,30 +386,61 @@ std::optional<bool> sets_target(const std::unordered_map<std::string, CachedMacr
     return unknown ? std::nullopt : std::optional<bool>(false);
 }
 
-bool runs_command(const std::unordered_map<std::string, CachedMacroInfo>& cache,
-                  const std::string& macro, const std::string& command, int depth,
-                  std::unordered_set<std::string>& visited) {
+/// Whether @p macro, or a macro it calls, runs a command (upper-case) that @p matches. @p which
+/// picks the commands that count: every one, or those that always run.
+template <typename Match>
+bool runs_command(
+    const std::unordered_map<std::string, CachedMacroInfo>& cache, const std::string& macro,
+    const Match& matches, int depth, std::unordered_set<std::string>& visited,
+    std::vector<std::string> TemplateTemperatureUse::*which = &TemplateTemperatureUse::commands) {
     const auto it = cache.find(macro);
     if (it == cache.end()) {
         return false;
     }
-    for (const auto& line_command : it->second.temperature_use.commands) {
-        if (line_command == command) {
-            return true;
-        }
+    const auto& commands = it->second.temperature_use.*which;
+    if (std::any_of(commands.begin(), commands.end(), matches)) {
+        return true;
     }
     if (depth >= kMaxMacroCallDepth) {
         return false;
     }
-    for (const auto& line_command : it->second.temperature_use.commands) {
+    for (const auto& line_command : commands) {
         std::string callee = line_command;
         to_lower_inplace(callee);
         if (cache.find(callee) != cache.end() && visited.insert(callee).second &&
-            runs_command(cache, callee, command, depth + 1, visited)) {
+            runs_command(cache, callee, matches, depth + 1, visited, which)) {
             return true;
         }
     }
     return false;
+}
+
+/// Adds the parameters @p macro reads, and those of the macros it passes all of its own, to
+/// @p params. @p always: every run gets here.
+void add_call_params(const std::unordered_map<std::string, CachedMacroInfo>& cache,
+                     const std::string& macro, bool always, int depth,
+                     std::unordered_set<std::string>& visited, std::vector<MacroParam>& params) {
+    const auto it = cache.find(macro);
+    if (it == cache.end() || depth > kMaxMacroCallDepth || !visited.insert(macro).second) {
+        return;
+    }
+    for (const MacroParam& p : it->second.params) {
+        const bool known = std::any_of(params.begin(), params.end(), [&p](const MacroParam& have) {
+            return have.name == p.name;
+        });
+        if (!known) {
+            params.push_back(p);
+            params.back().required = p.required && always;
+        }
+    }
+    const auto& use = it->second.temperature_use;
+    for (const std::string& command : use.commands_given_rawparams) {
+        const bool runs = std::find(use.always_run.begin(), use.always_run.end(), command) !=
+                          use.always_run.end();
+        std::string callee = command;
+        add_call_params(cache, to_lower_inplace(callee), always && runs, depth + 1, visited,
+                        params);
+    }
 }
 
 /// Adds what @p macro and the macros it calls do to the bed to @p use.
@@ -439,7 +502,21 @@ bool MacroParamCache::macro_runs(const std::string& macro_name, const std::strin
     std::string macro = macro_name;
     to_lower_inplace(macro);
     std::unordered_set<std::string> visited{macro};
-    return runs_command(cache_, macro, helix::text_io::to_upper(command), 0, visited);
+    const std::string wanted = helix::text_io::to_upper(command);
+    return runs_command(
+        cache_, macro, [&wanted](const std::string& run) { return run == wanted; }, 0, visited);
+}
+
+bool MacroParamCache::macro_purges(const std::string& macro_name) const {
+    const auto purges = [](const std::string& run) {
+        const OperationKeyword* keyword = find_keyword(run);
+        return keyword && keyword->category == OperationCategory::PURGE_LINE;
+    };
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string macro = macro_name;
+    to_lower_inplace(macro);
+    std::unordered_set<std::string> visited{macro};
+    return runs_command(cache_, macro, purges, 0, visited, &TemplateTemperatureUse::always_run);
 }
 
 std::optional<bool> MacroParamCache::macro_homes(const std::string& macro_name) const {
@@ -453,10 +530,11 @@ std::optional<bool> MacroParamCache::macro_homes(const std::string& macro_name) 
 std::set<std::string> MacroParamCache::macros_running(const std::string& command) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string wanted = helix::text_io::to_upper(command);
+    const auto matches = [&wanted](const std::string& run) { return run == wanted; };
     std::set<std::string> names;
     for (const auto& [name, info] : cache_) {
         std::unordered_set<std::string> visited{name};
-        if (runs_command(cache_, name, wanted, 0, visited)) {
+        if (runs_command(cache_, name, matches, 0, visited)) {
             names.insert(helix::text_io::to_upper(name));
         }
     }
@@ -508,6 +586,16 @@ CachedMacroInfo MacroParamCache::get(const std::string& macro_name) const {
         return it->second;
     }
     return CachedMacroInfo{MacroParamKnowledge::UNKNOWN, {}};
+}
+
+std::vector<MacroParam> MacroParamCache::call_params(const std::string& macro_name) const {
+    std::string lower = macro_name;
+    to_lower_inplace(lower);
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<MacroParam> params;
+    std::unordered_set<std::string> visited;
+    add_call_params(cache_, lower, true, 0, visited, params);
+    return params;
 }
 
 bool MacroParamCache::has_macro(const std::string& macro_name) const {
