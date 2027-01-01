@@ -5,6 +5,7 @@
 
 #include "ui_callback_helpers.h"
 #include "ui_effects.h"
+#include "ui_emergency_stop.h"
 #include "ui_modal.h"
 #include "ui_nav.h"
 #include "ui_next_tick.h"
@@ -257,7 +258,7 @@ lv_obj_t* TouchCalibrationOverlay::create(lv_obj_t* parent) {
     // is deferred to show() so z-order lands above the pushed overlay panel.
     crosshair_ = helix::ui::find_required(overlay_root_, "crosshair", get_name());
 
-    spdlog::info("[{}] Overlay created successfully", get_name());
+    spdlog::debug("[{}] Overlay created successfully", get_name());
     return overlay_root_;
 }
 
@@ -319,6 +320,7 @@ void TouchCalibrationOverlay::hide() {
 void TouchCalibrationOverlay::on_activate() {
     // Call base class first
     OverlayBase::on_activate();
+    EmergencyStopOverlay::instance().set_navbar_covered(true);
 
     spdlog::debug("[{}] on_activate()", get_name());
 
@@ -380,6 +382,11 @@ void TouchCalibrationOverlay::on_activate() {
             },
             kIdleCloseMs, this));
     }
+}
+
+void TouchCalibrationOverlay::on_view_hidden() {
+    OverlayBase::on_view_hidden();
+    EmergencyStopOverlay::instance().set_navbar_covered(false);
 }
 
 void TouchCalibrationOverlay::on_deactivating(DeactivateReason reason) {

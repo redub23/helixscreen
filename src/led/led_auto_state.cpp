@@ -39,7 +39,7 @@ void LedAutoState::init(PrinterState& printer_state) {
     }
 
     initialized_ = true;
-    spdlog::info("[LedAutoState] Initialized (enabled={})", enabled_);
+    spdlog::debug("[LedAutoState] Initialized (enabled={})", enabled_);
 }
 
 void LedAutoState::deinit() {
@@ -125,7 +125,12 @@ std::string LedAutoState::compute_state_key() const {
     auto* klippy_subj = printer_state_->network_state().get_klippy_state_subject();
     if (klippy_subj) {
         auto klippy = static_cast<KlippyState>(lv_subject_get_int(klippy_subj));
-        if (klippy == KlippyState::ERROR) {
+        // SHUTDOWN is also the subject's placeholder before the first report, and
+        // where Klipper passes through during a restart the app asked for.
+        const bool shut_down = klippy == KlippyState::SHUTDOWN &&
+                               printer_state_->network_state().klippy_state_reported() &&
+                               !(expected_restart_probe_ && expected_restart_probe_());
+        if (klippy == KlippyState::ERROR || shut_down) {
             return "error";
         }
     }

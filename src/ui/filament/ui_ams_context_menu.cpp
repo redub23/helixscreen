@@ -14,6 +14,7 @@
 #include "ui_error_reporting.h"
 #include "ui_overlay_qr_scanner.h"
 #include "ui_panel_calibration_pa.h"
+#include "ui_panel_spoolman.h"
 #include "ui_plugin_menu_rows.h"
 
 #include "ams_backend.h"
@@ -23,6 +24,7 @@
 #include "ams_lane_move.h"
 #include "ams_lane_nouns.h"
 #include "ams_lane_recovery.h"
+#include "ams_rfid_scan.h"
 #include "ams_state.h"
 #include "ams_types.h"
 #include "app_globals.h"
@@ -93,6 +95,7 @@ HELIX_PSRAM_BSS char AmsContextMenu::slot_bypass_text_buf_[64];
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_gate_check_subject_;
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_load_measured_subject_;
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_eject_shown_subject_;
+HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_scan_rfid_subject_;
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_clear_shown_subject_;
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_spoolman_shown_subject_;
 HELIX_PSRAM_BSS helix::Subject AmsContextMenu::slot_scan_qr_shown_subject_;
@@ -143,6 +146,7 @@ void AmsContextMenu::init_subjects() {
         UI_MANAGED_SUBJECT_INT(slot_load_measured_subject_, 0, "ams_slot_load_measured",
                                s_subjects);
         UI_MANAGED_SUBJECT_INT(slot_eject_shown_subject_, 0, "ams_slot_eject_shown", s_subjects);
+        UI_MANAGED_SUBJECT_INT(slot_scan_rfid_subject_, 0, "ams_slot_scan_rfid", s_subjects);
         UI_MANAGED_SUBJECT_INT(slot_clear_shown_subject_, 0, "ams_slot_clear_shown", s_subjects);
         UI_MANAGED_SUBJECT_INT(slot_spoolman_shown_subject_, 0, "ams_slot_spoolman_shown",
                                s_subjects);
@@ -154,7 +158,7 @@ void AmsContextMenu::init_subjects() {
 void AmsContextMenu::publish_spoolman_rows() {
     auto* spoolman_subj = lv_xml_get_subject(nullptr, "printer_has_spoolman");
     const bool has_spoolman = spoolman_subj && lv_subject_get_int(spoolman_subj) == 1;
-    // Select Spool lists the spools of whichever source the printer has: Spoolman, or the
+    // Choose Spool lists the spools of whichever source the printer has: Spoolman, or the
     // local registry.
     auto* source_subj = lv_xml_get_subject(nullptr, "spool_source_available");
     const bool has_source = source_subj && lv_subject_get_int(source_subj) == 1;
@@ -288,6 +292,7 @@ void AmsContextMenu::on_created(lv_obj_t* menu_obj) {
     lv_subject_set_int(&slot_gate_check_subject_, 0);
     lv_subject_set_int(&slot_load_measured_subject_, 0);
     lv_subject_set_int(&slot_eject_shown_subject_, 0);
+    lv_subject_set_int(&slot_scan_rfid_subject_, 0);
     lv_subject_set_int(&slot_clear_shown_subject_, 0);
     publish_spoolman_rows();
 
@@ -512,6 +517,14 @@ void AmsContextMenu::on_created(lv_obj_t* menu_obj) {
         lv_subject_set_int(&slot_load_measured_subject_, blocked ? 1 : 2);
     }
 
+    // A lane with a tag reader reads its spool again on request. The reader says
+    // when it cannot (a read that moves the spool, on a lane loaded to its head).
+    if (const auto* rfid = backend_ ? backend_->as<helix::IRfidScan>() : nullptr) {
+        if (const auto ready = rfid->rfid_scan_ready(slot_index)) {
+            lv_subject_set_int(&slot_scan_rfid_subject_, *ready && !system_busy ? 2 : 1);
+        }
+    }
+
     // Preload moves filament only between spool and gate, but the firmware
     // refuses it mid-print and while any filament is loaded, and reports that
     // refusal only to its console.
@@ -701,6 +714,11 @@ void AmsContextMenu::handle_gate_check() {
 void AmsContextMenu::handle_load_measured() {
     spdlog::info("[AmsContextMenu] Load and measure requested for slot {}", get_item_index());
     dispatch_ams_action(MenuAction::LOAD_MEASURED);
+}
+
+void AmsContextMenu::handle_scan_rfid() {
+    spdlog::info("[AmsContextMenu] RFID scan requested for slot {}", get_item_index());
+    dispatch_ams_action(MenuAction::SCAN_RFID);
 }
 
 void AmsContextMenu::handle_clear_fault() {
@@ -923,6 +941,7 @@ void AmsContextMenu::register_callbacks() {
         {"ams_context_gate_check_cb", on_gate_check_cb},
         {"ams_context_load_measured_cb", on_load_measured_cb},
         {"ams_context_eject_cb", on_eject_cb},
+        {"ams_context_scan_rfid_cb", on_scan_rfid_cb},
         {"ams_context_preload_cb", on_preload_cb},
         {"ams_context_feed_filament_cb", on_feed_filament_cb},
         {"ams_context_mount_cb", on_mount_cb},
@@ -983,6 +1002,13 @@ void AmsContextMenu::on_gate_check_cb(lv_event_t* /*e*/) {
 void AmsContextMenu::on_load_measured_cb(lv_event_t* /*e*/) {
     if (auto* self = get_active_instance()) {
         self->handle_load_measured();
+    }
+}
+
+void AmsContextMenu::on_scan_rfid_cb(lv_event_t* /*e*/) {
+    auto* self = get_active_instance();
+    if (self) {
+        self->handle_scan_rfid();
     }
 }
 
@@ -1097,8 +1123,7 @@ std::string AmsContextMenu::menu_lane_label(int slot_index) const {
     return lane_label_for(backend_, slot_index);
 }
 
-void open_slot_editor(lv_obj_t* parent_screen, IMoonrakerAPI* api, int slot_index,
-                      bool open_on_picker) {
+void open_slot_editor(lv_obj_t* parent_screen, IMoonrakerAPI* api, int slot_index) {
     if (!parent_screen) {
         spdlog::warn("[AMS] Cannot show slot editor - no parent screen");
         return;
@@ -1111,8 +1136,18 @@ void open_slot_editor(lv_obj_t* parent_screen, IMoonrakerAPI* api, int slot_inde
     }
 
     get_ams_edit_overlay().show_for_place(parent_screen, lane_place(slot_index), api,
-                                          open_on_picker ? EditorEvent::Entry::List
-                                                         : EditorEvent::Entry::Holder);
+                                          EditorEvent::Entry::Holder);
+}
+
+void choose_slot_spool(lv_obj_t* parent_screen, int slot_index) {
+    if (!parent_screen) {
+        return;
+    }
+    if (!AmsState::instance().get_backend()) {
+        NOTIFY_WARNING(lv_tr("Multi-Filament System not available"));
+        return;
+    }
+    get_global_spoolman_panel().show_for_place(parent_screen, lane_place(slot_index));
 }
 
 namespace {
@@ -1145,7 +1180,7 @@ void dispatch_slot_menu_action(const SlotMenuHost& host, AmsContextMenu::MenuAct
     using MenuAction = AmsContextMenu::MenuAction;
 
     // EJECT / RECOVER_POSITION / CHECK_GATE / PRELOAD / LOAD_MEASURED / CLEAR_SPOOL /
-    // CLEAR_FAULT / MARK_AVAILABLE / FEED_FILAMENT are
+    // CLEAR_FAULT / MARK_AVAILABLE / FEED_FILAMENT / SCAN_RFID are
     // pure backend calls; see ams_dispatch_backend_action().
     if (ams_dispatch_backend_action(
             action, slot, host.path_canvas ? host.path_canvas() : nullptr, [host](int s) {
@@ -1199,7 +1234,7 @@ void dispatch_slot_menu_action(const SlotMenuHost& host, AmsContextMenu::MenuAct
         break;
 
     case MenuAction::SPOOLMAN:
-        open_slot_editor(host.parent_screen, host.api, slot, /*open_on_picker=*/true);
+        choose_slot_spool(host.parent_screen, slot);
         break;
 
     case MenuAction::SCAN_QR:

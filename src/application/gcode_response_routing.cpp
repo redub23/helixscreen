@@ -3,6 +3,7 @@
 
 #include "gcode_response_routing.h"
 
+#include "ui_component_keypad.h"
 #include "ui_toast_manager.h"
 
 #include "action_prompt_manager.h"
@@ -37,6 +38,85 @@ namespace helix {
 GcodeResponseRouting::GcodeResponseRouting() = default;
 GcodeResponseRouting::~GcodeResponseRouting() = default;
 
+namespace {
+
+void send_prompt_gcode(IMoonrakerAPI* api, const std::string& gcode) {
+    spdlog::info("[ActionPrompt] Sending gcode: {}", gcode);
+    // Action-prompt buttons run firmware macros (IFS load/unload, color
+    // changes, tool changes) that routinely exceed the 60s default
+    // request timeout: heat + cut + multi-stage feed/retract/purge can
+    // take minutes. The macro timeout keeps a slow-but-progressing
+    // operation from being reported as failed or stalled.
+    api->execute_gcode(
+        gcode, []() { spdlog::debug("[ActionPrompt] Gcode executed successfully"); },
+        [gcode](const MoonrakerError& err) {
+            spdlog::error("[ActionPrompt] Gcode execution failed: {}", err.message);
+            // The modal already closed on the button press, and this
+            // error_cb marks the call caller-handled so the `!!`
+            // GcodeError toast is suppressed for the same failure.
+            // Without this the user sees nothing at all.
+            // The reply arrives on the WebSocket thread; the toast is main-thread only.
+            ui::run_on_main("ActionPrompt::gcode_failure", [err]() {
+                ui::report_action_prompt_gcode_failure(err.localized_message());
+            });
+        },
+        IMoonrakerAPI::kMacroTimeoutMs);
+}
+
+} // namespace
+
+void GcodeResponseRouting::answer_prompt(IMoonrakerAPI* api, const std::string& gcode) {
+    if (!prompt_number_slot(gcode)) {
+        send_prompt_gcode(api, gcode);
+        return;
+    }
+    m_asking_number = true;
+    // After the tapped prompt has closed: its panel form would take the keypad down with it.
+    m_prompt_lifetime.defer("ActionPrompt::ask_number",
+                            [this, api, gcode] { ask_prompt_number(api, gcode); });
+}
+
+void GcodeResponseRouting::ask_prompt_number(IMoonrakerAPI* api, const std::string& gcode) {
+    std::string title = m_shown_prompt.title;
+    for (const PromptButton& button : m_shown_prompt.buttons) {
+        if (button.gcode == gcode) {
+            title = button.label;
+        }
+    }
+    ui_keypad_config_t config{};
+    config.min_value = 0.0f;
+    config.max_value = 99999.0f;
+    config.allow_decimal = true;
+    config.title_label = title.c_str();
+    config.unit_label = "";
+    config.on_confirm = [this, api, gcode, token = m_prompt_lifetime.token()](float value) {
+        if (!token.expired()) {
+            m_asking_number = false;
+            m_action_prompt_manager->closed_on_screen(PromptCloseKind::ButtonWithGcode);
+            send_prompt_gcode(api, fill_prompt_number(gcode, value));
+        }
+    };
+    config.on_cancel = [this, token = m_prompt_lifetime.token()] {
+        if (!token.expired()) {
+            m_prompt_lifetime.defer("ActionPrompt::back_from_number", [this] {
+                m_asking_number = false;
+                const PromptData again = m_shown_prompt;
+                m_action_prompt_modal->show_prompt(lv_screen_active(), again);
+            });
+        }
+    };
+    ui_keypad_show(&config);
+}
+
+void GcodeResponseRouting::drop_prompt_number() {
+    if (!m_asking_number) {
+        return;
+    }
+    m_asking_number = false;
+    m_prompt_lifetime.invalidate();
+    ui_keypad_hide();
+}
+
 void GcodeResponseRouting::attach(IMoonrakerClient* client, IMoonrakerAPI* api) {
     // Create ActionPromptManager and register global instance for cross-TU access
     m_action_prompt_manager = std::make_unique<ActionPromptManager>();
@@ -45,33 +125,16 @@ void GcodeResponseRouting::attach(IMoonrakerClient* client, IMoonrakerAPI* api) 
     m_action_prompt_modal = std::make_unique<ui::ActionPromptModal>();
 
     if (api) {
-        m_action_prompt_modal->set_gcode_callback([api](const std::string& gcode) {
-            spdlog::info("[ActionPrompt] Sending gcode: {}", gcode);
-            // Action-prompt buttons run firmware macros (IFS load/unload, color
-            // changes, tool changes) that routinely exceed the 60s default
-            // request timeout: heat + cut + multi-stage feed/retract/purge can
-            // take minutes. The macro timeout keeps a slow-but-progressing
-            // operation from being reported as failed or stalled.
-            api->execute_gcode(
-                gcode, []() { spdlog::debug("[ActionPrompt] Gcode executed successfully"); },
-                [gcode](const MoonrakerError& err) {
-                    spdlog::error("[ActionPrompt] Gcode execution failed: {}", err.message);
-                    // The modal already closed on the button press, and this
-                    // error_cb marks the call caller-handled so the `!!`
-                    // GcodeError toast is suppressed for the same failure.
-                    // Without this the user sees nothing at all.
-                    // The reply arrives on the WebSocket thread; the toast is main-thread only.
-                    ui::run_on_main("ActionPrompt::gcode_failure", [err]() {
-                        ui::report_action_prompt_gcode_failure(err.localized_message());
-                    });
-                },
-                IMoonrakerAPI::kMacroTimeoutMs);
-        });
+        m_action_prompt_modal->set_gcode_callback(
+            [this, api](const std::string& gcode) { answer_prompt(api, gcode); });
     }
 
     // The prompt closed on this screen. The manager decides what that means for
     // the prompt and whether Klipper is told, the way Mainsail tells it.
     m_action_prompt_modal->set_dismiss_callback([this, api](PromptCloseKind kind) {
+        if (m_asking_number) {
+            return; // the prompt gave way to its keypad
+        }
         if (!m_action_prompt_manager || !m_action_prompt_manager->closed_on_screen(kind) || !api) {
             return;
         }
@@ -86,6 +149,7 @@ void GcodeResponseRouting::attach(IMoonrakerClient* client, IMoonrakerAPI* api) 
 
     // The manager runs on the main thread, so the prompt follows it in lock-step.
     m_action_prompt_manager->set_on_show([this](const PromptData& data) {
+        drop_prompt_number();
         // The fault dialog on screen already reports what this prompt repeats.
         // Closed here and not on the printer, like a sweep: the firmware still
         // holds it for its other clients. Nothing reads data after the close.
@@ -98,6 +162,7 @@ void GcodeResponseRouting::attach(IMoonrakerClient* client, IMoonrakerAPI* api) 
         spdlog::info("[ActionPrompt] Showing prompt: {}", data.title);
         lv_obj_t* screen = lv_screen_active();
         if (m_action_prompt_modal && screen) {
+            m_shown_prompt = data;
             m_action_prompt_modal->show_prompt(screen, data);
         }
         // A macro waiting on an answer must not wait behind a dark panel.
@@ -106,6 +171,7 @@ void GcodeResponseRouting::attach(IMoonrakerClient* client, IMoonrakerAPI* api) 
 
     m_action_prompt_manager->set_on_close([this]() {
         spdlog::info("[ActionPrompt] Closing prompt");
+        drop_prompt_number();
         if (m_action_prompt_modal) {
             m_action_prompt_modal->close_prompt();
         }
@@ -237,6 +303,7 @@ void GcodeResponseRouting::detach_handlers(IMoonrakerClient* client) {
     }
     // AmsState outlives the bundle: its mock gcode injection callback would dangle.
     AmsState::instance().set_gcode_response_callback(nullptr);
+    m_prompt_lifetime.invalidate();
     m_action_prompt_modal.reset();
     m_action_prompt_manager.reset();
 }

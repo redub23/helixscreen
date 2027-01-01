@@ -4,7 +4,7 @@ Platform-specific default configurations for known-hardware builds.
 
 ## How Presets Work
 
-For supported platforms (like AD5M and Snapmaker U1), the preset is baked into the release package as `config/settings.json` by the matching `release-<platform>` target in `mk/cross.mk` (see the `cp assets/config/presets/<platform>.json` line). Presets are not auto-discovered — adding a new one requires editing the relevant release target.
+For the `ad5m`, `cc1`, `k2` and `snapmaker-u1` packages, a preset is baked in as `config/settings.json`, named per platform by `REL_PRESET` in `mk/cross.mk`. Other presets are applied by detection.
 
 - **Fresh installs**: Preset is used, abbreviated wizard runs (language + telemetry only)
 - **Upgrades**: Existing `settings.json` is preserved (backup/restore in installer)
@@ -18,7 +18,15 @@ The tarball is only one of the two ways a preset gets applied. The other is dete
 | File | Platform | Notes |
 |------|----------|-------|
 | `ad5m.json` | Flashforge Adventurer 5M / 5M Pro | Touch calibration, hardware mappings, ForgeX macros |
+| `ad5m_pro.json` | Flashforge Adventurer 5M Pro | As `ad5m.json`, plus the Pro's LED. Applied by detection |
+| `ad5m_forgex.json`, `ad5m_pro_forgex.json` | AD5M / 5M Pro on Forge-X | Separate database entries, applied by detection |
+| `ad5m_zmod.json`, `ad5m_pro_zmod.json` | AD5M / 5M Pro on Z-Mod | Firmware variants of `ad5m.json` / `ad5m_pro.json`, picked when Z-Mod's objects are present |
 | `ad5x.json` | Flashforge Adventurer 5X | Same hardware as AD5M, different display settings |
+| `k1.json`, `k1c.json` | Creality K1 series, K1C | Applied by detection |
+| `k2.json` | Creality K2 series | Baked into the `k2` package. Display rotated 270 |
+| `hi.json` | Creality Hi | Applied by detection |
+| `snapmaker_u1.json` | Snapmaker U1 | Baked into the `snapmaker-u1` package |
+| `sovol_sv06_ace.json` | Sovol SV06 ACE | Applied by detection. Turns animations off |
 | `creator5.json` | FlashForge Creator 5 | Applied by detection (no tarball bake). 4-head tool changer, no chamber heater, rotate 90 |
 | `creator5_pro.json` | FlashForge Creator 5 Pro | Applied by detection (no tarball bake). 4-head tool changer, chamber heater, rotate 90 |
 | `creator5_opencreator.json`, `creator5_pro_opencreator.json` | Creator 5 / 5 Pro on OpenCreator | Firmware variants, picked when `creator5_toolchanger` is present. No filament sensors (AFC owns its `extruder<N>_tool_start` switches and raises runout itself), chamber heater fan `heater_fan_throttled chamber_heat_fan`, Park Tool runs `DOCK_EXISTING_TOOL` |
@@ -31,7 +39,7 @@ The tarball is only one of the two ways a preset gets applied. The other is dete
 | `flsun_t1.json` | FLSUN T1 Pro (stock FLSUN OS) | Network-detected. Hardware mappings, Bed Level quick button on FLSUN's `BED_LEVEL_1`, enclosure light as an on/off macro device (`F106 S1` / `F106 S0`) |
 | `artillery-m1-pro.json` | Artillery M1 Pro | Network-detected. Touch calibration, hardware mappings, sound disabled (CPU overload) |
 | `voron-v2-afc.json` | Voron V2 with AFC | Reference config, not auto-baked. Carries no `preset` key and is deliberately unlinked: its 15-sensor BoxTurtle filament block and machine-specific snapshot describe one rig, not the Voron 2.4 model |
-| `qidi_q2.json` | Qidi Q2 + QIDI Box (Happy Hare) | Network-detected (applied by the wizard, not baked); hardware mappings + Happy Hare filament-sensor roles |
+| `qidi_q2.json` | Qidi Q2 | Network-detected (applied by the wizard, not baked). Stock hardware mappings; QIDI Box handled by the QIDI Box backend |
 | `qidi_max4.json` | Qidi Max 4 | Network-detected. Stock hardware mappings from the default/optimized Max 4 config repos; QIDI Box handled by the QIDI Box backend |
 | `qidi_plus5.json` | Qidi Plus 5 | Network-detected. Same board as the Q2 and Max 4, with stock hardware mappings plus display rotation (the panel is 480x800 portrait mounted sideways, so rotate 90). QIDI Box handled by the QIDI Box backend |
 | `anycubic_kobra_2_pro.json` | Anycubic Kobra 2 Pro (Rinkhals) | Network-detected. Conservative: heaters/sensors only — fan/LED/filament-sensor object names unverified (no on-device build yet) |
@@ -69,6 +77,5 @@ What's NOT in presets:
 5. Remove `printer.type` and the `hardware` block
 6. Remove user preferences (`dark_mode`, `language`, etc.)
 7. Remove sensitive data (API keys)
-8. Save as `config/presets/<platform>.json`
-
-9. Wire it up: in `mk/cross.mk`, in the matching `release-<platform>` target, add a `cp assets/config/presets/<platform>.json $(RELEASE_DIR)/helixscreen/config/settings.json` line right after the `cp -r ui_xml config` block. Mirror the pattern used by `release-ad5m`.
+8. Save as `assets/config/presets/<platform>.json`
+9. Name it with a `"preset"` key on a `printer_database.json` entry. To also bake it into a package, add a `REL_PRESET.<platform>` line in `mk/cross.mk`.

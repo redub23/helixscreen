@@ -126,7 +126,7 @@ TEST_CASE("the generated tower reports layers, heats, and never sets K", "[pa_tu
     CHECK(with_prime.find("G1 E-0.8 F2100") != std::string::npos);
     CHECK(with_prime.find("G1 E0.8 F2100") != std::string::npos);
 
-    plain.skip_prime = true;
+    plain.start_purges = true;
     const std::string without = generate_test_gcode(plain);
     CHECK(without.find("G1 E-0.8 F2100") == std::string::npos);
     // Nothing was retracted, so layer 1 has nothing to un-retract.
@@ -386,6 +386,42 @@ TEST_CASE("the tower calls the printer's start macro with the parameters it read
         const auto call = std::find(lines.begin(), lines.end(), "PRINT_START");
         REQUIRE(call != lines.end());
         CHECK((std::count(lines.begin(), call, "G28") == 1) == homes_first);
+        // Speed and flow factors left by an earlier print are gone once the macro has run.
+        CHECK(std::vector<std::string>(lines.end() - 2, lines.end()) ==
+              std::vector<std::string>{"M220 S100", "M221 S100"});
+    }
+    // A purge the start macro always runs stands in for the print's own prime line, unless a
+    // filament change the macro was not told of follows it.
+    for (const auto& [body, purges] : {std::pair{"{% if 1 %}\nM117\n{% endif %}\nPREP", true},
+                                       {"M117 PURGE", false},
+                                       {"{% if 0 %}\nPREP\n{% endif %}", false},
+                                       {"{% if 0 %}M117{% else %}PREP{% endif %}", false}}) {
+        INFO(body);
+        const test::ScopedMacrosRead macros({{"gcode_macro PRINT_START", {{"gcode", body}}},
+                                             {"gcode_macro PREP", {{"gcode", "LINE_PURGE"}}}},
+                                            {});
+        MachineSetup m;
+        helix::ui::add_test_print_commands(m, "");
+        CHECK(open_test_print(m, {}).retracted == !purges);
+        PrintOpening lane;
+        lane.filament_tool = 1;
+        CHECK(open_test_print(m, lane).retracted);
+    }
+    // A macro that only hands its parameters on is told what the one behind it reads.
+    for (const auto& [body, call] :
+         {std::pair{"START_PRINT {rawparams}", "PRINT_START BED_TEMP=95 EXTRUDER_TEMP=260"},
+          {"START_PRINT", "PRINT_START"}}) {
+        const test::ScopedMacrosRead macros(
+            {{"gcode_macro PRINT_START", {{"gcode", body}}},
+             {"gcode_macro START_PRINT",
+              {{"gcode", "M190 S{params.BED_TEMP|default(60)}\n"
+                         "M109 S{params.EXTRUDER_TEMP|default(190)}"}}}},
+            {});
+        MachineSetup m;
+        m.bed_temp = 95;
+        m.nozzle_temp = 260;
+        helix::ui::add_test_print_commands(m, "");
+        CHECK(start_macro_call(m) == call);
     }
     // A printer's own start command replaces the macro's, and only that.
     own.macros = choose_print_commands({"GO N={nozzle_temp} T={tool}", "", ""}, kStart, kEnd,

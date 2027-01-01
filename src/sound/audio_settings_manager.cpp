@@ -12,6 +12,7 @@
 #include "lvgl.h"
 #include "sound_manager.h"
 #include "spdlog/spdlog.h"
+#include "translation_loader.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -163,6 +164,16 @@ void AudioSettingsManager::set_output_device(const std::string& pcm) {
     config->save();
 }
 
+std::string AudioSettingsManager::sound_theme_label(const std::string& name) {
+    return name == "default" ? lv_tr("Default") : helix::prettify_name(name);
+}
+
+void AudioSettingsManager::on_language_changed() {
+    if (subjects_initialized_ && *lv_subject_get_string(&sound_theme_options_subject_)) {
+        refresh_sound_lists();
+    }
+}
+
 void AudioSettingsManager::refresh_sound_lists() {
     if (!subjects_initialized_) {
         return;
@@ -172,7 +183,7 @@ void AudioSettingsManager::refresh_sound_lists() {
     std::string options;
     int selected = 0;
     for (size_t i = 0; i < themes.size(); ++i) {
-        options += (i ? "\n" : "") + helix::prettify_name(themes[i]);
+        options += (i ? "\n" : "") + sound_theme_label(themes[i]);
         if (themes[i] == current_theme) {
             selected = static_cast<int>(i);
         }
@@ -215,8 +226,8 @@ void AudioSettingsManager::refresh_backend_subjects() {
 #else
     const int music = 0; // the tracker is the only music player, and it is not built
 #endif
-    spdlog::info("[AudioSettingsManager] audio_device_available={} music_available={}", device,
-                 music);
+    spdlog::debug("[AudioSettingsManager] audio_device_available={} music_available={}", device,
+                  music);
     lv_subject_set_int(&audio_device_available_subject_, device);
     lv_subject_set_int(&music_available_subject_, music);
 }

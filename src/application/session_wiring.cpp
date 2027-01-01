@@ -44,6 +44,9 @@
 #include "system/crash_handler.h"
 #include "ui/ui_widget_helpers.h"
 #if !defined(HELIX_PLATFORM_ESP32)
+#include "ui_max_flow_test_overlay.h"
+#include "ui_wall_speed_test_overlay.h"
+
 #include "skew_ring_runner.h"
 #include "toolpath_printer.h"
 #endif
@@ -124,8 +127,8 @@ void wire_discovery(IMoonrakerAPI& api, IMoonrakerClient& client, DiscoveryHooks
             const size_t fingerprint = compute_hardware_fingerprint(*snapshot);
             const bool hw_changed = shared->changes.note(fingerprint);
             crash_handler::breadcrumb::note("disc", "hw_changed", hw_changed ? 1L : 0L);
-            spdlog::info("[Discovery] pass #{}: hardware shape {} (fingerprint=0x{:x})", n,
-                         hw_changed ? "changed" : "unchanged", fingerprint);
+            spdlog::debug("[Discovery] pass #{}: hardware shape {} (fingerprint=0x{:x})", n,
+                          hw_changed ? "changed" : "unchanged", fingerprint);
 
             // The print lifecycle is not yet updated from this discovery's status
             // (dispatch only queues it), so the status itself decides whether a print is
@@ -170,6 +173,8 @@ void wire_discovery(IMoonrakerAPI& api, IMoonrakerClient& client, DiscoveryHooks
             if (auto* skew_ring = helix::ui::get_skew_ring_runner()) {
                 skew_ring->load(*a);
             }
+            helix::ui::resume_max_flow_test(*a);
+            helix::ui::resume_wall_speed_test(*a);
 #endif
             tour::FirstRunTour::instance().on_printer_ready();
             spdlog::info("[Discovery] applied: {} heaters, {} fans, {} sensors, {} initial-status "

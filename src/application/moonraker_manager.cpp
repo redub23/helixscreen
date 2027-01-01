@@ -164,7 +164,7 @@ bool MoonrakerManager::init(const RuntimeConfig& runtime_config, Config* config)
     create_down_monitor(runtime_config);
 
     m_initialized = true;
-    spdlog::info("[MoonrakerManager] Initialized (not connected yet)");
+    spdlog::debug("[MoonrakerManager] Initialized (not connected yet)");
 
     return true;
 }
@@ -1138,12 +1138,15 @@ void MoonrakerManager::init_print_start_collector() {
                          current_progress, current_print_duration, w.arming.is_initial_transition(),
                          collector.is_active());
 
+            // RAW_PRINT_STATE_OK: collector timing, on the printer's own states.
+            collector.note_job_paused(new_state == PrintJobState::PAUSED);
+
             if (should_start_print_collector(w.arming.prev_state(), new_state, current_progress,
                                              w.arming.is_initial_transition(),
                                              current_print_duration)) {
                 if (!collector.is_active()) {
                     collector.start();
-                    spdlog::info("[MoonrakerManager] PRINT_START collector started");
+                    spdlog::debug("[MoonrakerManager] PRINT_START collector started");
                 }
                 // A printer-announced start arms with fallbacks off: they finish
                 // a pre-print the printer is running, and until now it held no job.
@@ -1155,10 +1158,15 @@ void MoonrakerManager::init_print_start_collector() {
                 // signal would be the very state it is waiting to observe.
                 // RAW_PRINT_STATE_OK: Moonraker confirming the print is running
                 // is the collector's authoritative completion signal.
-            } else if (new_state == PrintJobState::PRINTING && collector.is_active()) {
+            } else if (new_state == PrintJobState::PRINTING && collector.is_active() &&
+                       // RAW_PRINT_STATE_OK: a resume is the printer's own edge.
+                       w.arming.prev_state() != PrintJobState::PAUSED) {
                 // Authoritative signal: Moonraker confirms print is running.
                 // This is the hard cutoff — if the collector is still active when
                 // Klipper reports PRINTING, the pre-print phase is definitively over.
+                // A resume is not that report: a PAUSE in the start macro or a
+                // filament fault leaves the start still running, so the
+                // collector's own signals end it.
                 spdlog::info("[MoonrakerManager] Authoritative: print_stats.state=printing, "
                              "completing pre-print phase");
                 collector.complete_from_external_signal("Moonraker state=printing");
@@ -1215,7 +1223,7 @@ void MoonrakerManager::init_print_start_collector() {
             }
             collector.start();
             collector.enable_fallbacks();
-            spdlog::info("[MoonrakerManager] PRINT_START collector started (commit)");
+            spdlog::debug("[MoonrakerManager] PRINT_START collector started (commit)");
         });
 
     m_print_start_phase_observer = observe_for_collector<int>(
@@ -1224,7 +1232,7 @@ void MoonrakerManager::init_print_start_collector() {
             if (static_cast<PrintStartPhase>(value) == PrintStartPhase::COMPLETE &&
                 collector.is_active()) {
                 collector.stop();
-                spdlog::info("[MoonrakerManager] PRINT_START collector stopped (phase=COMPLETE)");
+                spdlog::debug("[MoonrakerManager] PRINT_START collector stopped (phase=COMPLETE)");
             }
         });
 

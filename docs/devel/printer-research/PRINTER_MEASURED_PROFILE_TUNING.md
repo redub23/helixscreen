@@ -34,7 +34,7 @@ This assumes all the shaking is ripple locked to motor speed; the recordings are
 
 Labeled octagon, 25 mm faces, 100/140/170/200 mm/s at 3,000 and 8,000 mm/s^2, equal layer time. Measured from
 photos of two 45-degree faces (D, F): face flattened, brightness averaged down each band, and only patterns
-that repeat through the band's height counted. No straight face has been measured yet.
+that repeat through the band's height counted. Straight faces are below.
 
 Stripe strength at 1.41 mm spacing, percent of brightness (3,000 / 8,000 mm/s^2):
 
@@ -47,9 +47,9 @@ Stripe strength at 1.41 mm spacing, percent of brightness (3,000 / 8,000 mm/s^2)
   Values near 1 are about the noise level, and light angle affects contrast, so compare within a face only.
 - The strongest spacing at 100 and 140 is about 1.4-1.5 mm at either speed, so it is fixed to the belt path, not to
   time. GT2 teeth are 2 mm apart, and a 45-degree wall moves one belt 1.41 times the wall length: 2 / 1.41 = 1.41 mm.
-  **Belt teeth meshing on pulleys or idlers is the likely source**, not yet proven.
-- Test of that: a straight wall should show 2.0 mm spacing.
-- If it holds, driver tuning cannot remove these lines, and the Vertical Artifact Check does not look for them: it
+  **Belt teeth meshing on pulleys or idlers are the source.**
+- Test of that: a straight wall should show 2.0 mm spacing. It does (next section).
+- Driver tuning cannot remove these lines, and the Vertical Artifact Check does not look for them: it
   follows 1x, 2x and 4x of the 0.8 mm electrical cycle only.
 - Acceleration: 8,000 was weaker in all four pairs on F, in two of four on D. Not settled.
 - The lines next to the corners were not separable from edge shading in these photos. By eye they vary from
@@ -60,6 +60,27 @@ Stripe strength at 1.41 mm spacing, percent of brightness (3,000 / 8,000 mm/s^2)
   lines should peak where that meets the frame resonance the input shaper already measured. For this V0
   (66-80 Hz): 133-160 mm/s straight, 94-113 at 45 degrees. The 45-degree result fits. The first print, where straight
   walls seemed to improve from 140 up, may not. If the rule holds, shaper results alone could suggest a wall speed.
+
+### Straight faces measured: two stripe sources
+
+Faces C, G and A, same method, scale about 2% high (both spacings read 2% over).
+Percent of brightness at 3,000 / 8,000 mm/s^2, near 2.0 mm (belt teeth) and near 0.8 mm (motor electrical cycle):
+
+| Face | Spacing | 100 | 140 | 170 | 200 |
+|---|---|---|---|---|---|
+| C | 2.0 | 0.4 / 0.6 | 0.6 / 0.9 | 1.8 / 1.9 | 0.4 / 0.4 |
+| G | 2.0 | 1.0 / 0.3 | 3.3 / 2.0 | 3.0 / 2.8 | 1.7 / 0.9 |
+| A | 2.0 | 1.6 / 1.1 | 1.4 / 1.7 | 0.0 / 0.0 | 0.1 / 0.8 |
+| C | 0.8 | 0.4 / 0.3 | 1.0 / 1.6 | 2.5 / 1.9 | 0.3 / 0.2 |
+| G | 0.8 | 0.3 / 0.6 | 2.3 / 2.3 | 3.8 / 4.2 | 1.5 / 1.0 |
+| A | 0.8 | 2.1 / 1.6 | 0.3 / 0.0 | 2.3 / 3.0 | 1.3 / 0.8 |
+
+- 2.0 mm on straight walls was predicted before the photos (1.41 on 45-degree walls): belt teeth confirmed as a source.
+- The 0.8 mm lines are motor ripple. They peak at 170 on all three faces, where the Vertical Artifact Check warns (166-179).
+  So that check is right for straight walls, and driver tuning may help these lines, not the 2.0 mm ones.
+- Straight walls are worst at 140-170, 45-degree walls at 100. 200 is good on both. One part, one printer, photos only.
+- The rules script's 156 mm/s outer wall lands in the worst range. Prefer 200 where flow allows (0.2 x 0.4 mm: 14.3 mm^3/s;
+  0.28 x 0.45 mm needs 21.8, over the V0's limit; 0.28 x 0.4 needs 19.0).
 
 ## The idea
 
@@ -171,7 +192,7 @@ a photo; not weighed.
 |---|---|---|---|---|---|---|---|---|
 | Result | clean | clean | clean | clean | 3 gaps | about 10 gaps, wavy lines | many gaps | gaps throughout |
 
-- Highest clean value 18, first failure 22; 20 was not tested. Skips were audible around the 26 patch.
+- Highest clean value 18, first failure 22; the fine run below fills in 18 to 21. Skips were audible around the 26 patch.
 - The nozzle stayed within 1.5 C of its target and the heater peaked at 88%, so heater power was not the limit.
 - The first lines of each failing patch are good: plastic melted during the 10 s pause hides the limit briefly. A test
   patch must be long enough to use it up.
@@ -179,6 +200,53 @@ a photo; not weighed.
 - Orca's `filament_max_volumetric_speed` includes the filament flow ratio (checked in sliced G-code), so a result from
   this test can be entered as it is.
 - Flat patches need no scale to find a gross failure, and cannot be hit by the toolhead as tall blobs can.
+
+### Flow ceiling, labeled fine run (V0, black ASA, 0.4 mm nozzle)
+
+Same line size, 1 to 2 mm^3/s steps, two temperatures, patches 28 lines of 40 mm with a printed label. Judged from one photo.
+
+| 260 C | 18 | 19 | 20 | 21 | | 270 C | 20 | 22 | 24 | 26 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Result | no gaps | no gaps | no gaps | no gaps | | one short dent | no gaps | 5 gaps | about 14 gaps, wavy lines |
+
+- With the first run (3 gaps at 22), the first failure is between 21 and 22 at 260 C, and between 22 and 24 at 270 C.
+  So 10 C more buys about 1 to 2 mm^3/s.
+- The gaps are all about the same length with a clean start and end, which fits the extruder skipping back.
+- Tiny nicks appear in most patches, 18 included, so a nick alone does not mark the limit. A gap showing the plate does.
+- 10% under the highest clean value gives 19 at 260 C and 20 at 270 C, close to the 18 already in the profile. On this
+  printer more flow is not where the time is; thicker layers are. Strength at these flows is untested.
+- Labels printed on top of a tab failed on 2 of 8 patches (18 at 260 C, 26 at 270 C). Print the digits straight on the
+  plate, larger and two layers high.
+
+### Orca's own flow test beside ours (same V0, spool, 260 C, 12-29)
+
+- Orca 2.5.5's model, one wall 0.7 x 0.32 mm, 17 mm^3/s plus 0.5 per mm of height, scaled to the bed as Orca does.
+  Preston canceled it at 12.4 mm (23.2). Skips were heard by 9.8 mm (22 mm^3/s; commanded flow read from the printer).
+- First visible gap at about 9.4 mm, scaled from a photo: 21.7 mm^3/s. Our patches: 21 clean, 22 with gaps. **They agree.**
+- Each was run once. Ours needs no measuring or math, and each patch carries its flow; Orca's needs a height and a formula,
+  and fills a V0 bed. Ours stays coarser (1 mm^3/s steps).
+- Rules script since: max flow 21 with a 10% margin, outer wall 200, and the outer line stays narrow when a wide one
+  would not let the wall reach its best speed.
+
+### Printed parts: fit and top surface (V0, black ASA, 260 C, 12-29)
+
+Orca's Tolerance Test, one part per row, fit judged by hand with the part's own 6 mm key. `linear_advance` was 0 instead of the
+configured 0.0183 on the first three, left behind by the flow test, so those compare only with each other.
+
+| Profile | 0.05 mm hole | 0.1 | 0.2 | Print time |
+|---|---|---|---|---|
+| Preston's Fast, 0.20 | no | tight | easy | 11:57 |
+| Helix Fast, 0.20 | goes in, except the key's elephant foot | not reported | not reported | 11:45 |
+| Helix Draft, 0.28 | very tight | tight | fine | 8:32 |
+| Draft V2: flow 0.95, top 50 mm/s, advance restored | tight, goes in | not reported | not reported | 8:31 |
+
+- Draft fits about as well as the normal profile and takes 29% less time on this part.
+- Top surface pads, 0.28 mm layers, flow ratio 0.90 / 0.95 / 1.00 / 1.05: at 60 mm/s 0.95 is the most even and 1.05 ripples; at 150 mm/s
+  every pad is uneven and 1.00 already ripples. Read from photos.
+- Every pad has a coarser band about 3 mm wide along its walls at both speeds. Cause unknown.
+- **Pinholes where thin walls meet** are partly the slicer's: Orca plans 82% of the needed plastic at the necks between the holes
+  (73% with Classic walls), 97% where the hole walls meet the back wall, 100% on a plain wall. A K2 Plus with a 0.6 mm nozzle shows
+  them too. On the V0 they closed with `linear_advance` at 0, so pressure advance probably widens them.
 
 ### Speed-first profile (sliced, not printed)
 
@@ -231,11 +299,44 @@ Orca has one flow limit per filament, so a lower limit for walls has to be set t
 - The block uses 11% more filament at 0.42 mm. The table shown to the user needs a filament column.
 - Wall acceleration for the K2 comes from an older Y shaper result (MZV 39.6 Hz, 4,620 mm/s^2). No K2 print has checked it.
 
+### Where the time comes from (V0, ASA, sliced one group at a time, 12-29)
+
+Compare against Orca's **stock** 0.20mm Standard profile and stock ASA limit (12 mm3/s), not against a
+profile someone already tuned. Outer walls at 200 mm/s in Fast and 179 in Draft, flow limit 17.1.
+
+| Part | Stock | Fast | Draft | Owner's tuned profile | Fast from that |
+|---|---|---|---|---|---|
+| Tolerance test, 2.6 g | 13m23 | 10m26 | 7m48 | 10m39 | 10m24 |
+| Real part, 9 g | 34m36 | 27m38 | 23m07 | 26m49 | 26m08 |
+| 80 mm block, 32 g | 1h06m45 | 49m05 | 45m26 | 40m25 | 38m58 |
+
+Saved by each group from stock, added in this order (the order shifts the split, not the total):
+
+| Group | 9 g part | 80 mm block |
+|---|---|---|
+| Inner wall and infill speed, from flow | 0:19 | 4:57 |
+| Acceleration, from the input shaper | 5:19 | 10:51 |
+| Travel | 0:43 | 0:11 |
+| Outer wall speed | 0:37 | 1:41 |
+
+- Acceleration is most of the gain. Outer wall speed is chosen for looks.
+- Printed, 9 g part, same spool: stock 35m15 (34m36 estimated), Fast 28m27 (27m38 estimated). Saved
+  6m48, 19%, against 6m58 estimated. Both used 3829 mm of filament.
+- Judged side by side by the owner (12-30): walls identical by eye, surface finish basically the
+  same, so 8000 mm/s2 and 200 mm/s on outer walls pass on this part. Both lifted at the thinnest
+  corner. One part, one material, one printer.
+- Enlarged photos show small differences on the Fast part: more wisps in the narrow slit, and a wider
+  rough band where the top lines turn at the edge. Top surface settings were the same in both files, so
+  the band would come from the faster solid layers below, or from the light. Not settled. No ripple
+  after corners is visible, but the photos are not sharp enough on the walls to rule it out.
+- A sliced file leaves its last `SET_VELOCITY_LIMIT` behind: `max_accel` read 3000 after this print,
+  8000 before. Anything that reads the live limit as the printer's own is wrong after a print.
+- Klipper also keeps M220 and M221 from print to print. A labeled test resets both.
+
 ## 5. What Orca allows (2.5.5)
 
 - `orca.host.preset.process.begin_update()`, `.set(key, value)`, `.commit()` edit the active preset in
   the window and leave it unsaved. Filament and printer presets have the same calls.
-  `docs/devel/PRESSURE_ADVANCE_TUNING.md` § OrcaSlicer still says preset access is read-only.
 - **A plugin can add new profiles** (run in 2.5.5). It writes preset files to
   `<data dir>/user/<folder>/_local/<bundle id>/process/` and calls `orca.host.preset.bundles.reload_local(bundle_id)`.
   They appear under "Bundle presets > HelixScreen", survive a restart with the plugin off, and a second run updates them.
@@ -252,7 +353,13 @@ Orca has one flow limit per filament, so a lower limit for walls has to be set t
 - Return `skipped()` for an expected problem. `failure()` unloads the plugin until it is reactivated.
 - The network permission covers a host on all ports. The printer preset's `print_host` is readable
   (seen in source, not run). The host must be known when the plugin loads, or be granted at run time.
-- **Unknown:** whether a plugin can start a slice and read the time estimate.
+- **A plugin can slice in the background** (run, Linux AppImage, 12-29): `subprocess.Popen` of
+  `$APPIMAGE` with fixed arguments, 1.4 s for a 9 g part, the same estimate as by hand. Orca asks once
+  per exact command line, so file paths stay fixed. Passing `DEVNULL` raises a second question, for
+  `/dev/null`. Started from a window's message handler it is **not** asked about: start it from the
+  plugin's worker thread. Windows and macOS not tried.
+- Plugin windows get Orca's live colors: `--orca-bg`, `-fg`, `-muted`, `-border`, `-accent`,
+  `-accent-fg`, `-font` and `data-orca-theme` on the root element.
 
 Prototype proven on a virtual desktop: choices shown, 104 applied and marked modified, preset file
 unchanged on disk, thin-history wording, and no change when the server is down or sends 900 mm/s.

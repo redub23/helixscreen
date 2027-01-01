@@ -128,6 +128,8 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
      * Cancels any in-progress calibration.
      */
     void on_deactivating(DeactivateReason reason) override;
+    /// Lets the E-Stop know the calibration no longer covers the navbar.
+    void on_view_hidden() override;
     void on_fault_raised() override;
     void on_dialog_opened() override;
 
@@ -173,6 +175,9 @@ class TouchCalibrationOverlay : public OverlayBase, public helix::ui::ITouchCali
     void on_progress() override;
     void on_capture_feedback(helix::Point landed) override;
     void on_verify_feedback(helix::Point p) override;
+    lv_obj_t* exit_button() override {
+        return raised_cancel_.obj;
+    }
 
     /** @brief Handle accept button click - saves calibration */
     void handle_accept_clicked();

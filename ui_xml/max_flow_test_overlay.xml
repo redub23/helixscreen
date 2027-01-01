@@ -1,0 +1,82 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The max flow test: labeled_test_setup, then the pick of the highest clean patch.
+     MaxFlowTestOverlay publishes every flow_test_* subject.
+     flow_test_stage: 0 setup, 1 pick. -->
+<component>
+  <view name="max_flow_test_overlay"
+        extends="lv_obj" width="#overlay_width_transient" height="100%" align="right_mid" style_bg_opa="255"
+        style_bg_color="#card_bg" style_pad_all="0" style_pad_gap="0" style_border_width="0" scrollable="false"
+        flex_flow="column">
+    <header_bar name="overlay_header" title="Max flow"/>
+    <labeled_test_setup name="flow_test_setup"
+                        test="flow_test" about_text="Finds how fast your hotend can melt this filament."
+                        how_text="• Prints labeled patches, each at a higher flow. You tap the best one."
+                        pick_text="Pick a printed patch">
+      <text_small name="flow_test_clicks"
+                  width="100%" long_mode="wrap" style_text_font="#cal_font_detail" style_text_color="#text_muted"
+                  text="• Clicking near the end is normal. You can cancel then and still pick.">
+        <bind_flag_if_eq subject="ui_breakpoint" flag="hidden" ref_value="0"/>
+      </text_small>
+    </labeled_test_setup>
+    <lv_obj name="flow_test_pick"
+            width="100%" flex_grow="1" style_pad_all="0" style_pad_gap="0" style_bg_opa="0" style_border_width="0"
+            flex_flow="column" scrollable="false">
+      <bind_flag_if_not_eq subject="flow_test_stage" flag="hidden" ref_value="1"/>
+      <lv_obj name="flow_test_pick_body"
+              width="100%" height="0" flex_grow="1" style_pad_hor="#cal_page_pad_x" style_pad_ver="#space_xs"
+              style_pad_gap="#space_sm" style_bg_opa="0" style_border_width="0" flex_flow="column" scrollable="false">
+        <text_body name="flow_test_ask"
+                   width="100%" long_mode="wrap" text="Tap the highest number whose lines are still joined"/>
+        <!-- A pick brings its own notes below: a short or narrow screen gives them this space, so the
+             patches keep their numbers in view. -->
+        <flow_test_samples name="flow_test_samples">
+          <bind_flag_if cond="ui_breakpoint eq 0 or (flow_test_picked ge 0 and (ui_breakpoint le 2 or ui_is_portrait eq 1))"
+                        flag="hidden"/>
+        </flow_test_samples>
+        <text_small name="flow_test_look"
+                    width="100%" long_mode="wrap" style_text_font="#cal_font_detail" style_text_color="#text_muted"
+                    text="Ignore the first lines on the left. Unsure? Peel one off: good lines stay joined.">
+          <bind_flag_if cond="ui_breakpoint eq 0 or (flow_test_picked ge 0 and (ui_breakpoint le 2 or ui_is_portrait eq 1))"
+                        flag="hidden"/>
+        </text_small>
+        <lv_obj name="flow_test_plate"
+                width="100%" height="0" flex_grow="1" style_pad_all="0" style_pad_gap="#space_sm" style_bg_opa="0"
+                style_border_width="0" flex_flow="column" scrollable="false">
+          <lv_obj name="flow_test_row_0"
+                  width="100%" height="0" flex_grow="1" style_pad_all="0" style_pad_gap="#space_sm" style_bg_opa="0"
+                  style_border_width="0" flex_flow="row" scrollable="false">
+            <flow_test_patch name="flow_test_patch_0" index="0"/>
+            <flow_test_patch name="flow_test_patch_1" index="1"/>
+            <flow_test_patch name="flow_test_patch_2" index="2"/>
+            <flow_test_patch name="flow_test_patch_3" index="3"/>
+          </lv_obj>
+          <lv_obj name="flow_test_row_1"
+                  width="100%" height="0" flex_grow="1" style_pad_all="0" style_pad_gap="#space_sm" style_bg_opa="0"
+                  style_border_width="0" flex_flow="row" scrollable="false">
+            <bind_flag_if cond="flow_test_count le 4" flag="hidden"/>
+            <flow_test_patch name="flow_test_patch_4" index="4"/>
+            <flow_test_patch name="flow_test_patch_5" index="5"/>
+            <flow_test_patch name="flow_test_patch_6" index="6"/>
+            <flow_test_patch name="flow_test_patch_7" index="7"/>
+          </lv_obj>
+        </lv_obj>
+        <text_small name="flow_test_note"
+                    width="100%" bind_text="flow_test_note" long_mode="wrap" style_text_font="#cal_font_detail">
+          <bind_flag_if cond="ui_breakpoint eq 0 or flow_test_picked lt 0" flag="hidden"/>
+        </text_small>
+        <text_small name="flow_test_covers"
+                    width="100%" bind_text="flow_test_covers" long_mode="wrap" style_text_font="#cal_font_detail">
+          <bind_flag_if_eq subject="flow_test_has_covers" flag="hidden" ref_value="0"/>
+        </text_small>
+      </lv_obj>
+      <wizard_frame_footer name="flow_test_footer"
+                           back_text="Print again" back_callback="on_labeled_test_again" back_name="btn_flow_test_again"
+                           skip_text="Finer steps" skip_callback="on_flow_test_fine" skip_name="btn_flow_test_fine"
+                           skip_hide_subject="flow_test_no_fine" primary_subject="flow_test_save_text"
+                           primary_callback="on_flow_test_save" primary_name="btn_flow_test_save"
+                           primary_disabled_cond="flow_test_picked lt 0" primary_needs_printer="0"/>
+    </lv_obj>
+  </view>
+</component>

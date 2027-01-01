@@ -53,9 +53,12 @@ components/firmware_update_entry_row.xml
 components/firmware_update_image_row.xml
 components/first_layer_samples.xml
 components/first_layer_strip_map.xml
+components/flow_test_patch.xml
+components/flow_test_samples.xml
 components/heater_mpc_switch_steps.xml
 components/home_layout_card.xml
 components/ipp_print_modal.xml
+components/labeled_test_setup.xml
 components/pa_reference.xml
 components/panel_widget_camera.xml
 components/panel_widget_gcode_console.xml
@@ -65,6 +68,7 @@ components/spaghetti_detection_modal.xml
 components/timelapse_macro_card.xml
 components/upgrade_banner.xml
 components/vendor_tile.xml
+components/wall_speed_band.xml
 console_panel.xml
 console_settings_overlay.xml
 crash_report_modal.xml
@@ -91,12 +95,12 @@ screws_tilt_share_overlay.xml
 settings_firmware_update_overlay.xml
 spoolman_context_menu.xml
 spoolman_edit_overlay.xml
-spoolman_panel.xml
 spoolman_settings.xml
-spoolman_spool_row.xml
 telemetry_data_overlay.xml
 telemetry_info_modal.xml
 test_cube_overlay.xml
+max_flow_test_overlay.xml
+wall_speed_test_overlay.xml
 timelapse_install_overlay.xml
 timelapse_player_overlay.xml
 timelapse_settings_overlay.xml

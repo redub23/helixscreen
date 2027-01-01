@@ -63,12 +63,8 @@
   <translation tag="%s uses %s, which has filament but no material set. A calibration this print runs needs it." ko="%s에 사용되는 %s에 필라멘트는 있지만 재질이 설정되지 않았습니다. 이번 출력의 보정 과정에 재질 정보가 필요합니다."/>
   <translation tag="%s: %.0fg of %.0fg needed" ko="%s: 필요량 %.0fg 중 %.0fg"/>
   <translation tag="%u layers" ko="%u 레이어"/>
-  <translation tag="%zu Spool" ko="스풀 %zu개"/>
-  <translation tag="%zu Spools" ko="스풀 %zu개"/>
   <translation tag="%zu events queued" ko="이벤트 %zu개 대기 중"/>
   <translation tag="%zu plugins failed to load" ko="플러그인 %zu개 로드 실패"/>
-  <translation tag="%zu/%zu Spool" ko="스풀 %zu/%zu개"/>
-  <translation tag="%zu/%zu Spools" ko="스풀 %zu/%zu개"/>
   <translation tag="&apos;{}&apos; already exists. Replace the stored mesh?" ko="&apos;{}&apos;이(가) 이미 존재합니다. 저장된 메시를 덮어쓸까요?"/>
   <translation tag="&apos;{}&apos; and &apos;{}&apos; already exist. Replace the stored meshes?" ko="&apos;{}&apos; 및 &apos;{}&apos;이(가) 이미 존재합니다. 저장된 메시를 덮어쓸까요?"/>
   <translation tag="(Auto: {})" ko="(자동: {})"/>
@@ -82,6 +78,7 @@
   <translation tag="(repeated {} times)" ko="({}회 반복됨)"/>
   <translation tag="(too many folders to list them all)" ko="(폴더가 너무 많아 모두 표시할 수 없음)"/>
   <translation tag="(unnamed)" ko="(이름 없음)"/>
+  <translation tag="* The firmware&apos;s own pick" ko="* 펌웨어가 직접 선택한 값"/>
   <translation tag="+ Add" ko="+ 추가"/>
   <translation tag="+ Add Preset" ko="+ 프리셋 추가"/>
   <translation tag="+ Add Printer" ko="+ 프린터 추가"/>
@@ -92,7 +89,6 @@
   <translation tag=", also {}" ko=", 및 {}"/>
   <translation tag="- Check [resonance_tester] in printer.cfg" ko="- printer.cfg의 [resonance_tester] 확인"/>
   <translation tag="- Ensure ADXL345 is connected" ko="- ADXL345 연결 상태 확인"/>
-  <translation tag="- Try Measure Noise first" ko="- 먼저 노이즈 측정을 실행해 보세요"/>
   <translation tag="-- A" ko="-- A"/>
   <translation tag="-- V" ko="-- V"/>
   <translation tag="-- W" ko="-- W"/>
@@ -202,6 +198,7 @@
   <translation tag="A buzzer or speaker for alerts and sounds. Set what plays in the sound settings." ko="알림 및 효과음용 부저 또는 스피커입니다. 사운드 설정에서 재생할 소리를 지정하세요."/>
   <translation tag="A calibration is waiting to continue. Open it from Calibration." ko="계속 진행 대기 중인 보정이 있습니다. 보정 메뉴에서 여세요."/>
   <translation tag="A camera Moonraker streams. Add the camera widget to the home screen to watch it, and see it during a print." ko="Moonraker가 스트리밍하는 카메라입니다. 홈 화면에 카메라 위젯을 추가해 확인하고 출력 중에도 볼 수 있습니다."/>
+  <translation tag="A careful guess: no limit is known" ko="보수적인 추정값: 알려진 한계 없음"/>
   <translation tag="A clean taper. Save these values." ko="끝부분이 깔끔하게 성형되었습니다. 이 값을 저장하세요."/>
   <translation tag="A cold pull is already running." ko="콜드 풀이 이미 실행 중입니다."/>
   <translation tag="A command is malformed or names a device that does not exist." ko="명령 형식이 잘못되었거나 존재하지 않는 장치를 지정했습니다."/>
@@ -237,12 +234,14 @@
   <translation tag="A large file can take a minute." ko="큰 파일은 1분 정도 걸릴 수 있습니다."/>
   <translation tag="A left, B right" ko="A 왼쪽, B 오른쪽"/>
   <translation tag="A light knock with a knuckle teaches the toolhead&apos;s own ringing, so it is never read as a belt. Skip it if you like." ko="손가락 마디로 가볍게 톡 두드리면 툴헤드 자체의 공진을 학습하여 벨트 진동으로 오인하지 않습니다. 원하면 건너뛸 수 있습니다."/>
+  <translation tag="A limit of the printer changed, and the range with it. Check it, then print again." ko="프린터 한계가 변경되어 범위도 변경되었습니다. 확인한 후 다시 출력하세요."/>
   <translation tag="A load was asked for while the toolhead holds filament the Box has no record of." ko="Box에 기록이 없는 필라멘트가 툴헤드에 들어 있는 상태에서 로드가 요청되었습니다."/>
   <translation tag="A lower, B upper" ko="A 아래쪽, B 위쪽"/>
   <translation tag="A macro already sets a skew of its own. Remove that line, then try again.&#10;&#10;{}" ko="매크로가 이미 자체 틀어짐을 설정하고 있습니다. 해당 줄을 삭제한 후 다시 시도하세요.&#10;&#10;{}"/>
   <translation tag="A macro printed stray template text &apos;{}&apos;: check its Jinja tags" ko="매크로에서 처리되지 않은 템플릿 텍스트 &apos;{}&apos;이(가) 출력되었습니다: Jinja 태그를 확인하세요"/>
   <translation tag="A macro that wipes the nozzle. HelixScreen can run it before a print from the pre-print options." ko="노즐을 닦아내는 매크로입니다. 출력 전 옵션에서 활성화하면 출력 시작 전에 실행할 수 있습니다."/>
   <translation tag="A material preset sets the bed and chamber along with the nozzle; off, it heats only the nozzle. A preheat macro that handles heating sets whatever heaters it sets" ko="재질 프리셋은 노즐과 함께 베드 및 챔버 온도를 설정하며, 끄면 노즐만 가열합니다. 가열을 처리하는 예열 매크로가 있는 경우 해당 매크로에 지정된 히터가 작동합니다"/>
+  <translation tag="A memory limit was reached, so HelixScreen was closed." ko="메모리 한도에 도달하여 HelixScreen이 종료되었습니다."/>
   <translation tag="A motor IO pin couldn&apos;t be restored. Power-cycle the printer to recover" ko="모터 IO 핀을 복원할 수 없습니다. 복구하려면 프린터 전원을 껐다 켜세요"/>
   <translation tag="A motor driver reported a fault such as overheating or a short." ko="모터 드라이버에서 과열이나 단락 등의 오류가 보고되었습니다."/>
   <translation tag="A motor&apos;s parameters couldn&apos;t be written. Power-cycle the printer to retry" ko="모터 파라미터를 기록할 수 없습니다. 다시 시도하려면 프린터 전원을 껐다 켜세요"/>
@@ -438,6 +437,7 @@
   <translation tag="After running the commands, tap Check Again below." ko="명령을 실행한 후 아래의 다시 확인을 탭하세요."/>
   <translation tag="After the cut and retract, the toolhead sensor still sees filament: the cut failed, the tip is stuck in the gears, or the sensor is dirty." ko="절단 및 리트랙션 후에도 툴헤드 센서에 필라멘트가 감지됩니다: 절단에 실패했거나, 끝부분이 기어에 걸렸거나, 센서가 오염되었습니다."/>
   <translation tag="After unload" ko="언로드 후"/>
+  <translation tag="After: {}" ko="후: {}"/>
   <translation tag="Afterwards, Vertical Artifact Check in this menu shows how much it helped." ko="완료 후 이 메뉴의 수직 아티팩트 확인에서 개선 정도를 확인할 수 있습니다."/>
   <translation tag="Air filter" ko="공기 필터"/>
   <translation tag="Alarm" ko="알람"/>
@@ -475,6 +475,7 @@
   <translation tag="Also waiting to be saved: {}. Save and Discard include them." ko="저장 대기 중인 항목: {}. 저장 및 취소 시 함께 처리됩니다."/>
   <translation tag="Always Show Bypass Spool" ko="바이패스 스풀 항상 표시"/>
   <translation tag="Always show Android navigation bar instead of using gestures" ko="제스처 대신 Android 내비게이션 바 항상 표시"/>
+  <translation tag="Always show E-Stop" ko="비상 정지 항상 표시"/>
   <translation tag="Amber: the reading disagrees with where the filament should be." ko="호박색: 측정값이 필라멘트의 예상 위치와 다릅니다."/>
   <translation tag="Ambient Transfer" ko="앰비언트 전송"/>
   <translation tag="AmsIdentify" ko="AmsIdentify"/>
@@ -523,6 +524,8 @@
   <translation tag="App Background" ko="앱 배경"/>
   <translation tag="App startup encountered an error. Some features may be unavailable." ko="앱 시작 중 오류가 발생했습니다. 일부 기능을 사용하지 못할 수 있습니다."/>
   <translation tag="Appearance" ko="화면 스타일"/>
+  <translation tag="Applied for now. Save it, or the next print goes back to the old height." ko="일시적으로 적용됨. 저장하지 않으면 다음 출력에서 이전 높이로 돌아갑니다."/>
+  <translation tag="Applied for now. The next print goes back to the old height." ko="일시적으로 적용됨. 다음 출력에서 이전 높이로 돌아갑니다."/>
   <translation tag="Applied for this session only: {}" ko="현재 세션에만 적용됨: {}"/>
   <translation tag="Applied to {} as linear_advance, the nonlinear model&apos;s high-speed slope. Klipper forgets it on restart: enter {} as linear_advance in the extruder&apos;s config section." ko="{}에 비선형 모델의 고속 기울기인 linear_advance 값으로 적용되었습니다. Klipper 재시작 시 초기화되므로 익스트루더 설정 섹션에 linear_advance = {}을(를) 입력하세요."/>
   <translation tag="Applied to {}. Klipper forgets it on restart: enter {} as Pressure advance in your slicer&apos;s filament profile, or save it to the spool." ko="{}에 적용되었습니다. Klipper 재시작 시 초기화되므로 슬라이서의 필라멘트 프로필에 Pressure Advance 값으로 {}을(를) 입력하거나 스풀에 저장하세요."/>
@@ -544,6 +547,9 @@
   <translation tag="Are you sure you want to cancel this print? All progress will be lost." ko="이 출력을 취소할까요? 모든 진행 상황이 사라집니다."/>
   <translation tag="Are you sure? This will power off or restart the printer." ko="계속할까요? 프린터의 전원이 꺼지거나 재시작됩니다."/>
   <translation tag="Are you sure? This will power off or restart this device." ko="계속할까요? 이 기기의 전원이 꺼지거나 재시작됩니다."/>
+  <translation tag="Around OrcaSlicer&apos;s limit for this material" ko="이 재료의 OrcaSlicer 한계 기준"/>
+  <translation tag="Around your saved limit" ko="저장된 한계 기준"/>
+  <translation tag="Around your toolhead&apos;s limit" ko="툴헤드의 한계 기준"/>
   <translation tag="Arrows" ko="방향키"/>
   <translation tag="Arrows + Home" ko="방향키 + 홈"/>
   <translation tag="As sliced, the bed is {0} for the first layer, then {1}." ko="파일의 베드 온도는 첫 레이어 {0}, 이후 {1}입니다."/>
@@ -556,7 +562,6 @@
   <translation tag="Ask if it&apos;s the same spool" ko="같은 스풀인지 확인"/>
   <translation tag="Asked for" ko="요청량"/>
   <translation tag="Assign" ko="할당"/>
-  <translation tag="Assign Spool" ko="스풀 할당"/>
   <translation tag="Assign a role to enable sensor monitoring" ko="센서 모니터링을 활성화하려면 역할을 할당하세요"/>
   <translation tag="Assign a slot first" ko="먼저 슬롯을 할당하세요"/>
   <translation tag="Assign to next load failed" ko="다음 로드 할당 실패"/>
@@ -701,6 +706,7 @@
   <translation tag="Before the test" ko="테스트 전 안내"/>
   <translation tag="Before unload" ko="언로드 전"/>
   <translation tag="Before you start" ko="시작하기 전에"/>
+  <translation tag="Before: {}" ko="전: {}"/>
   <translation tag="Below target" ko="목표 온도 미달"/>
   <translation tag="Belt A" ko="벨트 A"/>
   <translation tag="Belt A reads far lower. Pluck both belts again at the same spot to confirm before turning anything" ko="벨트 A 측정값이 훨씬 낮습니다. 나사를 돌리기 전에 양쪽 벨트의 같은 위치를 다시 튕겨 확인하세요"/>
@@ -729,7 +735,6 @@
   <translation tag="Big steps until the paper first drags, then 0.01. Never force the nozzle into the bed." ko="종이가 처음 긁힐 때까지 큰 단위로 이동한 후 0.01 단위로 조절하세요. 노즐이 베드에 강하게 닿지 않도록 주의하세요."/>
   <translation tag="Big steps: keep a finger on Back up one step." ko="큰 단위 이동: 한 단계 뒤로 버튼에 손가락을 대기하세요."/>
   <translation tag="Black" ko="검정"/>
-  <translation tag="Blade change and parking" ko="칼날 교체 및 파킹"/>
   <translation tag="Blob" ko="덩어리"/>
   <translation tag="Block top to heatsink top" ko="히터 블록 상단 ~ 히트싱크 상단"/>
   <translation tag="Blocked" ko="차단됨"/>
@@ -774,7 +779,6 @@
   <translation tag="Brother QL (Bluetooth)" ko="Brother QL (Bluetooth)"/>
   <translation tag="Browse and play recorded timelapses" ko="녹화된 타임랩스 탐색 및 재생"/>
   <translation tag="Browse and run your Klipper macros" ko="Klipper 매크로 탐색 및 실행"/>
-  <translation tag="Browse catalog..." ko="카탈로그 찾아보기..."/>
   <translation tag="Browse guides, configuration references, and troubleshooting resources for HelixScreen." ko="HelixScreen 가이드, 설정 레퍼런스 및 문제 해결 자료를 확인하세요."/>
   <translation tag="Brush filament dust out of the extruder gears" ko="브러시로 익스트루더 기어의 필라멘트 가루를 털어내세요"/>
   <translation tag="Brush nozzle" ko="노즐 브러시 청소"/>
@@ -1027,7 +1031,6 @@
   <translation tag="Change LED color based on printer state" ko="프린터 상태에 따라 LED 색상 변경"/>
   <translation tag="Change PIN" ko="PIN 변경"/>
   <translation tag="Change Printer Host" ko="프린터 호스트 변경"/>
-  <translation tag="Change Spool" ko="스풀 교체"/>
   <translation tag="Change Tool" ko="툴 교체"/>
   <translation tag="Change Tool While Paused" ko="일시정지 중 툴 교체"/>
   <translation tag="Change distance" ko="거리 변경"/>
@@ -1044,6 +1047,7 @@
   <translation tag="Changes not saved" ko="변경 사항이 저장되지 않음"/>
   <translation tag="Changes printer.cfg and restarts Klipper first" ko="먼저 printer.cfg를 수정하고 Klipper를 재시작합니다"/>
   <translation tag="Changing filament" ko="필라멘트 교체 중"/>
+  <translation tag="Changing to the chosen nozzle..." ko="선택한 노즐로 교체하는 중..."/>
   <translation tag="Check AFC configuration" ko="AFC 설정을 확인하세요"/>
   <translation tag="Check Again" ko="다시 확인"/>
   <translation tag="Check Klipper console for details" ko="자세한 내용은 Klipper 콘솔을 확인하세요"/>
@@ -1147,13 +1151,14 @@
   <translation tag="Choose Filament" ko="필라멘트 선택"/>
   <translation tag="Choose Layer" ko="레이어 선택"/>
   <translation tag="Choose Model" ko="모델 선택"/>
-  <translation tag="Choose a Spool" ko="스풀 선택"/>
+  <translation tag="Choose Spool" ko="스풀 선택"/>
   <translation tag="Choose a color to save this." ko="저장하려면 색상을 선택하세요."/>
   <translation tag="Choose a discovered printer" ko="검색된 프린터 선택"/>
   <translation tag="Choose a filament to save this." ko="저장하려면 필라멘트를 선택하세요."/>
   <translation tag="Choose a lane" ko="레인 선택"/>
   <translation tag="Choose a material to save this." ko="저장하려면 소재를 선택하세요."/>
   <translation tag="Choose an existing filament, or tap + New to create one." ko="기존 필라멘트를 선택하거나 + 새로 만들기를 눌러 추가하세요."/>
+  <translation tag="Choose both axes or one, then tap Measure resonances." ko="두 축 또는 한 축을 고르고 &apos;공진 측정&apos;을 누릅니다."/>
   <translation tag="Choose display language" ko="표시 언어 선택"/>
   <translation tag="Choose head" ko="헤드 선택"/>
   <translation tag="Choose how frames are captured during printing" ko="출력 중 프레임 캡처 방식 선택"/>
@@ -1212,6 +1217,7 @@
   <translation tag="Clear the bed and the nozzle, then restart the firmware." ko="베드와 노즐을 비운 후 펌웨어를 재시작하세요."/>
   <translation tag="Clear the bed and the nozzle, then try again." ko="베드와 노즐을 비운 후 다시 시도하세요."/>
   <translation tag="Clear the bed first." ko="먼저 베드를 비우세요."/>
+  <translation tag="Clear the bed first. The extruder may click on the last patches." ko="먼저 베드를 비우세요. 마지막 패치에서 익스트루더에서 소리가 날 수 있습니다."/>
   <translation tag="Clear the bed, then clean the plate and the nozzle tip." ko="베드를 비운 다음 플레이트와 노즐 끝을 청소하세요."/>
   <translation tag="Clear the bed, then stay and watch each strip." ko="베드를 비운 다음 곁에서 각 줄을 확인하세요."/>
   <translation tag="Clear the bed: this replaces the readings typed so far." ko="베드를 비우세요. 지금까지 입력한 측정값이 대체됩니다."/>
@@ -1480,8 +1486,11 @@
   <translation tag="Could not save filament" ko="필라멘트를 저장할 수 없습니다"/>
   <translation tag="Could not save the drying state" ko="건조 상태를 저장할 수 없습니다"/>
   <translation tag="Could not save the drying state: nothing was heated" ko="건조 상태를 저장할 수 없음: 가열된 항목이 없습니다"/>
+  <translation tag="Could not save the limit." ko="한계를 저장하지 못했습니다."/>
   <translation tag="Could not save the mesh as &apos;{}&apos;: {}" ko="메시를 &apos;{}&apos;(으)로 저장할 수 없습니다: {}"/>
   <translation tag="Could not save the printer image tags" ko="프린터 이미지 태그를 저장할 수 없습니다"/>
+  <translation tag="Could not save the request. Nothing was deleted." ko="요청을 저장하지 못했습니다. 아무것도 삭제되지 않았습니다."/>
+  <translation tag="Could not save the result." ko="결과를 저장하지 못했습니다."/>
   <translation tag="Could not set the WiFi country" ko="WiFi 국가 코드를 설정할 수 없습니다"/>
   <translation tag="Could not set the material: {}" ko="재질을 설정할 수 없습니다: {}"/>
   <translation tag="Could not skip {}" ko="{}을(를) 건너뛸 수 없습니다"/>
@@ -1599,6 +1608,8 @@
   <translation tag="Degraded" ko="저하됨"/>
   <translation tag="Delete" ko="삭제"/>
   <translation tag="Delete File?" ko="파일을 삭제할까요?"/>
+  <translation tag="Delete My Data" ko="내 데이터 삭제"/>
+  <translation tag="Delete My Data?" ko="내 데이터를 삭제할까요?"/>
   <translation tag="Delete Print Record" ko="출력 기록 삭제"/>
   <translation tag="Delete Profile?" ko="프로필을 삭제할까요?"/>
   <translation tag="Delete Spool?" ko="스풀을 삭제할까요?"/>
@@ -1610,6 +1621,8 @@
   <translation tag="Delete the layer indexes? Previews read each file again until it is analyzed again." ko="레이어 인덱스를 삭제할까요? 다시 분석되기 전까지 미리보기 시 각 파일을 다시 읽습니다."/>
   <translation tag="Delete the rotated logs? The logs in use are kept, and debug bundles still work." ko="순환된 로그를 삭제할까요? 현재 사용 중인 로그는 유지되며 디버그 번들도 정상 작동합니다."/>
   <translation tag="Delete {}?" ko="{}을(를) 삭제할까요?"/>
+  <translation tag="Deletion requested on {}" ko="삭제 요청일: {}"/>
+  <translation tag="Deletion requested, waiting for a connection" ko="삭제 요청됨, 연결 대기 중"/>
   <translation tag="Delta:" ko="편차:"/>
   <translation tag="Density" ko="밀도"/>
   <translation tag="Deny" ko="거부"/>
@@ -1683,6 +1696,7 @@
   <translation tag="Distance moved per jog button tap. The arrow layouts offer every distance as a step." ko="조그 버튼을 한 번 누를 때 이동하는 거리입니다. 화살표 레이아웃에서는 모든 거리를 단계별로 선택할 수 있습니다."/>
   <translation tag="Distance to the mark" ko="표시까지의 거리"/>
   <translation tag="Do not cold pull a coated nozzle. The cold pull runs on the active tool." ko="코팅된 노즐에는 콜드 풀을 실행하지 마세요. 콜드 풀은 현재 활성화된 툴에서 실행됩니다."/>
+  <translation tag="Do not cold pull a coated nozzle. The printer changes to the chosen nozzle first." ko="코팅된 노즐에는 콜드 풀을 실행하지 마세요. 프린터가 먼저 선택한 노즐로 교체합니다."/>
   <translation tag="Do not power off your printer." ko="프린터 전원을 끄지 마세요."/>
   <translation tag="Do not touch the filament until this is done." ko="끝날 때까지 필라멘트를 만지지 마세요."/>
   <translation tag="Do not touch the filament yet." ko="아직 필라멘트를 만지지 마세요."/>
@@ -1935,6 +1949,7 @@
   <translation tag="Everything else was saved. Rename the material as one word using letters, digits, and + - _ . ( ) /" ko="나머지 항목은 저장되었습니다. 공백 없이 영문자, 숫자 및 + - _ . ( ) / 만 사용하여 재질 이름을 한 단어로 변경하세요"/>
   <translation tag="Everything else was saved. Rename the material using letters, digits, spaces, and + - _ . ( ) /" ko="나머지 항목은 저장되었습니다. 영문자, 숫자, 공백 및 + - _ . ( ) / 만 사용하여 재질 이름을 변경하세요"/>
   <translation tag="Everything&apos;s ready" ko="모든 준비 완료"/>
+  <translation tag="Excellent" ko="우수"/>
   <translation tag="Excellent Accuracy" ko="매우 높은 정확도"/>
   <translation tag="Exception: {}" ko="예외: {}"/>
   <translation tag="Exclude" ko="제외"/>
@@ -2118,6 +2133,7 @@
   <translation tag="Failed: {}. Saves {}" ko="실패: {}. {} 절약됨"/>
   <translation tag="Failure Reason" ko="실패 원인"/>
   <translation tag="Faint lines: compensation off. Bright lines: compensation on." ko="흐린 선: 보정 꺼짐. 선명한 선: 보정 켜짐."/>
+  <translation tag="Fair" ko="보통"/>
   <translation tag="Fair match" ko="보통 일치"/>
   <translation tag="Fan" ko="팬"/>
   <translation tag="Fan Calibration" ko="팬 보정"/>
@@ -2172,7 +2188,6 @@
   <translation tag="Filament Humidity" ko="필라멘트 습도"/>
   <translation tag="Filament In The Toolhead" ko="툴헤드 내 필라멘트"/>
   <translation tag="Filament Jam" ko="필라멘트 걸림"/>
-  <translation tag="Filament Management" ko="필라멘트 관리"/>
   <translation tag="Filament Mapping" ko="필라멘트 매핑"/>
   <translation tag="Filament Mapping at print start" ko="출력 시작 시 필라멘트 매핑"/>
   <translation tag="Filament Mapping cannot rewrite this .3mf. Print it without remapping." ko="필라멘트 매핑으로 이 .3mf 파일을 다시 쓸 수 없습니다. 매핑 없이 출력하세요."/>
@@ -2283,6 +2298,8 @@
   <translation tag="Find the print speeds that shake the printer" ko="프린터 진동을 유발하는 출력 속도 찾기"/>
   <translation tag="Finding the cutter" ko="커터 위치 찾는 중"/>
   <translation tag="Finding where the print stopped..." ko="출력이 중단된 위치 찾는 중..."/>
+  <translation tag="Finds how fast your hotend can melt this filament." ko="핫엔드가 이 필라멘트를 얼마나 빨리 녹일 수 있는지 알아봅니다."/>
+  <translation tag="Finds outer wall speeds that print without fine vertical lines." ko="가는 세로 줄 없이 출력되는 외벽 속도를 찾습니다."/>
   <translation tag="Finds the filament cutter&apos;s position" ko="필라멘트 커터의 위치를 찾습니다"/>
   <translation tag="Finds the speeds that leave fine vertical lines" ko="미세한 세로 줄무늬가 생기는 속도를 찾습니다"/>
   <translation tag="Fine" ko="정밀하게"/>
@@ -2290,6 +2307,7 @@
   <translation tag="Fine Outer" ko="정밀하게 (외부)"/>
   <translation tag="Fine-tune" ko="미세 조정"/>
   <translation tag="Fine-tune it" ko="미세 조정하기"/>
+  <translation tag="Finer steps" ko="더 세밀한 단계"/>
   <translation tag="Finish" ko="완료"/>
   <translation tag="Finish or cancel the print before loading, unloading, or changing filament" ko="필라멘트를 로드, 언로드 또는 교체하기 전에 출력을 완료하거나 취소하세요"/>
   <translation tag="Finish or cancel the print first" ko="먼저 출력을 완료하거나 취소하세요"/>
@@ -2339,6 +2357,7 @@
   <translation tag="Flow calibration is on for a filament and nozzle pair that does not allow it." ko="유량 보정이 허용되지 않는 필라멘트 및 노즐 조합에 대해 유량 보정이 켜져 있습니다."/>
   <translation tag="Flow calibration not allowed for {}" ko="{}에는 유량 보정이 허용되지 않습니다"/>
   <translation tag="Flow ratios tuned in your slicer were set on the old value. Check them again." ko="슬라이서에서 조정한 유량 비율은 이전 값 기준입니다. 다시 확인하세요."/>
+  <translation tag="Flow too high" ko="유량이 너무 많음"/>
   <translation tag="Flow type" ko="유량 유형"/>
   <translation tag="Flow: how much of the gear&apos;s feed the extruder takes." ko="유량: 기어가 공급하는 양 중 익스트루더가 가져가는 비율."/>
   <translation tag="FlowGuard" ko="FlowGuard"/>
@@ -2354,6 +2373,7 @@
   <translation tag="For materials that need a warm enclosure, like ABS or ASA" ko="ABS 또는 ASA처럼 따뜻한 챔버 환경이 필요한 재질용"/>
   <translation tag="For {0}, it is {1} for the first layer, then {2}." ko="{0}: 첫 레이어 {1}, 이후 {2}."/>
   <translation tag="For {0}, it is {1}." ko="{0}: {1}."/>
+  <translation tag="For {}" ko="{}용"/>
   <translation tag="For: {}" ko="대상: {}"/>
   <translation tag="Force the MMU fans off or on, or follow Fan Control" ko="MMU 팬을 강제로 끄거나 켜거나, 팬 제어 설정을 따릅니다"/>
   <translation tag="Force/weight sensors" ko="하중/무게 센서"/>
@@ -2600,6 +2620,7 @@
   <translation tag="HelixScreen&apos;s Moonraker plugin is installed, which it uses to run pre-print options. Manage it on the Advanced screen." ko="출력 전 옵션을 실행하는 데 사용되는 HelixScreen의 Moonraker 플러그인이 설치되어 있습니다. 고급 화면에서 관리할 수 있습니다."/>
   <translation tag="HelixScreen&apos;s helper macros are installed in the printer&apos;s config. Install updates on the Advanced screen." ko="HelixScreen의 보조 매크로가 프린터 구성에 설치되어 있습니다. 고급 화면에서 업데이트를 설치하세요."/>
   <translation tag="HelixScreen&apos;s helper macros are installed in the printer&apos;s config. Update or remove them on the Advanced screen." ko="HelixScreen의 보조 매크로가 프린터 구성에 설치되어 있습니다. 고급 화면에서 업데이트하거나 제거할 수 있습니다."/>
+  <translation tag="Help" ko="도움말"/>
   <translation tag="Help &amp; About" ko="도움말 및 정보"/>
   <translation tag="Help Improve HelixScreen" ko="HelixScreen 개선 참여"/>
   <translation tag="Help improve HelixScreen?" ko="HelixScreen 개선에 참여할까요?"/>
@@ -2618,6 +2639,7 @@
   <translation tag="High flags a problem sooner" ko="높을수록 문제를 더 빨리 감지합니다"/>
   <translation tag="High flags objects on the bed sooner" ko="높을수록 베드 위 물체를 더 빨리 감지합니다"/>
   <translation tag="High-temp" ko="고온용"/>
+  <translation tag="Highest" ko="최대"/>
   <translation tag="Hold anywhere to cancel" ko="취소하려면 아무 곳이나 길게 누르세요"/>
   <translation tag="Hold slicer prints that do not fit" ko="크기가 맞지 않는 슬라이서 출력물 보류"/>
   <translation tag="Hold the chamber light on after a pause, error or cancel" ko="일시정지, 오류 또는 취소 후 챔버 조명을 켜 둡니다"/>
@@ -2704,7 +2726,7 @@
   <translation tag="How far filament is pushed back into the box on eject (mm)" ko="배출 시 필라멘트를 박스 안으로 되감는 거리 (mm)"/>
   <translation tag="How fast filament is pushed back on eject" ko="배출 시 필라멘트를 되감는 속도"/>
   <translation tag="How fast the head moves while changing tools" ko="툴 변경 시 헤드 이동 속도"/>
-  <translation tag="How long after the screen sleeps the light goes off" ko="화면 절전 후 조명이 꺼질 때까지의 대기 시간"/>
+  <translation tag="How long after that the light goes off" ko="그 후 조명이 꺼질 때까지의 대기 시간"/>
   <translation tag="How long to hold before a press counts as a long-press, in ms (raise if edit mode or other long-press actions trigger by accident)" ko="길게 누르기로 인식할 유지 시간(ms) (편집 모드나 길게 누르기 동작이 실수로 실행되면 값을 높이세요)"/>
   <translation tag="How many labels to print" ko="인쇄할 라벨 매수"/>
   <translation tag="How much a load pushes through the nozzle" ko="로드 시 노즐을 통해 밀어낼 압출량"/>
@@ -2718,6 +2740,7 @@
   <translation tag="Hub &amp; Cutter" ko="허브 및 커터"/>
   <translation tag="Hub Bowden Length" ko="허브 보우덴 길이"/>
   <translation tag="Hub Cutter" ko="허브 커터"/>
+  <translation tag="Hub cutter, Bowden distances and retraction" ko="허브 커터, 보우덴 길이, 리트랙션"/>
   <translation tag="Hub output" ko="허브 출구"/>
   <translation tag="Hub: clear" ko="허브: 비어 있음"/>
   <translation tag="Hub: filament" ko="허브: 필라멘트 있음"/>
@@ -2766,6 +2789,7 @@
   <translation tag="If they are right, the gear ratio in the config probably belongs to another extruder." ko="거리가 맞다면 설정의 기어비가 다른 익스트루더의 값인 것 같습니다."/>
   <translation tag="Ignore" ko="무시"/>
   <translation tag="Ignore the click that fires when you lift after scrolling" ko="스크롤 후 손을 뗄 때 발생하는 클릭 입력 무시"/>
+  <translation tag="Ignore the first lines on the left. Unsure? Peel one off: good lines stay joined." ko="왼쪽 처음 몇 줄은 무시하세요. 잘 모르겠으면 하나를 떼어 보세요. 좋은 선은 붙어 있습니다."/>
   <translation tag="Ignored: never warns" ko="무시됨: 경고 표시 안 함"/>
   <translation tag="Immediately" ko="즉시"/>
   <translation tag="Import failed: {}" ko="가져오기 실패: {}"/>
@@ -2906,6 +2930,7 @@
   <translation tag="Joining Wi-Fi disconnects the wired network." ko="WiFi에 연결하면 유선 네트워크 연결이 끊어집니다."/>
   <translation tag="Judge the front, the fast side. Note the height where it looks cleanest; light it from the side, the differences are small." ko="고속 구간인 전면을 확인하세요. 측면에서 빛을 비춰 가장 깔끔하게 출력된 높이를 기록하세요(차이가 미세합니다)."/>
   <translation tag="Judge the left side, where the tower switches between slow and fast. Note the height where those changes look cleanest." ko="타워에서 저속과 고속이 전환되는 왼쪽 면을 확인하세요. 전환 구간이 가장 깔끔하게 출력된 높이를 기록하세요."/>
+  <translation tag="Judge the printed part" ko="출력한 부품 평가"/>
   <translation tag="Just now" ko="방금 전"/>
   <translation tag="Just queued" ko="방금 대기열에 추가됨"/>
   <translation tag="Just right" ko="적정"/>
@@ -2934,6 +2959,7 @@
   <translation tag="Keep light on after a failed print" ko="출력 실패 후 조명 켜 두기"/>
   <translation tag="Keep outer walls out of these speeds (Orca: Outer wall speed; PrusaSlicer: External perimeters)." ko="외벽 속도가 이 범위에 들지 않도록 설정하세요 (Orca: 외벽 속도, PrusaSlicer: 외부 외곽선)."/>
   <translation tag="Keep pushing filament while it cools" ko="냉각되는 동안 필라멘트를 계속 밀어 넣으세요"/>
+  <translation tag="Keep the button up when nothing is printing" ko="출력 중이 아니어도 버튼 유지"/>
   <translation tag="Keep the bypass spool visible when bypass is off" ko="바이패스가 꺼져 있을 때도 바이패스 스풀 표시 유지"/>
   <translation tag="Keep the rotation distance sync feedback tunes" ko="동기화 피드백으로 튜닝된 회전 거리(rotation distance) 유지"/>
   <translation tag="Keep waiting" ko="계속 대기"/>
@@ -3025,7 +3051,7 @@
   <translation tag="Lane" ko="레인"/>
   <translation tag="Lane Settings" ko="레인 설정"/>
   <translation tag="Lane name contains invalid characters" ko="레인 이름에 잘못된 문자가 포함되어 있습니다"/>
-  <translation tag="Lane tests and motor resets" ko="레인 테스트 및 모터 초기화"/>
+  <translation tag="Lane tests, blade change, parking and brush cleaning" ko="레인 테스트, 칼날 교체, 파킹, 브러시 청소"/>
   <translation tag="Lane {1}&apos;s motor turns but its motion sensor sees no movement: a tangle on the spool, a kinked PTFE tube, or a slipping drive roller." ko="레인 {1}의 모터는 회전하지만 움직임 센서에서 이동이 감지되지 않습니다. 스풀 엉킴, PTFE 튜브 꺾임 또는 구동 롤러 미끄러짐을 확인하세요."/>
   <translation tag="Lane {1}&apos;s sensor lost the filament while feeding: the spool is empty, the filament broke, or it never went in past the sensor." ko="공급 중 레인 {1}의 센서에서 필라멘트가 감지되지 않게 되었습니다. 스풀이 비었거나, 필라멘트가 끊어졌거나, 센서를 통과하지 못했습니다."/>
   <translation tag="Lane {}" ko="레인 {}"/>
@@ -3048,6 +3074,8 @@
   <translation tag="Last print canceled" ko="마지막 출력 취소됨"/>
   <translation tag="Last print failed" ko="마지막 출력 실패함"/>
   <translation tag="Last result, {}: {}" ko="지난 결과, {}: {}"/>
+  <translation tag="Last result: no clean speed" ko="최근 결과: 깨끗한 속도 없음"/>
+  <translation tag="Last result: {} is clean" ko="최근 결과: {} 깨끗함"/>
   <translation tag="Last run {}" ko="마지막 실행 {}"/>
   <translation tag="Last seen {}" ko="마지막 감지 {}"/>
   <translation tag="Last strip" ko="마지막 스트립"/>
@@ -3101,6 +3129,7 @@
   <translation tag="Length of filament to purge" ko="퍼지할 필라멘트 길이"/>
   <translation tag="Length:" ko="길이:"/>
   <translation tag="Less ramming, or a higher band" ko="래밍 감소 또는 더 높은 온도 구간 사용"/>
+  <translation tag="Less vibration is better. Less smoothing keeps more detail." ko="진동은 적을수록 좋고, 평활화가 적을수록 세부가 남습니다."/>
   <translation tag="Let a browser tap and drag on this screen" ko="브라우저에서 이 화면의 탭 및 드래그 제어 허용"/>
   <translation tag="Let it cool, lower run_current for {1} or improve the cooling over the drivers, then restart the firmware." ko="식힌 후 {1}의 run_current를 낮추거나 드라이버 쿨링을 개선한 다음 펌웨어를 재시작하세요."/>
   <translation tag="Let the printer&apos;s tensioners set the belts" ko="프린터 텐셔너로 벨트 장력 자동 조절"/>
@@ -3134,6 +3163,7 @@
   <translation tag="Linear rails interval" ko="리니어 레일 정비 주기"/>
   <translation tag="Lines from other apps mix with tips" ko="다른 앱의 라인과 팁이 혼합됨"/>
   <translation tag="Lines from other apps replace tips" ko="다른 앱의 라인이 팁을 대체함"/>
+  <translation tag="Lines joined" ko="선이 붙어 있음"/>
   <translation tag="Link Spools from Tags" ko="태그로 스풀 연결"/>
   <translation tag="Link a slot to the Spoolman spool its tag names" ko="태그에 지정된 이름의 Spoolman 스풀에 슬롯 연결"/>
   <translation tag="Link the tag on {} to Spoolman spool #{}? The printer then knows the spool when it reads the tag." ko="{}의 태그를 Spoolman 스풀 #{}에 연결할까요? 그러면 프린터가 태그를 읽을 때 스풀을 인식합니다."/>
@@ -3269,6 +3299,7 @@
   <translation tag="Lower the microsteps or the maximum speed in the printer&apos;s configuration, then restart the firmware." ko="프린터 구성에서 마이크로스텝(microsteps) 또는 최대 속도를 낮춘 후 펌웨어를 재시작하세요."/>
   <translation tag="Lower the nozzle until it just touches the print." ko="노즐이 출력물에 살짝 닿을 때까지 내리세요."/>
   <translation tag="Lower the temperature in the slicer&apos;s filament profile, or raise max_temp only if the hotend is rated for it." ko="슬라이서의 필라멘트 프로필에서 온도를 낮추거나, 핫엔드가 해당 온도를 지원하는 경우에만 max_temp 값을 높이세요."/>
+  <translation tag="Lowest" ko="최소"/>
   <translation tag="Lowest notification level that interrupts with a toast" ko="토스트 팝업으로 알림을 표시할 최소 중요도 수준"/>
   <translation tag="M to toggle" ko="M 키로 전환"/>
   <translation tag="MAC:" ko="MAC:"/>
@@ -3413,6 +3444,7 @@
   <translation tag="Measures each toolhead&apos;s X, Y and Z offset so every head prints in the same place. Takes about 20 minutes." ko="모든 헤드가 동일한 위치에 출력되도록 각 툴헤드의 X, Y, Z 오프셋을 측정합니다. 약 20분 정도 소요됩니다."/>
   <translation tag="Measures the bed at each adjustment screw and says how far to turn it. Run it on the Screws Tilt screen." ko="각 조절 나사 위치에서 베드 높이를 측정하고 나사를 얼마나 돌려야 하는지 안내합니다. 베드 나사 기울기(Screws Tilt) 화면에서 실행하세요."/>
   <translation tag="Measures vibration for input shaping. Run resonance tests on the Input Shaper screen." ko="입력 셰이핑을 위해 진동을 측정합니다. 입력 셰이퍼 화면에서 공진 테스트를 실행하세요."/>
+  <translation tag="Measures your printer&apos;s vibration and picks a shaper to reduce ringing." ko="프린터의 진동을 측정해 링잉을 줄이는 셰이퍼를 고릅니다."/>
   <translation tag="Measuring" ko="측정 중"/>
   <translation tag="Measuring accelerometer noise..." ko="가속도계 노이즈 측정 중..."/>
   <translation tag="Measuring again. Before: {}" ko="다시 측정 중. 이전: {}"/>
@@ -3454,7 +3486,7 @@
   <translation tag="Moonraker has no G-code folder." ko="Moonraker에 G-code 폴더가 없습니다."/>
   <translation tag="Moonraker has stopped on this printer, and HelixScreen has no way to restart it here. Turn the printer off and on again to restart it." ko="이 프린터에서 Moonraker가 중지되었으며 HelixScreen에서 재시작할 방법이 없습니다. 프린터 전원을 껐다가 다시 켜서 재시작하세요."/>
   <translation tag="Moonraker has stopped on this printer, so HelixScreen cannot reach Klipper. Restart it to reconnect." ko="이 프린터에서 Moonraker가 중지되어 HelixScreen이 Klipper에 연결할 수 없습니다. 다시 연결하려면 재시작하세요."/>
-  <translation tag="Moonraker is connected to Spoolman, which tracks your spools and how much filament is left. Browse them on the Filament Management screen." ko="Moonraker가 스풀과 필라멘트 잔량을 추적하는 Spoolman에 연결되어 있습니다. 필라멘트 관리 화면에서 목록을 확인하세요."/>
+  <translation tag="Moonraker is connected to Spoolman, which tracks your spools and how much filament is left. Browse them on the My Spools screen." ko="Moonraker가 스풀과 필라멘트 잔량을 추적하는 Spoolman에 연결되어 있습니다. 내 스풀 화면에서 목록을 확인하세요."/>
   <translation tag="Moonraker is not responding at {}. It runs on this printer, so check that the Klipper and Moonraker services started." ko="{}에서 Moonraker가 응답하지 않습니다. 이 프린터에서 실행되는 서비스이므로 Klipper 및 Moonraker 서비스가 시작되었는지 확인하세요."/>
   <translation tag="Moonraker isn&apos;t running on {}. Restart it on that machine, or turn the printer off and on again." ko="{}에서 Moonraker가 실행 중이 아닙니다. 해당 기기에서 재시작하거나 프린터 전원을 껐다가 다시 켜세요."/>
   <translation tag="Moonraker keeps a queue of prints to run one after another. View it in the job queue." ko="Moonraker는 순차적으로 실행할 출력 대기열을 관리합니다. 작업 대기열에서 확인하세요."/>
@@ -3545,6 +3577,7 @@
   <translation tag="Needed for Web Setup, and for control when required" ko="웹 설정 및 필요 시 원격 제어에 사용됩니다"/>
   <translation tag="Needs a bigger tile" ko="더 큰 타일이 필요합니다"/>
   <translation tag="Needs a newer Moonraker to hold uploads." ko="업로드를 보류하려면 최신 버전의 Moonraker가 필요합니다."/>
+  <translation tag="Needs an accelerometer set up in your printer&apos;s configuration." ko="프린터 설정에 가속도계가 필요합니다."/>
   <translation tag="Needs attention" ko="확인 필요"/>
   <translation tag="Needs file analysis, which isn&apos;t running." ko="파일 분석 기능이 필요하지만 현재 실행 중이 아닙니다."/>
   <translation tag="Needs repair from a web interface" ko="웹 인터페이스에서 복구 필요"/>
@@ -3587,6 +3620,7 @@
   <translation tag="New spool" ko="새 스풀"/>
   <translation tag="Next" ko="다음"/>
   <translation tag="Next Layer" ko="다음 레이어"/>
+  <translation tag="Next Load" ko="다음 로드"/>
   <translation tag="Next Zone" ko="다음 영역"/>
   <translation tag="Next Zone (~{} min)" ko="다음 영역 (약 {}분)"/>
   <translation tag="Next load: #{}" ko="다음 로드: #{}"/>
@@ -3635,6 +3669,7 @@
   <translation tag="No answer: check the IP address and that this device is on the printer&apos;s network." ko="응답 없음: IP 주소와 이 기기가 프린터와 동일한 네트워크에 연결되어 있는지 확인하세요."/>
   <translation tag="No backup" ko="백업 없음"/>
   <translation tag="No buffer data available" ko="사용 가능한 버퍼 데이터 없음"/>
+  <translation tag="No button matches the loaded filament. Pick one." ko="로드된 필라멘트와 일치하는 버튼이 없습니다. 하나를 선택하세요."/>
   <translation tag="No camera — use USB barcode scanner" ko="카메라 없음 — USB 바코드 스캐너를 사용하세요"/>
   <translation tag="No cancel macro was found. Add these lines yourself." ko="취소 매크로를 찾지 못했습니다. 다음 줄을 직접 추가하세요."/>
   <translation tag="No chamber temperature sensor detected" ko="감지된 챔버 온도 센서가 없습니다"/>
@@ -3728,7 +3763,6 @@
   <translation tag="No spools match your search" ko="검색 결과와 일치하는 스풀이 없습니다"/>
   <translation tag="No spools match. Add it as a new spool below." ko="일치하는 스풀이 없습니다. 아래에서 새 스풀로 추가하세요."/>
   <translation tag="No spools placed" ko="배치된 스풀 없음"/>
-  <translation tag="No spools to show. Add it as a new spool below." ko="표시할 스풀이 없습니다. 아래에서 새 스풀로 추가하세요."/>
   <translation tag="No start macro was found. Add these lines yourself." ko="시작 매크로를 찾지 못했습니다. 다음 줄을 직접 추가하세요."/>
   <translation tag="No step finished" ko="완료된 단계 없음"/>
   <translation tag="No tape detected in printer" ko="프린터에서 테이프가 감지되지 않음"/>
@@ -3758,6 +3792,7 @@
   <translation tag="No width sensor detected" ko="감지된 직경(폭) 센서가 없습니다"/>
   <translation tag="None" ko="없음"/>
   <translation tag="None (disable)" ko="없음 (비활성화)"/>
+  <translation tag="None look clean" ko="깨끗한 구간 없음"/>
   <translation tag="None of these" ko="해당 없음"/>
   <translation tag="Nonlinear" ko="비선형"/>
   <translation tag="Nonlinear Pressure Advance" ko="비선형 압력 선행 (Nonlinear Pressure Advance)"/>
@@ -3821,6 +3856,7 @@
   <translation tag="Not undone: the lane changed since that save." ko="실행 취소 불가: 해당 저장 이후 레인 상태가 변경되었습니다."/>
   <translation tag="Not undone: the printer changed since that save." ko="실행 취소 불가: 해당 저장 이후 프린터 상태가 변경되었습니다."/>
   <translation tag="Not undone: {}" ko="실행 취소 불가: {}"/>
+  <translation tag="Not undone: {} changed since that save." ko="실행 취소 불가: 해당 저장 이후 {}이(가) 변경되었습니다."/>
   <translation tag="Not while printing" ko="출력 중에는 불가"/>
   <translation tag="Not while printing: starting or stopping Creality&apos;s services could disturb the print" ko="출력 중에는 변경할 수 없습니다: Creality 서비스를 시작하거나 중지하면 출력에 영향을 줄 수 있습니다"/>
   <translation tag="Not yet available on this display" ko="이 디스플레이에서는 아직 사용할 수 없음"/>
@@ -3857,6 +3893,7 @@
   <translation tag="Notify when print finishes" ko="출력 완료 시 알림"/>
   <translation tag="Now" ko="지금"/>
   <translation tag="Now printing" ko="현재 출력 중"/>
+  <translation tag="Now tap every other band you would accept" ko="이제 받아들일 수 있는 다른 구간을 모두 누르세요"/>
   <translation tag="Noz max" ko="노즐 최대"/>
   <translation tag="Noz min" ko="노즐 최소"/>
   <translation tag="Noz rec" ko="노즐 권장"/>
@@ -3928,7 +3965,6 @@
   <translation tag="Offsets Saved" ko="오프셋 저장됨"/>
   <translation tag="Offsets saved" ko="오프셋 저장됨"/>
   <translation tag="Old logs" ko="오래된 로그"/>
-  <translation tag="Old setting on today&apos;s data: {} residual - now: {}" ko="오늘 데이터 기준 이전 설정 잔차: {} - 현재: {}"/>
   <translation tag="On" ko="켜기"/>
   <translation tag="On a bed-slinger the Y motor is measured only with an accelerometer on the bed." ko="베드 슬링거(Bed-slinger) 방식에서는 베드에 가속도계를 장착해야만 Y축 모터를 측정할 수 있습니다."/>
   <translation tag="On and Off macros must be different" ko="켜기 매크로와 끄기 매크로는 서로 달라야 합니다"/>
@@ -3948,6 +3984,7 @@
   <translation tag="One turn of the gear moves {:.3f} mm, not {:.3f}. With the new value Klipper turns it a little more." ko="기어 한 바퀴에 움직이는 거리는 {:.3f} mm이며 {:.3f}이 아닙니다. 새 값을 쓰면 Klipper가 조금 더 돌립니다."/>
   <translation tag="One-time setup" ko="초기 설정"/>
   <translation tag="Only on {0}: {1} Hz" ko="{0}에서만 감지됨: {1} Hz"/>
+  <translation tag="Only one band is marked" ko="구간이 하나만 선택되었습니다"/>
   <translation tag="Only skipped objects are left to print." ko="제외된 오브젝트만 남아 있습니다."/>
   <translation tag="Only what the steps you picked need, asked once" ko="선택한 단계에 필요한 항목만 한 번에 확인합니다"/>
   <translation tag="Only while this app is connected. Install the HelixPrint plugin to cover every print." ko="이 앱이 연결되어 있을 때만 적용됩니다. 모든 출력에 적용하려면 HelixPrint 플러그인을 설치하세요."/>
@@ -3992,7 +4029,7 @@
   <translation tag="Orrery" ko="태양계 모형 (Orrery)"/>
   <translation tag="Oscillating... cycle %d/%d" ko="진동 측정 중... 주기 %d/%d"/>
   <translation tag="Other" ko="기타"/>
-  <translation tag="Other…" ko="기타…"/>
+  <translation tag="Other {}: which material?" ko="기타 {}: 어떤 소재입니까?"/>
   <translation tag="Outcome" ko="결과"/>
   <translation tag="Outline" ko="윤곽선"/>
   <translation tag="Output Device" ko="출력 장치"/>
@@ -4123,6 +4160,7 @@
   <translation tag="Pick" ko="선택"/>
   <translation tag="Pick Color" ko="색상 선택"/>
   <translation tag="Pick a lane that holds filament." ko="필라멘트가 들어 있는 레인을 선택하세요."/>
+  <translation tag="Pick a printed patch" ko="출력된 패치 선택"/>
   <translation tag="Pick how HelixScreen behaves. You can change any of these later in Settings." ko="HelixScreen의 동작 방식을 선택하세요. 나중에 설정에서 언제든지 변경할 수 있습니다."/>
   <translation tag="Pick lane" ko="레인 선택"/>
   <translation tag="Pick the Lane Here" ko="여기서 레인 선택"/>
@@ -4139,6 +4177,7 @@
   <translation tag="Pick-up step cancelled; nothing was sent" ko="픽업 단계가 취소되어 명령이 전송되지 않았습니다"/>
   <translation tag="Picking up or parking the head failed while checking its dock position." ko="도크 위치를 확인하는 동안 헤드 픽업 또는 파킹에 실패했습니다."/>
   <translation tag="Picking up tool" ko="툴 픽업 중"/>
+  <translation tag="Pieces missing" ko="빠진 부분 있음"/>
   <translation tag="Pill" ko="알약형 (Pill)"/>
   <translation tag="Pin conflict in the configuration" ko="구성에 핀 충돌이 있습니다"/>
   <translation tag="Pin name not valid for this board" ko="이 보드에 유효하지 않은 핀 이름입니다"/>
@@ -4243,8 +4282,8 @@
   <translation tag="Preset ID: {}" ko="프리셋 ID: {}"/>
   <translation tag="Presets" ko="프리셋"/>
   <translation tag="Presets come from the WLED device. Edit them in the WLED app." ko="프리셋은 WLED 장치에서 가져옵니다. WLED 앱에서 편집하세요."/>
-  <translation tag="Press Abort to stop" ko="중지하려면 중단을 누르세요"/>
   <translation tag="Press Scan to search" ko="검색하려면 스캔을 누르세요"/>
+  <translation tag="Press Stop to end the test" ko="테스트를 끝내려면 중지를 누르세요"/>
   <translation tag="Press {}&apos;s lever and pull the filament out." ko="{}의 레버를 누르고 필라멘트를 당겨 빼내세요."/>
   <translation tag="Press {}&apos;s lever on {} and pull the filament out." ko="{1}에 있는 {0}의 레버를 누르고 필라멘트를 당겨 빼내세요."/>
   <translation tag="Pressed" ko="눌림"/>
@@ -4307,6 +4346,7 @@
   <translation tag="Print a test row and pick the first-layer height with the toolhead camera" ko="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" ko="테스트 타워를 출력하여 육안으로 K 값 조정"/>
   <translation tag="Print a test tower instead" ko="대신 테스트 타워 출력"/>
+  <translation tag="Print again" ko="다시 출력"/>
   <translation tag="Print canceled" ko="출력 취소됨"/>
   <translation tag="Print complete" ko="출력 완료"/>
   <translation tag="Print completed" ko="출력 완료됨"/>
@@ -4341,10 +4381,13 @@
   <translation tag="Print the cube" ko="블록 출력"/>
   <translation tag="Print the cube?" ko="블록을 출력할까요?"/>
   <translation tag="Print the first-layer test?" ko="첫 레이어 테스트를 출력할까요?"/>
+  <translation tag="Print the max flow test?" ko="최대 유량 테스트를 출력할까요?"/>
   <translation tag="Print the ring" ko="링 출력"/>
   <translation tag="Print the ring again?" ko="링을 다시 출력할까요?"/>
   <translation tag="Print the ring?" ko="링을 출력할까요?"/>
+  <translation tag="Print the test" ko="테스트 출력"/>
   <translation tag="Print the test tower?" ko="테스트 타워를 출력할까요?"/>
+  <translation tag="Print the wall speed test?" ko="벽 속도 테스트를 출력할까요?"/>
   <translation tag="Print timed out waiting for completion" ko="완료 대기 중 출력 시간이 초과되었습니다"/>
   <translation tag="Printed %d time" ko="%d회 출력됨"/>
   <translation tag="Printed %d times" ko="%d회 출력됨"/>
@@ -4708,6 +4751,7 @@
   <translation tag="Replace the chamber air filter" ko="챔버 공기 필터 교체"/>
   <translation tag="Replace the filter element." ko="필터 엘리먼트를 교체하세요."/>
   <translation tag="Replace this page?" ko="이 페이지를 바꿀까요?"/>
+  <translation tag="Replaces {} for {}." ko="기존 {}({})을 대체합니다."/>
   <translation tag="Replay Welcome Tour" ko="환영 둘러보기 다시 보기"/>
   <translation tag="Replenish ignores color" ko="자동 보충 시 색상 무시"/>
   <translation tag="Replenishing filament..." ko="필라멘트 보충 중..."/>
@@ -4750,6 +4794,7 @@
   <translation tag="Reset tags" ko="태그 초기화"/>
   <translation tag="Reset this counter to 0? Do this after servicing the part." ko="이 카운터를 0으로 초기화할까요? 부품을 정비한 후에 하세요."/>
   <translation tag="Reset to Default" ko="기본값으로 초기화"/>
+  <translation tag="Reset to Tag" ko="태그 값으로 복원"/>
   <translation tag="Reset to defaults" ko="기본값으로 초기화"/>
   <translation tag="Reset to original values" ko="원래 값으로 초기화"/>
   <translation tag="Reset to tag" ko="태그 값으로 초기화"/>
@@ -4864,7 +4909,7 @@
   <translation tag="Right belt" ko="오른쪽 벨트"/>
   <translation tag="Role:" ko="역할:"/>
   <translation tag="Roomy" ko="넓게"/>
-  <translation tag="Rotate" ko="회전"/>
+  <translation tag="Rotate spools" ko="스풀 회전"/>
   <translation tag="Rotating tips for using your printer" ko="프린터 사용 팁 순환 표시"/>
   <translation tag="Rotation" ko="회전"/>
   <translation tag="Rotation and flip for %s" ko="%s의 회전 및 뒤집기"/>
@@ -4975,6 +5020,7 @@
   <translation tag="Save changes to persist them across restarts?" ko="재시작 후에도 유지되도록 변경 사항을 저장할까요?"/>
   <translation tag="Save failed: {}" ko="저장 실패: {}"/>
   <translation tag="Save for {}" ko="{}용으로 저장"/>
+  <translation tag="Save it, or print finer steps up to the next patch." ko="저장하거나 다음 패치까지 더 세밀한 단계로 출력하세요."/>
   <translation tag="Save keeps the values this pass ran. Try again runs the marked changes." ko="저장을 누르면 이번 패스에서 실행된 값을 유지합니다. 다시 시도를 누르면 표시된 변경 사항으로 재실행합니다."/>
   <translation tag="Save offsets?" ko="오프셋을 저장할까요?"/>
   <translation tag="Save or discard your changes before scanning a spool" ko="스풀을 스캔하기 전에 변경 사항을 저장하거나 취소하세요"/>
@@ -4990,12 +5036,13 @@
   <translation tag="Save to Config and Discard both restart Klipper." ko="구성에 저장과 버리기 모두 Klipper를 재시작합니다."/>
   <translation tag="Save to Config keeps Klipper running. Discard restarts it." ko="구성에 저장을 누르면 Klipper가 계속 실행되며, 버리기를 누르면 재시작됩니다."/>
   <translation tag="Save to Config writes it to the extruder section; Klipper keeps it after a restart." ko="구성에 저장을 누르면 extruder 섹션에 기록되어 재시작 후에도 유지됩니다."/>
-  <translation tag="Save to Config writes them to the extruder section and restarts Klipper." ko="구성에 저장을 누르면 extruder 섹션에 값을 기록하고 Klipper를 재시작합니다."/>
   <translation tag="Save to Spool" ko="스풀에 저장"/>
   <translation tag="Save to Spoolman" ko="Spoolman에 저장"/>
   <translation tag="Save to the printer config?" ko="프린터 구성에 저장할까요?"/>
   <translation tag="Save writes the print&apos;s material; off, it saves one offset for every print" ko="켜면 출력한 재질별로 저장하고, 끄면 모든 출력에 공통으로 하나의 오프셋을 저장합니다"/>
-  <translation tag="Save writes these values to the extruder&apos;s config section and restarts Klipper. Keep runs them until the next restart." ko="저장을 누르면 extruder 구성 섹션에 값을 기록하고 Klipper를 재시작합니다. 유지를 누르면 다음 재시작 전까지만 적용됩니다."/>
+  <translation tag="Save writes the shaper to your printer." ko="&apos;저장&apos;을 누르면 셰이퍼가 프린터에 기록됩니다."/>
+  <translation tag="Save writes these values to the extruder&apos;s config section. Keep runs them until the next restart." ko="저장을 누르면 extruder 구성 섹션에 값을 기록합니다. 유지를 누르면 다음 재시작 전까지만 적용됩니다."/>
+  <translation tag="Save {}" ko="{} 저장"/>
   <translation tag="Save {} mm for {}? Other materials keep their own offsets." ko="{1}에 대해 {0} mm를 저장할까요? 다른 재질은 각자의 오프셋을 유지합니다."/>
   <translation tag="Saved" ko="저장됨"/>
   <translation tag="Saved Z-Offset" ko="저장된 Z 오프셋"/>
@@ -5017,10 +5064,13 @@
   <translation tag="Saved {} mm for {}" ko="{1}에 대해 {0} mm 저장됨"/>
   <translation tag="Saved {} mm, {} mm after Save" ko="{} mm 저장됨 (저장 후 {} mm)"/>
   <translation tag="Saved, but Spoolman is offline, so price, location, lot and notes weren&apos;t." ko="저장되었지만 Spoolman이 오프라인 상태이므로 가격, 위치, 로트 번호 및 메모는 저장되지 않았습니다."/>
+  <translation tag="Saved, but your toolhead&apos;s own limit of {} still applies." ko="저장했지만 툴헤드 자체 한계 {}이(가) 계속 적용됩니다."/>
   <translation tag="Saved, but {} could not be cleared and still shows this spool." ko="저장되었지만 {}을(를) 비울 수 없어 이 스풀이 계속 표시됩니다."/>
   <translation tag="Saved. It takes effect at the next Klipper restart." ko="저장되었습니다. 다음 Klipper 재시작 후 적용됩니다."/>
   <translation tag="Saved. The Calibration screen shows the new results." ko="저장되었습니다. 보정 화면에서 새 결과를 확인할 수 있습니다."/>
+  <translation tag="Saved. Try again with other speeds." ko="저장했습니다. 다른 속도로 다시 해 보세요."/>
   <translation tag="Saves a camera photo after layer 2 and when each print ends, shown in print history." ko="2번 레이어 완료 후와 각 출력 종료 시 카메라 사진을 저장하여 출력 기록에 표시합니다."/>
+  <translation tag="Saves for {}." ko="{}용으로 저장합니다."/>
   <translation tag="Saves the print position about once a second so a print can resume after a power cut. On an SD card this adds wear." ko="정전 후 출력을 재개할 수 있도록 약 1초마다 출력 위치를 저장합니다. SD 카드 사용 시 수명이 단축될 수 있습니다."/>
   <translation tag="Saves to Klipper config and restarts Klipper." ko="Klipper 설정에 저장하고 Klipper를 재시작합니다."/>
   <translation tag="Saves to Klipper config and restarts firmware." ko="Klipper 구성에 저장하고 펌웨어를 재시작합니다."/>
@@ -5093,6 +5143,8 @@
   <translation tag="Scroll Buttons" ko="스크롤 버튼"/>
   <translation tag="Scroll Engage Distance" ko="스크롤 인식 거리"/>
   <translation tag="Scroll Guard" ko="스크롤 오작동 방지"/>
+  <translation tag="Search %zu spool..." ko="스풀 %zu개 검색..."/>
+  <translation tag="Search %zu spools..." ko="스풀 %zu개 검색..."/>
   <translation tag="Search brand or product..." ko="브랜드 또는 제품 검색..."/>
   <translation tag="Search filename..." ko="파일 이름 검색..."/>
   <translation tag="Search printers..." ko="프린터 검색..."/>
@@ -5114,7 +5166,7 @@
   <translation tag="Section Detail" ko="섹션 세부 정보"/>
   <translation tag="Section [{2}] needs the setting &apos;{1}&apos;, and the configuration does not have it." ko="[{2}] 섹션에 &apos;{1}&apos; 설정이 필요하지만 구성에 해당 항목이 없습니다."/>
   <translation tag="Security" ko="보안"/>
-  <translation tag="See exactly what data will be sent" ko="전송될 데이터 상세 내용 확인"/>
+  <translation tag="See or delete your telemetry data" ko="원격 분석 데이터 보기 또는 삭제"/>
   <translation tag="See results" ko="결과 보기"/>
   <translation tag="See the log" ko="로그 보기"/>
   <translation tag="See the quick tour of HelixScreen again" ko="HelixScreen 빠른 둘러보기 다시 보기"/>
@@ -5125,7 +5177,6 @@
   <translation tag="Select Sensor" ko="센서 선택"/>
   <translation tag="Select Sensors" ko="센서 선택"/>
   <translation tag="Select Slot" ko="슬롯 선택"/>
-  <translation tag="Select Spool" ko="스풀 선택"/>
   <translation tag="Select a filament slot to load" ko="로드할 필라멘트 슬롯 선택"/>
   <translation tag="Select a valid number" ko="유효한 숫자를 입력하세요"/>
   <translation tag="Select a valid number ({}-{})" ko="유효한 숫자({}~{})를 입력하세요"/>
@@ -5190,7 +5241,6 @@
   <translation tag="Session Start" ko="세션 시작"/>
   <translation tag="Set " ko="설정 "/>
   <translation tag="Set %s to %s" ko="%s을(를) %s(으)로 설정"/>
-  <translation tag="Set Active" ko="활성으로 설정"/>
   <translation tag="Set PIN" ko="PIN 설정"/>
   <translation tag="Set Up WiFi" ko="WiFi 설정"/>
   <translation tag="Set a drying temperature and a duration, then start again." ko="건조 온도와 시간을 설정한 후 다시 시작하세요."/>
@@ -5216,7 +5266,7 @@
   <translation tag="Set up" ko="설정"/>
   <translation tag="Set up your label printer in Settings" ko="설정에서 라벨 프린터를 구성하세요"/>
   <translation tag="Set what is really selected and loaded. Nothing moves." ko="실제로 선택되고 로드된 상태를 수동으로 지정합니다. 모터는 움직이지 않습니다."/>
-  <translation tag="Sets the default for every filament on this extruder, and restarts Klipper." ko="이 익스트루더의 모든 필라멘트에 대한 기본값을 설정하고 Klipper를 다시 시작합니다."/>
+  <translation tag="Sets the default for every filament on this extruder." ko="이 익스트루더의 모든 필라멘트에 대한 기본값을 설정합니다."/>
   <translation tag="Sets the default for every filament on this extruder. A spool&apos;s or lane&apos;s saved value replaces it while that spool is loaded." ko="이 익스트루더의 모든 필라멘트에 대한 기본값을 설정합니다. 스풀이나 레인에 저장된 값은 해당 스풀이 장착된 동안 이 값을 대체합니다."/>
   <translation tag="Sets the printer up for work by hand.&#10;&#10;- The chamber light turns on and stays on.&#10;- Heaters turn off and the motors are released.&#10;- The toolhead stays powered: switch the printer off before unplugging anything.&#10;- Tap Service Mode again to leave." ko="프린터를 손으로 작업할 수 있도록 준비합니다.&#10;&#10;- 챔버 조명이 켜지고 계속 켜져 있습니다.&#10;- 히터가 꺼지고 모터 고정이 해제됩니다.&#10;- 툴헤드에는 전원이 계속 공급됩니다. 무엇이든 분리하기 전에 프린터 전원을 끄세요.&#10;- 종료하려면 서비스 모드를 다시 탭하세요."/>
   <translation tag="Setting the nozzle height" ko="노즐 높이 설정 중"/>
@@ -5349,12 +5399,13 @@
   <translation tag="Smooth PEI" ko="매끄러운 PEI"/>
   <translation tag="Smooth PEI Plate" ko="매끄러운 PEI 플레이트"/>
   <translation tag="Smooth PEI Plate (High Temp)" ko="매끄러운 PEI 플레이트 (고온)"/>
+  <translation tag="Smoothing" ko="평활화"/>
   <translation tag="Snapmaker SnapSwap" ko="Snapmaker SnapSwap"/>
   <translation tag="Snapmaker U1" ko="Snapmaker U1"/>
   <translation tag="Snapshot only" ko="스냅샷만 저장"/>
   <translation tag="Snapshots, 2 per second" ko="스냅샷, 초당 2장"/>
   <translation tag="Snapshots, every %d s" ko="스냅샷, %d초마다"/>
-  <translation tag="Soak" ko="예열 유지 (Soak)"/>
+  <translation tag="Soak" ko="유지"/>
   <translation tag="Soaking hot enough to melt what is left in the nozzle." ko="노즐 내부에 남은 잔여물이 녹을 수 있도록 충분한 온도로 유지하는 중입니다."/>
   <translation tag="Soft" ko="부드러움"/>
   <translation tag="Soft filament is never unloaded" ko="연질 필라멘트는 자동으로 언로드하지 않음"/>
@@ -5427,6 +5478,8 @@
   <translation tag="Spoolman is offline, so brand and material can&apos;t be saved." ko="Spoolman이 오프라인 상태이므로 브랜드와 재질을 저장할 수 없습니다."/>
   <translation tag="Spoolman is offline. Brand and material can change once it&apos;s back." ko="Spoolman이 오프라인 상태입니다. 다시 연결되면 브랜드와 재질을 변경할 수 있습니다."/>
   <translation tag="Spoolman is set up through your printer&apos;s firmware, not on this screen." ko="Spoolman은 이 화면이 아닌 프린터 펌웨어를 통해 설정됩니다."/>
+  <translation tag="Spoolman kept the new brand; a retry reuses it." ko="새 브랜드는 Spoolman에 남아 있으며 다시 시도하면 재사용합니다."/>
+  <translation tag="Spoolman kept the new filament; a retry reuses it." ko="새 필라멘트는 Spoolman에 남아 있으며 다시 시도하면 재사용합니다."/>
   <translation tag="Spoolman needs a brand for this filament." ko="Spoolman에 등록하려면 이 필라멘트의 브랜드가 필요합니다."/>
   <translation tag="Spoolman needs a color for this filament." ko="Spoolman에 등록하려면 이 필라멘트의 색상이 필요합니다."/>
   <translation tag="Spoolman needs a material for this filament." ko="Spoolman에 등록하려면 이 필라멘트의 재질이 필요합니다."/>
@@ -5617,6 +5670,7 @@
   <translation tag="Switching to MPC requires a config change and Klipper restart." ko="MPC로 전환하려면 구성 변경 및 Klipper 재시작이 필요합니다."/>
   <translation tag="Switching to {}" ko="{}(으)로 전환 중"/>
   <translation tag="Switching to {}. The printer heats and purges it, then resumes the print." ko="{}(으)로 전환하는 중입니다. 가열 및 퍼지 후 출력을 재개합니다."/>
+  <translation tag="Switching toolheads took too long, so nothing was loaded" ko="툴헤드 전환이 너무 오래 걸려 아무것도 로드하지 않았습니다"/>
   <translation tag="Sync" ko="동기화"/>
   <translation tag="Sync Feedback" ko="동기화 피드백"/>
   <translation tag="Sync during printing" ko="출력 중 동기화"/>
@@ -5645,6 +5699,7 @@
   <translation tag="TZ V6 2.0" ko="TZ V6 2.0"/>
   <translation tag="Tab" ko="탭"/>
   <translation tag="Tag Parts" ko="파트 태그 지정"/>
+  <translation tag="Tag scan failed" ko="태그 스캔 실패"/>
   <translation tag="Take it off when it is cool. The side with the letter F is the front." ko="식으면 떼어내세요. 글자 F가 있는 쪽이 앞쪽입니다."/>
   <translation tag="Take the PEI sheet off the heated bed, then tap Next. The toolheads probe the bare bed." ko="히팅 베드에서 PEI 시트를 제거한 후 다음을 누르세요. 툴헤드가 베드 표면을 직접 프로빙합니다."/>
   <translation tag="Take the build plate off first" ko="먼저 빌드 플레이트를 베드에서 제거하세요"/>
@@ -5672,6 +5727,7 @@
   <translation tag="Tap the bed&apos;s front-left corner" ko="베드의 좌측 전면 모서리를 누르세요"/>
   <translation tag="Tap the bed&apos;s front-right corner" ko="베드의 우측 전면 모서리를 누르세요"/>
   <translation tag="Tap the crosshair (point %1$d of 3) — touch %2$d of %3$d" ko="십자 표시를 누르세요 (지점 %1$d/3) — 터치 %2$d/%3$d"/>
+  <translation tag="Tap the highest number whose lines are still joined" ko="선이 아직 붙어 있는 패치 중 가장 큰 숫자를 누르세요"/>
   <translation tag="Tap the light" ko="조명을 누르세요"/>
   <translation tag="Tap the nozzle tip" ko="노즐 끝을 누르세요"/>
   <translation tag="Tap the part cooling fan" ko="파트 쿨링 팬을 누르세요"/>
@@ -5712,7 +5768,6 @@
   <translation tag="Temporary adjustment for this print" ko="이번 출력에만 임시로 적용됩니다"/>
   <translation tag="Temporary adjustment for this print, unless saved on Controls panel" ko="제어 패널에서 저장하지 않는 한 이번 출력에만 임시로 적용됩니다"/>
   <translation tag="Temporary for this print; a tool change resets it" ko="이번 출력에만 임시로 적용되며 툴 변경 시 초기화됩니다"/>
-  <translation tag="Temps" ko="온도"/>
   <translation tag="Tension Belts" ko="벨트 장력 조절"/>
   <translation tag="Tensioner: {}" ko="텐셔너: {}"/>
   <translation tag="Tensioning belts..." ko="벨트 장력 조절 중..."/>
@@ -5974,11 +6029,13 @@
   <translation tag="The heater will cycle on and off several times." ko="히터가 여러 차례 켜졌다 꺼지기를 반복합니다."/>
   <translation tag="The height where the left side is cleanest, then where the front is." ko="왼쪽 면이 가장 깔끔한 높이를 먼저 확인한 후 전면이 가장 깔끔한 높이를 확인하세요."/>
   <translation tag="The helper macros are installed and activate after Klipper restarts." ko="보조 매크로가 설치되었으며 Klipper 재시작 후 활성화됩니다."/>
+  <translation tag="The highest patch is clean, so the real limit may be higher. Print again to test above it." ko="가장 높은 패치도 깨끗하므로 실제 한계는 더 높을 수 있습니다. 다시 출력해 그 위를 테스트하세요."/>
   <translation tag="The host computer did not send moves to the controller board in time, usually because it is overloaded: high CPU or swap use, a slow SD card, an unstable power supply, or a webcam stream." ko="호스트 컴퓨터가 제시간에 컨트롤러 보드로 이동 명령을 전송하지 못했습니다. 주로 높은 CPU 또는 스왑 사용량, 느린 SD 카드, 불안정한 전원 공급 또는 웹캠 스트리밍으로 인한 과부하가 원인입니다."/>
   <translation tag="The host heard nothing from this board for several seconds: a loose or failed USB or CAN cable, the board losing power, or a CAN bus without termination." ko="호스트가 몇 초 동안 이 보드로부터 응답을 받지 못했습니다: USB 또는 CAN 케이블 풀림/손상, 보드 전원 차단 또는 CAN 버스 종단 저항 누락을 확인하세요."/>
   <translation tag="The hub is clear. {} can load now." ko="허브가 비었습니다. 이제 {}을(를) 로드할 수 있습니다."/>
   <translation tag="The label didn&apos;t print: {}" ko="라벨이 인쇄되지 않았습니다: {}"/>
   <translation tag="The lane did not reach the toolhead" ko="레인의 필라멘트가 툴헤드에 도달하지 못했습니다"/>
+  <translation tag="The lane did not switch toolheads, so nothing was loaded" ko="레인의 툴헤드가 전환되지 않아 아무것도 로드하지 않았습니다"/>
   <translation tag="The lane forgets this spool. Nothing is unloaded." ko="레인에서 이 스풀 정보를 해제합니다. 언로드는 하지 않습니다."/>
   <translation tag="The lane is empty and ready for a new spool." ko="레인이 비어 있으며 새 스풀을 장착할 수 있습니다."/>
   <translation tag="The lane is loaded. Resume the print?" ko="레인이 로드되었습니다. 출력을 재개할까요?"/>
@@ -6025,6 +6082,7 @@
   <translation tag="The nozzle waited too long; start again." ko="노즐 대기 시간이 초과되었습니다. 다시 시작하세요."/>
   <translation tag="The number on each color is its backup on runout." ko="각 색상의 번호는 소진 시의 백업입니다."/>
   <translation tag="The old filament would not purge" ko="기존 필라멘트가 퍼지되지 않았습니다"/>
+  <translation tag="The other speeds will be saved as ones to avoid. Mark every band you would accept." ko="다른 속도는 피해야 할 속도로 저장됩니다. 받아들일 수 있는 구간을 모두 선택하세요."/>
   <translation tag="The part on the bed is too tall to clear. Remove it, then tap Cleared." ko="베드 위의 출력물이 너무 높아 회피할 수 없습니다. 출력물을 제거한 후 지워짐을 누르세요."/>
   <translation tag="The pass stopped" ko="패스가 중지되었습니다"/>
   <translation tag="The peak of {0} left the zone. Check that only {1}&apos;s tensioner was turned. Not sure which is which? Tap the pencil to identify the belts." ko="{0}의 피크가 측정 영역을 벗어났습니다. {1}의 텐셔너만 조절했는지 확인하세요. 어느 벨트인지 헷갈리면 연필 아이콘을 눌러 벨트를 식별하세요."/>
@@ -6050,6 +6108,7 @@
   <translation tag="The print already moved to another toolhead" ko="출력이 이미 다른 툴헤드로 전환되었습니다"/>
   <translation tag="The print can no longer resume from here" ko="여기에서 더 이상 출력을 재개할 수 없습니다"/>
   <translation tag="The print changed while you were deciding, so nothing was canceled." ko="결정하는 사이 출력이 달라져 아무것도 취소하지 않았습니다."/>
+  <translation tag="The print did not finish, so there is nothing to judge." ko="출력이 끝나지 않아 평가할 것이 없습니다."/>
   <translation tag="The print ended before any layer was printed. Nothing was changed." ko="레이어가 하나도 출력되기 전에 종료되었습니다. 변경된 내용이 없습니다."/>
   <translation tag="The print ended before the first strip. Nothing was changed." ko="첫 번째 스트립이 출력되기 전에 종료되었습니다. 변경된 내용이 없습니다."/>
   <translation tag="The print file is damaged" ko="출력 파일이 손상되었습니다"/>
@@ -6091,6 +6150,7 @@
   <translation tag="The printer did not confirm the change, so it may or may not be saved. Check the setting before saving again." ko="프린터가 변경을 확인하지 않아 저장되었을 수도 있습니다. 다시 저장하기 전에 설정을 확인하세요."/>
   <translation tag="The printer did not confirm the print started ({}). It may still start: check the printer before starting it again." ko="프린터에서 출력 시작이 확인되지 않았습니다 ({}). 아직 시작 중일 수 있으니 다시 실행하기 전에 프린터 상태를 확인하세요."/>
   <translation tag="The printer did not finish the calibration." ko="프린터가 보정을 완료하지 못했습니다."/>
+  <translation tag="The printer did not home every axis. Its console says why." ko="일부 축이 원점 복귀하지 않았습니다. 이유는 콘솔에 표시됩니다."/>
   <translation tag="The printer did not reach its temperature in time." ko="프린터가 제시간에 온도에 도달하지 못했습니다."/>
   <translation tag="The printer did not reply. Check that Klipper is running." ko="프린터가 응답하지 않았습니다. Klipper가 실행 중인지 확인하세요."/>
   <translation tag="The printer did not report its toolhead limits." ko="프린터에서 툴헤드 한계 범위가 보고되지 않았습니다."/>
@@ -6152,6 +6212,7 @@
   <translation tag="The printer moves the toolhead and measures its motors. Clear the bed first." ko="프린터가 툴헤드를 이동하며 모터를 측정합니다. 먼저 베드를 비우세요."/>
   <translation tag="The printer needs homing first" ko="먼저 프린터 원점 복귀가 필요합니다"/>
   <translation tag="The printer no longer has a print to resume." ko="프린터에 재개할 출력 작업이 더 이상 없습니다."/>
+  <translation tag="The printer ran out of memory, so HelixScreen was closed." ko="프린터의 메모리가 부족하여 HelixScreen이 종료되었습니다."/>
   <translation tag="The printer records lane {} in the toolhead, not this one" ko="프린터에는 이 레인이 아닌 레인 {}이(가) 툴헤드에 로드된 것으로 기록되어 있습니다"/>
   <translation tag="The printer refused that port: check the port (Moonraker is usually 7125)." ko="프린터가 해당 포트를 거부했습니다: 포트 번호를 확인하세요 (Moonraker 기본값은 7125)."/>
   <translation tag="The printer refused the command that puts its speed limits back. Restart Klipper before printing." ko="프린터가 속도 제한을 복원하는 명령을 거부했습니다. 출력 전에 Klipper를 재시작하세요."/>
@@ -6183,8 +6244,10 @@
   <translation tag="The printer&apos;s firmware chooses where to switch on runout" ko="소진 시 전환할 슬롯은 프린터 펌웨어에서 자동으로 결정합니다"/>
   <translation tag="The printer&apos;s firmware does not allow tuning it" ko="프린터 펌웨어에서 튜닝을 허용하지 않습니다"/>
   <translation tag="The printer&apos;s firmware sets this nozzle size" ko="프린터 펌웨어에서 이 노즐 크기를 설정합니다"/>
+  <translation tag="The printer&apos;s load cell is not calibrated, so Z cannot home. Calibrate it, then try again." ko="프린터의 로드셀이 보정되지 않아 Z축 원점 복귀를 할 수 없습니다. 보정한 후 다시 시도하세요."/>
   <translation tag="The printer&apos;s map changed" ko="프린터의 맵이 변경되었습니다"/>
   <translation tag="The printer&apos;s motors are calibrated. The switch is saved on the printer." ko="프린터의 모터가 보정되었습니다. 스위치는 프린터에 저장됩니다."/>
+  <translation tag="The printer&apos;s speed limits are too low for the test." ko="프린터의 속도 한계가 테스트하기에 너무 낮습니다."/>
   <translation tag="The printer&apos;s state could no longer be read, so the remaining steps did not run." ko="프린터 상태를 더 이상 읽을 수 없어 나머지 단계가 실행되지 않았습니다."/>
   <translation tag="The printer&apos;s status isn&apos;t known yet, so a print may be running." ko="프린터 상태가 아직 확인되지 않아 출력이 진행 중일 수 있습니다."/>
   <translation tag="The printer&apos;s tools changed. Reopen the Tool Map." ko="프린터의 툴이 변경되었습니다. 툴 맵을 다시 여세요."/>
@@ -6229,6 +6292,7 @@
   <translation tag="The slot asked to eject still has its filament loaded in the toolhead." ko="배출을 요청한 슬롯의 필라멘트가 아직 툴헤드에 로드되어 있습니다."/>
   <translation tag="The slot chosen for this tool change has no filament at its inlet." ko="이 툴 변경에 선택된 슬롯의 진입부에 필라멘트가 없습니다."/>
   <translation tag="The speed of one fan you choose" ko="선택한 단일 팬의 속도"/>
+  <translation tag="The speed or flow was changed during the print, so its numbers are wrong. Print it again." ko="출력 중에 속도나 유량이 변경되어 숫자가 맞지 않습니다. 다시 출력하세요."/>
   <translation tag="The spool could not be put back on {}." ko="스풀을 {}(으)로 되돌릴 수 없습니다."/>
   <translation tag="The spool was added, but the lane didn&apos;t take it: {}." ko="스풀은 추가되었지만 레인에 적용되지 않았습니다: {}."/>
   <translation tag="The spool&apos;s record was saved, but a different spool is here now." ko="스풀 기록은 저장되었지만 지금은 다른 스풀이 있습니다."/>
@@ -6245,6 +6309,9 @@
   <translation tag="The tag was not remembered: the spool changed" ko="태그를 저장하지 못했습니다: 스풀이 변경되었습니다"/>
   <translation tag="The temperature was changed elsewhere." ko="다른 곳에서 온도가 변경되었습니다."/>
   <translation tag="The tensioners pull each belt to its target" ko="텐셔너가 각 벨트를 목표 장력까지 당깁니다"/>
+  <translation tag="The test does not fit this bed." ko="테스트가 이 베드에 맞지 않습니다."/>
+  <translation tag="The test is made for 1.75 mm filament." ko="이 테스트는 1.75 mm 필라멘트용입니다."/>
+  <translation tag="The test needs filament in the toolhead. Load it first." ko="테스트를 출력하려면 툴헤드에 필라멘트가 있어야 합니다. 먼저 로드하세요."/>
   <translation tag="The test tower is not in the printer&apos;s config yet." ko="테스트 타워가 아직 프린터 구성에 설정되어 있지 않습니다."/>
   <translation tag="The test tower needs filament in the toolhead. Load it from the Filament panel, then start again." ko="테스트 타워를 출력하려면 툴헤드에 필라멘트가 있어야 합니다. 필라멘트 패널에서 로드한 후 다시 시작하세요."/>
   <translation tag="The thermocouple or PT100 amplifier reported a fault or a reading out of range." ko="열전대 또는 PT100 앰프에서 오류 또는 범위 초과 측정값이 보고되었습니다."/>
@@ -6254,6 +6321,7 @@
   <translation tag="The timelapse plugin is installed. Making videos also needs ffmpeg, which is not installed on this printer." ko="타임랩스 플러그인은 설치되어 있으나 동영상을 생성하려면 ffmpeg가 필요하며, 현재 이 프린터에 설치되어 있지 않습니다."/>
   <translation tag="The tool change under way finished, and the tool was not parked" ko="진행 중이던 툴 변경이 완료되었으나 툴이 파킹되지 않았습니다"/>
   <translation tag="The tool change under way finished, and {} was not put back on the carriage" ko="진행 중이던 툴 변경이 완료되었으나 {}이(가) 캐리지에 다시 장착되지 않았습니다"/>
+  <translation tag="The tool left the carriage." ko="툴이 캐리지에서 분리되었습니다."/>
   <translation tag="The tool list is read when HelixScreen connects. Restart now to apply the change." ko="툴 목록은 HelixScreen이 연결될 때 읽어옵니다. 변경 사항을 적용하려면 지금 재시작하세요."/>
   <translation tag="The tool map on the printer changed since you opened this. Apply replaces it with yours. Reload starts over from the printer&apos;s map." ko="연 후에 프린터의 툴 맵이 변경되었습니다. 적용하면 내 것으로 교체합니다. 다시 불러오기는 프린터의 맵에서 다시 시작합니다."/>
   <translation tag="The toolhead drives into the cutter to find its position" ko="툴헤드를 커터 위치로 이동시켜 좌표를 찾습니다"/>
@@ -6261,6 +6329,7 @@
   <translation tag="The toolhead has filament but no AMS slot reports it loaded. Pull it out manually before printing. Start anyway?" ko="툴헤드에 필라멘트가 있지만 로드된 것으로 보고된 AMS 슬롯이 없습니다. 출력 전에 손으로 빼내세요. 그래도 시작할까요?"/>
   <translation tag="The toolhead has filament but no AMS slot reports it loaded. The printer may refuse to load a slot until it is cleared. Start anyway?" ko="툴헤드에 필라멘트가 있지만 로드된 것으로 보고된 AMS 슬롯이 없습니다. 비울 때까지 프린터에서 슬롯 로드가 거부될 수 있습니다. 그래도 시작할까요?"/>
   <translation tag="The toolhead homes if it needs to, runs the belts once around, and parks where the belts are measured. Its motors stay on, so each belt rings on its own span. Hands off." ko="필요 시 툴헤드가 원점 복귀 후 벨트를 한 바퀴 구동하고 측정 위치에 파킹합니다. 각 벨트가 고유 장력으로 울리도록 모터 전원이 유지되니 손을 대지 마세요."/>
+  <translation tag="The toolhead homes, then shakes loudly for a few minutes." ko="툴헤드가 원점 복귀 후 몇 분간 큰 소리로 진동합니다."/>
   <translation tag="The toolhead is already loaded" ko="툴헤드가 이미 로드되어 있습니다"/>
   <translation tag="The toolhead is not homed, so this would home into the print" ko="툴헤드가 원점 복귀되지 않아 실행 시 출력물과 충돌할 수 있습니다"/>
   <translation tag="The toolhead is not loaded" ko="툴헤드가 로드되지 않았습니다"/>
@@ -6294,6 +6363,7 @@
   <translation tag="The updater couldn&apos;t download or verify the release. Try again later." ko="업데이터가 릴리스를 다운로드하거나 확인하지 못했습니다. 나중에 다시 시도하세요."/>
   <translation tag="The updater couldn&apos;t join WiFi. Try again when it&apos;s back." ko="업데이터가 WiFi에 연결하지 못했습니다. WiFi가 돌아오면 다시 시도하세요."/>
   <translation tag="The updater stopped. Try the update again." ko="업데이터가 중지되었습니다. 업데이트를 다시 시도하세요."/>
+  <translation tag="The usual speeds for outer walls" ko="외벽의 일반적인 속도"/>
   <translation tag="The weight was saved on the lane, but not in the spool registry." ko="무게가 레인에는 저장되었지만 스풀 레지스트리에는 저장되지 않았습니다."/>
   <translation tag="The {0} motor was not measured: {1}." ko="{0} 모터가 측정되지 않았습니다: {1}."/>
   <translation tag="The {1} accelerometer did not answer with its expected ID. It is most likely unplugged, its cable is damaged, or its SPI pins are wrong." ko="{1} 가속도계가 예상된 ID로 응답하지 않았습니다. 케이블이 빠졌거나 손상되었거나 SPI 핀 설정이 잘못되었을 가능성이 높습니다."/>
@@ -6319,6 +6389,7 @@
   <translation tag="These tools have no filament loaded:" ko="다음 툴에 로드된 필라멘트가 없습니다:"/>
   <translation tag="These tools have no matching filament loaded:" ko="다음 툴에 일치하는 필라멘트가 로드되어 있지 않습니다:"/>
   <translation tag="These would explain the result. Saving restarts Klipper." ko="결과와 맞는 익스트루더입니다. 저장하면 Klipper가 재시작됩니다."/>
+  <translation tag="Thin lines, dark slits" ko="가는 선, 어두운 틈"/>
   <translation tag="Third" ko="세 번째"/>
   <translation tag="This .3mf has no sliced plate to print." ko="이 .3mf 파일에는 출력할 슬라이싱된 플레이트가 없습니다."/>
   <translation tag="This .3mf has to be converted to G-code before it can be queued. Print it from here instead." ko="이 .3mf 파일은 대기열에 추가하기 전에 G-code로 변환해야 합니다. 대신 여기에서 바로 출력하세요."/>
@@ -6342,6 +6413,7 @@
   <translation tag="This check runs Klipper&apos;s resonance test along each belt path and compares the two responses. Balanced belts give curves of the same shape, with peaks at the same frequencies.&#10;&#10;Each sweep takes a few minutes and moves the toolhead; keep clear of the printer while it runs." ko="이 점검은 각 벨트 경로를 따라 Klipper 공진 테스트를 실행하고 두 응답을 비교합니다. 장력이 균일한 벨트는 동일한 형태의 곡선과 같은 주파수대의 피크를 나타냅니다.&#10;&#10;각 스윕은 몇 분 정도 소요되며 툴헤드가 움직이므로 실행 중에는 프린터에서 떨어져 있으세요."/>
   <translation tag="This clears every Endless Spool backup. The print will stop on runout until you set up Endless Spool again." ko="모든 무한 스풀 백업 설정이 초기화됩니다. 무한 스풀을 다시 설정하기 전까지는 필라멘트 소진 시 출력이 정지됩니다."/>
   <translation tag="This cold pull uses the filament loaded in this toolhead. The extruder and the top of its filament path must be reachable by hand." ko="이 콜드 풀은 현재 툴헤드에 로드된 필라멘트를 사용합니다. 익스트루더와 필라멘트 경로 상단에 손이 닿을 수 있어야 합니다."/>
+  <translation tag="This deletes the telemetry and debug bundles this device has sent, and turns sharing off. Our dashboard&apos;s copy expires within 90 days. Public crash reports and totals with no device ID stay. This can&apos;t be undone." ko="이 기기가 보낸 원격 분석 데이터와 디버그 번들을 삭제하고 공유를 끕니다. 대시보드의 사본은 90일 안에 만료됩니다. 공개된 충돌 보고서와 기기 ID가 없는 합계는 남습니다. 되돌릴 수 없습니다."/>
   <translation tag="This device has no wired network connection. If you turn WiFi off, it can only be turned back on from this screen." ko="이 기기에는 유선 네트워크 연결이 없습니다. WiFi를 끄면 이 화면에서만 다시 켤 수 있습니다."/>
   <translation tag="This device has only {} MB of RAM. Resonance calibration is memory-intensive and can make the printer firmware report a &quot;Timer Too Close&quot; error or restart mid-test. Continue anyway?" ko="이 기기의 RAM 용량이 {} MB뿐입니다. 공진 보정은 메모리를 많이 사용하므로 테스트 도중 프린터 펌웨어에서 &quot;Timer Too Close&quot; 오류가 발생하거나 재시작될 수 있습니다. 그래도 계속할까요?"/>
   <translation tag="This device has very little RAM. Resonance calibration is memory-intensive and may cause a &quot;Timer Too Close&quot; error. Continue anyway?" ko="이 기기의 RAM 용량이 매우 적습니다. 공진 보정은 메모리를 많이 사용하므로 &quot;Timer Too Close&quot; 오류가 발생할 수 있습니다. 그래도 계속할까요?"/>
@@ -6357,6 +6429,7 @@
   <translation tag="This filament system does not report buffer or flow data." ko="이 필라멘트 시스템은 버퍼 또는 유량 데이터를 보고하지 않습니다."/>
   <translation tag="This filament system has no tip forming to tune" ko="이 필라멘트 시스템에는 튜닝할 끝부분 성형 기능이 없습니다"/>
   <translation tag="This filament system keeps its own spool records" ko="이 필라멘트 시스템은 자체 스풀 기록을 유지합니다"/>
+  <translation tag="This filament&apos;s max flow is too low for the test." ko="이 필라멘트의 최대 유량이 테스트에 너무 낮습니다."/>
   <translation tag="This file prints {0} and {1} through one nozzle. {0} can burn and clog the nozzle at {1} temperatures." ko="이 파일은 하나의 노즐로 {0}와(과) {1}을(를) 함께 출력합니다. {1} 출력 온도에서는 {0}이(가) 탄화되어 노즐이 막힐 수 있습니다."/>
   <translation tag="This file prints {0} and {1} together. The chamber and bed heat {1} needs can soften {0} and jam its nozzle." ko="이 파일은 {0}와(과) {1}을(를) 함께 출력합니다. {1}에 필요한 챔버 및 베드 열기로 인해 {0}이(가) 연화되어 노즐 걸림을 유발할 수 있습니다."/>
   <translation tag="This file was sliced for {} but {} is loaded." ko="이 파일은 {0}용으로 슬라이싱되었지만 현재 {1}이(가) 로드되어 있습니다."/>
@@ -6370,6 +6443,7 @@
   <translation tag="This is a lot of skew. Square the gantry first, then measure again." ko="틀어짐이 큽니다. 먼저 갠트리 직각을 맞춘 후 다시 측정하세요."/>
   <translation tag="This is a shell on the machine running this screen, as the user &apos;{}&apos;. Commands typed here run with that user&apos;s rights and can change or break the system, including the printer&apos;s firmware." ko="이 화면을 실행 중인 기기의 &apos;{}&apos; 사용자 권한 셸입니다. 여기에 입력하는 명령은 해당 사용자 권한으로 실행되며 프린터 펌웨어를 포함한 시스템을 변경하거나 손상시킬 수 있습니다."/>
   <translation tag="This is an emergency stop: the printer halts and Klipper restarts." ko="비상 정지 기능입니다: 프린터가 즉시 정지하고 Klipper가 재시작됩니다."/>
+  <translation tag="This is as fine as the test goes." ko="테스트를 더 세밀하게 할 수 없습니다."/>
   <translation tag="This is exactly the data that will be sent" ko="실제로 전송될 데이터 내용은 다음과 같습니다"/>
   <translation tag="This is what data would be sent if enabled" ko="활성화할 경우 전송될 데이터 내용입니다"/>
   <translation tag="This lane still shows as loaded, but its filament is out of the nozzle. Before printing, push it back through the extruder and extrude until it flows." ko="이 레인은 여전히 로드된 상태로 표시되지만 필라멘트가 노즐에서 빠져 있습니다. 출력하기 전에 익스트루더를 통해 다시 밀어 넣고 필라멘트가 나올 때까지 압출하세요."/>
@@ -6435,6 +6509,7 @@
   <translation tag="This replaces the printer&apos;s helper macros with the current version and restarts Klipper." ko="프린터의 보조 매크로를 최신 버전으로 교체하고 Klipper를 재시작합니다."/>
   <translation tag="This replaces the printer&apos;s helper macros with the current version. A print is running, so Klipper restarts after it finishes." ko="프린터의 보조 매크로를 최신 버전으로 교체합니다. 현재 출력이 진행 중이므로 출력 완료 후 Klipper가 재시작됩니다."/>
   <translation tag="This replaces this screen&apos;s home layout for this printer with the one on the printer&apos;s own screen." ko="현재 화면의 홈 레이아웃을 프린터 자체 화면에 설정된 레이아웃으로 교체합니다."/>
+  <translation tag="This result is for {}. Pick that filament first." ko="이 결과는 {}용입니다. 먼저 그 필라멘트를 선택하세요."/>
   <translation tag="This resume needs a newer version of HelixScreen." ko="이 출력을 재개하려면 최신 버전의 HelixScreen이 필요합니다."/>
   <translation tag="This screen" ko="이 화면"/>
   <translation tag="This screen can&apos;t download videos over HTTPS" ko="이 화면에서는 HTTPS를 통해 동영상을 다운로드할 수 없습니다"/>
@@ -6447,6 +6522,7 @@
   <translation tag="This skew is saved. Prints run with it." ko="이 틀어짐은 저장되었습니다. 출력에 적용됩니다."/>
   <translation tag="This skew is too large to be real. Measure the ring again." ko="실제로 있을 수 없을 만큼 큰 틀어짐입니다. 링을 다시 측정하세요."/>
   <translation tag="This slot feeds no tool" ko="이 슬롯은 어떤 툴에도 연결되어 있지 않습니다"/>
+  <translation tag="This spool can load into either toolhead." ko="이 스풀은 두 툴헤드 중 어느 쪽에든 로드할 수 있습니다."/>
   <translation tag="This spool is no longer here. Discard, put it back, then edit it." ko="이 스풀은 더 이상 여기에 없습니다. 버리고 다시 넣은 뒤 편집하세요."/>
   <translation tag="This spool ran out, so the CFS cannot pull the leftover filament back." ko="이 스풀이 소진되어 CFS가 남은 필라멘트를 뒤로 되감을 수 없습니다."/>
   <translation tag="This spool&apos;s details haven&apos;t loaded from Spoolman yet. Try Save again." ko="Spoolman에서 이 스풀의 세부 정보를 아직 불러오지 못했습니다. 다시 저장을 시도하세요."/>
@@ -6475,6 +6551,7 @@
   <translation tag="This will reset all settings to defaults. This action cannot be undone." ko="모든 설정이 기본값으로 초기화됩니다. 이 작업은 되돌릴 수 없습니다."/>
   <translation tag="This will restart Klipper firmware. Any active operations will be interrupted." ko="Klipper 펌웨어가 재시작됩니다. 진행 중인 모든 작업이 중단됩니다."/>
   <translation tag="This will restart Klipper." ko="Klipper가 재시작됩니다."/>
+  <translation tag="This will restart Klipper. The running print will be lost." ko="Klipper가 재시작됩니다. 진행 중인 출력물이 손실됩니다."/>
   <translation tag="This will restore the default jog step distances for all three modes." ko="세 가지 모드 모두의 기본 조그 이동 단위 거리를 복원합니다."/>
   <translation tag="This will save the Z-offset and restart Klipper to write the configuration. The printer will briefly disconnect." ko="Z 오프셋을 저장하고 구성에 기록하기 위해 Klipper를 재시작합니다. 프린터 연결이 잠시 끊어집니다."/>
   <translation tag="This writes the tool offsets to the printer&apos;s config and restarts Klipper, which takes a few seconds. Until then they apply only to this session." ko="툴 오프셋을 프린터 구성에 기록하고 Klipper를 재시작하며 몇 초 정도 소요됩니다. 재시작 전까지는 현재 세션에만 적용됩니다."/>
@@ -6540,6 +6617,7 @@
   <translation tag="To make videos, run this on your printer via SSH:" ko="동영상을 생성하려면 프린터에서 SSH로 다음 명령을 실행하세요:"/>
   <translation tag="To map filament, HelixScreen rewrites the job file before printing it. This printer&apos;s Moonraker is too old for the HelixPrint plugin to restore the original filename afterwards, so the finished job is listed under the rewritten name. Filament Mapping itself works normally." ko="필라멘트 매핑을 적용하기 위해 HelixScreen이 출력 전 작업 파일을 다시 씁니다. 이 프린터의 Moonraker 버전이 오래되어 HelixPrint 플러그인이 완료 후 원래 파일 이름을 복원할 수 없으므로 완료된 작업이 변경된 이름으로 표시됩니다. 필라멘트 매핑 기능 자체는 정상 작동합니다."/>
   <translation tag="To map filament, HelixScreen rewrites the job file before printing it. Without the HelixPrint plugin the rewritten copy is what lands in your print history, so finished jobs are listed under names like modified_1730824_benchy.gcode instead of the file you picked.&#10;&#10;Installing the plugin takes a moment and needs no restart." ko="필라멘트 매핑을 적용하기 위해 HelixScreen이 출력 전 작업 파일을 다시 씁니다. HelixPrint 플러그인이 없으면 재작성된 사본이 출력 기록에 남게 되어 선택한 파일 대신 modified_1730824_benchy.gcode 같은 이름으로 표시됩니다.&#10;&#10;플러그인 설치는 잠시만 걸리며 재시작이 필요하지 않습니다."/>
+  <translation tag="To use another shaper, tap its name below the chart." ko="다른 셰이퍼는 그래프 아래의 이름을 누르세요."/>
   <translation tag="To use the lanes, pull the filament out of the toolhead by hand." ko="레인을 사용하려면 툴헤드에서 필라멘트를 손으로 빼내세요."/>
   <translation tag="Today: {} · last tuned {}" ko="오늘: {} · 마지막 튜닝 {}"/>
   <translation tag="Toggle" ko="전환"/>
@@ -6686,7 +6764,7 @@
   <translation tag="Turn off when idle" ko="유휴 시 끄기"/>
   <translation tag="Turn on the lights your light buttons control. Off leaves them as they are." ko="조명 버튼으로 제어할 조명을 켭니다. 끄면 현재 상태를 그대로 둡니다."/>
   <translation tag="Turn the caliper over. Drop each small jaw into its slot, and rest the beam flat on the two low bars." ko="캘리퍼스를 뒤집으세요. 작은 조를 각각 홈에 넣고, 본체를 낮은 막대 두 개 위에 평평하게 올리세요."/>
-  <translation tag="Turn the chamber light off after the screen sleeps and back on at wake. Idle printer only." ko="화면이 절전 모드로 전환되면 챔버 조명을 끄고 깨어날 때 다시 켭니다. 유휴 상태에서만 작동합니다."/>
+  <translation tag="Turn the chamber light off after the screen dims, sleeps or shows a screensaver. Stays on during a print." ko="화면이 어두워지거나 절전 모드 또는 화면 보호기가 되면 챔버 조명을 끕니다. 출력 중에는 켜진 상태를 유지합니다."/>
   <translation tag="Turn the extruder heater off after a load or unload finishes" ko="로드 또는 언로드 완료 후 익스트루더 히터 끄기"/>
   <translation tag="Turn the nozzle heater off first" ko="먼저 노즐 히터를 끄세요"/>
   <translation tag="Turn the pairing code off on the printer&apos;s own screen." ko="프린터 자체 화면에서 페어링 코드를 끄세요."/>
@@ -6802,6 +6880,9 @@
   <translation tag="Up next: {} (+{})" ko="다음 예정: {} (+{})"/>
   <translation tag="Up to date" ko="최신 버전입니다"/>
   <translation tag="Up to date ({})" ko="최신 버전입니다 ({})"/>
+  <translation tag="Up to the printer&apos;s top speed" ko="프린터의 최고 속도까지"/>
+  <translation tag="Up to this filament&apos;s max flow" ko="이 필라멘트의 최대 유량까지"/>
+  <translation tag="Up to what the printer&apos;s acceleration reaches" ko="프린터의 가속도로 낼 수 있는 속도까지"/>
   <translation tag="Up: %s" ko="가동 시간: %s"/>
   <translation tag="Update" ko="업데이트"/>
   <translation tag="Update Available" ko="업데이트 사용 가능"/>
@@ -6857,7 +6938,7 @@
   <translation tag="Use DHCP" ko="DHCP 사용"/>
   <translation tag="Use G10/G11 firmware retraction" ko="G10/G11 펌웨어 리트랙션 사용"/>
   <translation tag="Use Hyperlapse" ko="하이퍼랩스 사용"/>
-  <translation tag="Use Measured Color" ko="측정한 색상 사용"/>
+  <translation tag="Use Measured" ko="측정값 사용"/>
   <translation tag="Use New Address" ko="새 주소 사용"/>
   <translation tag="Use Scan" ko="스캔 사용"/>
   <translation tag="Use Settings Instead" ko="대신 설정 사용"/>
@@ -6866,7 +6947,7 @@
   <translation tag="Use an existing spool?" ko="기존 스풀을 사용할까요?"/>
   <translation tag="Use as bypass" ko="바이패스로 사용"/>
   <translation tag="Use first HID scanner found" ko="처음 감지된 HID 스캐너 사용"/>
-  <translation tag="Use for Next Load" ko="다음 로드에 사용"/>
+  <translation tag="Use for {}" ko="{}에 사용"/>
   <translation tag="Use printer type to select image" ko="프린터 유형에 따라 이미지 자동 선택"/>
   <translation tag="Use the default" ko="기본값 사용"/>
   <translation tag="Use the home layout set on the printer&apos;s own screen" ko="프린터 자체 화면에 설정된 홈 레이아웃 사용"/>
@@ -6874,6 +6955,8 @@
   <translation tag="Use {0} / {1}" ko="{0} / {1} 사용"/>
   <translation tag="Use {:.1f} mm" ko="Use {:.1f} mm"/>
   <translation tag="Use {}" ko="{} 사용"/>
+  <translation tag="Use {} in" ko="{} 사용 위치"/>
+  <translation tag="Use..." ko="사용..."/>
   <translation tag="Used for spools without a price in Spoolman. Set the same currency Spoolman uses." ko="Spoolman에 가격이 없는 스풀에 사용합니다. 통화는 Spoolman과 동일하게 설정하세요."/>
   <translation tag="Used when a material has no entry" ko="재질 항목이 없을 때 사용됨"/>
   <translation tag="User Guide" ko="사용 설명서"/>
@@ -6912,7 +6995,7 @@
   <translation tag="Vertical artifact check" ko="세로 줄무늬(VFA) 점검"/>
   <translation tag="Vertical artifact compensation" ko="세로 줄무늬(VFA) 보정"/>
   <translation tag="Vibration" ko="진동"/>
-  <translation tag="Vibration compensation active" ko="진동 보정 활성"/>
+  <translation tag="Vibration left on today&apos;s measurement:" ko="오늘 측정 기준 남은 진동:"/>
   <translation tag="Video playback speed" ko="동영상 재생 속도"/>
   <translation tag="View" ko="보기"/>
   <translation tag="View Changelog" ko="변경 로그 보기"/>
@@ -6968,6 +7051,8 @@
   <translation tag="Walk away, about {} min" ko="자리를 비우셔도 됩니다 (약 {}분 소요)"/>
   <translation tag="Wall Speed Shakes This Printer" ko="외벽 속도로 인해 프린터 진동 발생"/>
   <translation tag="Wall offset" ko="벽 오프셋"/>
+  <translation tag="Wall speed" ko="벽 속도"/>
+  <translation tag="Wall speed saved: {}" ko="벽 속도 저장됨: {}"/>
   <translation tag="Warm" ko="따뜻함"/>
   <translation tag="Warm Bed" ko="베드 예열"/>
   <translation tag="Warm the bed first" ko="먼저 베드를 예열하세요"/>
@@ -7130,6 +7215,7 @@
   <translation tag="Your files" ko="내 파일"/>
   <translation tag="Your first layer today" ko="오늘의 첫 레이어 결과"/>
   <translation tag="Your icons" ko="내 아이콘"/>
+  <translation tag="Your own range" ko="직접 정한 범위"/>
   <translation tag="Your print keeps running." ko="출력은 계속 진행됩니다."/>
   <translation tag="Your print start or end macro also sets LEDs. It and Automatic LED Control may override each other." ko="출력 시작 또는 종료 매크로에서도 LED를 제어하고 있어 자동 LED 제어와 서로 덮어쓸 수 있습니다."/>
   <translation tag="Your printer at a glance" ko="프린터 상태 한눈에 보기"/>
@@ -7298,6 +7384,7 @@
   <translation tag="helixscreen.env ignored: untrusted symlink chain" ko="helixscreen.env 무시됨: 신뢰할 수 없는 심볼릭 링크 경로"/>
   <translation tag="helixscreen.env ignored: writable by other users" ko="helixscreen.env 무시됨: 다른 사용자에게 쓰기 권한이 있음"/>
   <translation tag="helixscreen.env ignored: {}" ko="helixscreen.env 무시됨: {}"/>
+  <translation tag="here now" ko="현재 여기"/>
   <translation tag="homes, then moves fast" ko="원점 복귀 후 고속 이동"/>
   <translation tag="homes, then probes" ko="원점 복귀 후 프로빙"/>
   <translation tag="hotend" ko="핫엔드"/>
@@ -7371,6 +7458,7 @@
   <translation tag="printer.cfg could not be read, so the start macro was not checked." ko="printer.cfg를 읽을 수 없어 시작 매크로를 확인하지 못했습니다."/>
   <translation tag="printer.cfg could not be read. Check the config folder, then try again." ko="printer.cfg를 읽을 수 없습니다. config 폴더를 확인한 후 다시 시도하세요."/>
   <translation tag="printer.cfg loads more than {} config files; [{}] was not searched for in all of them" ko="printer.cfg가 {}개를 초과하는 구성 파일을 불러오고 있어 모든 파일에서 [{}] 섹션을 검색하지 못했습니다"/>
+  <translation tag="printing" ko="출력 중"/>
   <translation tag="prints" ko="출력"/>
   <translation tag="pulling..." ko="당기는 중..."/>
   <translation tag="range {:.3f} mm" ko="range {:.3f} mm"/>
@@ -7600,6 +7688,7 @@
   <translation tag="{} macro not configured" ko="{} 매크로가 구성되지 않음"/>
   <translation tag="{} maintenance tasks are due" ko="유지보수 작업 {}건의 정비가 필요합니다"/>
   <translation tag="{} matches." ko="{}이(가) 일치합니다."/>
+  <translation tag="{} max flow saved: {}" ko="{} 최대 유량 저장됨: {}"/>
   <translation tag="{} may be half seated on the head. Check it by hand." ko="{}이(가) 헤드에 불완전하게 장착되었을 수 있습니다. 손으로 확인하세요."/>
   <translation tag="{} may cause unintended changes. Are you sure?" ko="{} 실행 시 의도하지 않은 변경이 발생할 수 있습니다. 계속할까요?"/>
   <translation tag="{} measured: X {:.3f} Y {:.3f} Z {:.3f} mm" ko="{} 측정됨: X {:.3f} Y {:.3f} Z {:.3f} mm"/>
@@ -7710,9 +7799,16 @@
   <translation tag="· changed" ko="· 변경됨"/>
   <translation tag="• Amber: the reading disagrees with where the filament should be." ko="• 호박색: 측정값이 필라멘트의 예상 위치와 다릅니다."/>
   <translation tag="• Below 100%: the extruder pulls less than the gear feeds." ko="• 100% 미만: 익스트루더가 기어 공급량보다 적게 당깁니다."/>
+  <translation tag="• Clicking near the end is normal. You can cancel then and still pick." ko="• 끝부분에서 익스트루더 소리가 나는 것은 정상입니다. 그때 취소해도 선택할 수 있습니다."/>
   <translation tag="• Disabled: ignored until switched back on, and the firmware remembers it." ko="• 비활성화됨: 다시 켤 때까지 무시되며 이 설정은 펌웨어에 저장됩니다."/>
   <translation tag="• Homing: a homing move is seeking this sensor." ko="• 호밍: 호밍 동작이 이 센서를 찾고 있습니다."/>
   <translation tag="• It never means the nozzle over-extrudes." ko="• 노즐 과압출을 뜻하지는 않습니다."/>
+  <translation tag="• Look along the sides without numbers in slanting light." ko="• 옆에서 비추는 빛으로 숫자가 없는 면을 살펴보세요."/>
+  <translation tag="• Look for fine, even vertical lines." ko="• 가늘고 고른 세로 줄을 찾으세요."/>
   <translation tag="• Marks on the Z side: 5, 10, 15 and 20 mm up, to place a flaw by height." ko="• Z면의 표시: 높이 5, 10, 15, 20 mm. 결함의 높이를 알 수 있습니다."/>
+  <translation tag="• Numbers are mm/s, as on the part." ko="• 숫자는 출력물과 같은 mm/s입니다."/>
+  <translation tag="• Prints labeled patches, each at a higher flow. You tap the best one." ko="• 유량을 높여 가며 라벨이 있는 패치를 출력합니다. 가장 좋은 것을 누르세요."/>
+  <translation tag="• Prints one part with six labeled bands, each at its own speed. You tap the clean ones." ko="• 속도가 다른 라벨 구간 6개가 있는 부품을 출력합니다. 깨끗한 구간을 누르세요."/>
+  <translation tag="• Ripples right after a corner do not count." ko="• 모서리 바로 뒤의 물결은 세지 않습니다."/>
   <translation tag="• X, Y and Z: 25.00 mm each. Measure with a caliper once it is cool." ko="• X, Y, Z: 각각 25.00 mm. 식은 후 캘리퍼로 측정하세요."/>
 </translations>

@@ -201,9 +201,9 @@ int AssetManager::register_fonts_for_tier(int tier) {
     s_fonts_registered = true;
 
     if (prev < 0) {
-        spdlog::info("[AssetManager] Fonts registered for tier {} ({} faces; larger tiers "
-                     "deferred until the breakpoint needs them)",
-                     tier, registered);
+        spdlog::debug("[AssetManager] Fonts registered for tier {} ({} faces; larger tiers "
+                      "deferred until the breakpoint needs them)",
+                      tier, registered);
     } else {
         spdlog::info("[AssetManager] Breakpoint rose {}→{}: registered {} additional font faces",
                      prev, tier, registered);
@@ -288,6 +288,7 @@ void AssetManager::register_images() {
     reg_img("flag_pl", "assets/images/flags/flag_pl.bin");
     reg_img("flag_tr", "assets/images/flags/flag_tr.bin");
     reg_img("flag_uk", "assets/images/flags/flag_uk.bin");
+    reg_img("flag_sv", "assets/images/flags/flag_sv.bin");
     reg_img("flag_nl", "assets/images/flags/flag_nl.bin");
     reg_img("flag_zh", "assets/images/flags/flag_zh.bin");
     reg_img("flag_ja", "assets/images/flags/flag_ja.bin");

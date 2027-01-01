@@ -568,15 +568,9 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
 
         const std::string homed = get_homed_axes();
 
-        // Simulate speed/flow oscillation (90-110%) - only during printing
-        int speed = 100;
-        int flow = 100;
-        if (phase == MockPrintPhase::PRINTING) {
-            speed = 100 + static_cast<int>(10.0 * std::sin(tick / 20.0));
-            flow = 100 + static_cast<int>(5.0 * std::cos(tick / 30.0));
-        }
-        speed_factor_.store(speed);
-        flow_factor_.store(flow);
+        // Set by M220 and M221 only, as on a printer.
+        const int speed = speed_factor_.load();
+        const int flow = flow_factor_.load();
 
         // Part fan at ~30% during printing (typical for PLA)
         int fan = 0;
@@ -648,6 +642,8 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
         const double feed_mm_s = extruding ? 105.0 + 45.0 * std::sin(elapsed / 7.0) : 0.0;
         const double extruder_mm_s =
             feed_mm_s * (speed / 100.0) * (0.2 * 0.45 / 2.405) * (flow / 100.0);
+        // A slicer lowers the limit for the slower features, as with perimeters.
+        const double max_accel = extruding && std::sin(elapsed / 7.0) < 0.0 ? 5000.0 : 10000.0;
 
         // Build notification JSON (enhanced Moonraker format with layer info)
         json status_obj = {
@@ -662,6 +658,7 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
             {"toolhead",
              {{"position", {x, y, z, 0.0}},
               {"homed_axes", homed},
+              {"max_accel", max_accel},
               {"axis_minimum",
                mock_internal::toolhead_axis_minimum(helix::mock::descriptor(printer_type_))},
               {"axis_maximum",

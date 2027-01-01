@@ -54,6 +54,8 @@
 1   ui_xml/skew_ring_overlay.xml
 # Print the cube; the lane list and the presets only choose.
 1   ui_xml/test_cube_overlay.xml
+# Print on the setup page of the max flow and wall speed tests; their pick pages only choose.
+1   ui_xml/components/labeled_test_setup.xml
 # Start only: the back-off controls act during the coach's own print.
 1   ui_xml/first_layer_coach_overlay.xml
 1   ui_xml/pa_tuning_overlay.xml
@@ -160,7 +162,6 @@
 -   ui_xml/chamber_air_target_row.xml
 -   ui_xml/change_host_overlay.xml
 -   ui_xml/color_picker_page.xml
--   ui_xml/common_spool_tile.xml
 -   ui_xml/components/action_prompt_button.xml
 -   ui_xml/components/action_prompt_swatch.xml
 -   ui_xml/components/activity_chip.xml
@@ -214,6 +215,7 @@
 -   ui_xml/components/heater_preset_strip.xml
 -   ui_xml/components/filament_slot_picker.xml
 -   ui_xml/components/filament_slot_picker_choice.xml
+-   ui_xml/components/filament_slot_picker_extra_row.xml
 -   ui_xml/components/filament_slot_picker_row.xml
 -   ui_xml/components/filament_source_row.xml
 -   ui_xml/components/filament_spool_card.xml
@@ -340,6 +342,10 @@
 -   ui_xml/components/widget_catalog_row.xml
 -   ui_xml/components/zone_row.xml
 -   ui_xml/components/zone_tab.xml
+-   ui_xml/components/flow_test_patch.xml
+-   ui_xml/components/wall_speed_band.xml
+-   ui_xml/max_flow_test_overlay.xml
+-   ui_xml/wall_speed_test_overlay.xml
 -   ui_xml/console_panel.xml
 -   ui_xml/console_settings_overlay.xml
 -   ui_xml/crash_report_modal.xml
@@ -497,7 +503,6 @@
 -   ui_xml/spoolman_edit_overlay.xml
 -   ui_xml/spoolman_panel.xml
 -   ui_xml/spoolman_settings.xml
--   ui_xml/spoolman_spool_row.xml
 -   ui_xml/telemetry_data_overlay.xml
 -   ui_xml/telemetry_info_modal.xml
 -   ui_xml/telemetry_opt_in_row.xml

@@ -163,6 +163,7 @@ A printer with a multi-material system (Happy Hare, AFC, OpenAMS, ACE, a tool ch
 | Creality CFS, tags, auto-refill, the external spool | [Creality Filament System](filament-cfs.md) |
 | Snapmaker U1 and MedusaHC | [Snapmaker U1 and MedusaHC](filament-tool-changers.md) |
 | Heated boxes, humidity, drying cycles | [Filament Drying and Humidity](filament-drying.md) |
+| Clearing a partly clogged nozzle | [Cold Pull](advanced.md#cold-pull) |
 
 ### Where each topic lives
 
@@ -247,7 +248,7 @@ HelixScreen shows one filament system per printer. When a printer has more than 
 |--------|-------------|
 | **CFS** | Creality Filament System (K2 series, plus K1/K1C/K1 Max with the official CFS upgrade) |
 | **Happy Hare** | MMU2, ERCF, 3MS, Tradrack, EMU |
-| **AFC** | Box Turtle, OpenAMS, ViViD, Elegoo CANVAS (on COSMOS) |
+| **AFC** | Box Turtle, OpenAMS, ViViD, Elegoo CANVAS (on COSMOS), ACE PRO, Bambu AMS and BMCU (see [Bambu AMS and BMCU on AFC](#bambu-ams-and-bmcu-on-afc)) |
 | **OpenAMS** | klipper_openams without AFC. Needs a klipper_openams version that publishes its UI API; Load and Unload also need the `OPENAMS_LOAD` / `OPENAMS_UNLOAD` macros from its `oams_macros.cfg` |
 | **ACE** | Anycubic ACE Pro (on Anycubic's native firmware, or via the ValgACE, BunnyACE, DuckACE or ACEPRO Klipper drivers) |
 | **Tool Changer** | Toolchanger-based filament routing |
@@ -256,6 +257,12 @@ HelixScreen shows one filament system per printer. When a printer has more than 
 | **QIDI Box** | QIDI's four-slot filament box, one to four units |
 | **Bondtech INDX** | One Smart Head with passive tools in a dock. See [Bondtech INDX](filament-tool-changers.md#bondtech-indx) |
 | **Lane Status** | Any other system that publishes Lane Status |
+
+### Bambu AMS and BMCU on AFC
+
+A Bambu AMS runs under AFC with the BridgeBox build of AFC, from [J0eB0l's fork](https://github.com/J0eB0l/AFC-Klipper-Add-On) (branch `BridgeBox`). HelixScreen draws the unit as the model it is and shows its temperature and humidity. An AMS 2 Pro or AMS HT can also [dry](filament-drying.md). A BMCU is drawn as a BMCU and reports no temperature or humidity.
+
+This support has not been tried on real hardware yet. [Tell us](settings/help-about.md) how it works for you.
 
 ### Elegoo CANVAS
 
@@ -279,7 +286,7 @@ Spoolman is an optional filament-inventory server. Once it's connected, the AMS 
 
 - Spool name and material type shown per slot
 - Remaining filament weight shown
-- Tap a slot's **Select Spool**, or **Edit Spool** and **New Spool** at its top, to put a saved spool in the slot. See [Editing Filament Properties](#editing-filament-properties) and the [Slot Context Menu](#slot-context-menu)
+- Tap a slot's **Choose Spool** to put a saved spool in the slot. See [Editing Filament Properties](#editing-filament-properties) and the [Slot Context Menu](#slot-context-menu)
 - Add a slot's spool to Spoolman in one tap, and archive a spool that ran out when you clear its slot. See [Filament Tracking & Spoolman](filament-tracking.md#adding-a-slots-spool-to-spoolman)
 
 Connecting a server, the full spool-inventory panel, the new-spool wizard, and how remaining weight is tracked all live on their own page: **[Filament Tracking & Spoolman](filament-tracking.md)**.

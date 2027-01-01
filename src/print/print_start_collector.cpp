@@ -195,8 +195,8 @@ void PrintStartCollector::start() {
         }
     }
     fallbacks_enabled_.store(false); // Will be enabled after initial window
-    spdlog::info("[PrintStartCollector] Baselines: layer={}, progress={}", baseline_layer_,
-                 baseline_progress_);
+    spdlog::debug("[PrintStartCollector] Baselines: layer={}, progress={}", baseline_layer_,
+                  baseline_progress_);
     helix::MemoryMonitor::log_now("print_start_collector_start", spdlog::level::debug);
 
     // Capture start temperatures for heating fraction calculation
@@ -464,6 +464,9 @@ void PrintStartCollector::reset_run_locked() {
     last_inferred_activity_time_ = printing_state_start_;
     hold_until_ = helix::sim::SimulatedClock::time_point::min();
     held_for_ = {};
+    paused_since_.reset();
+    paused_for_ = {};
+    was_paused_ = false;
     // Assume the narrower window until something says otherwise.
     window_ = helix::PreprintWindow::PrinterEdge;
     host_pre_start_echo_lines_.clear();
@@ -577,8 +580,30 @@ void PrintStartCollector::complete_from_external_signal(const char* source) {
     if (!active_.load()) {
         return;
     }
-    spdlog::info("[PrintStartCollector] External completion signal: {}", source);
+    spdlog::debug("[PrintStartCollector] External completion signal: {}", source);
     update_phase(PrintStartPhase::COMPLETE, lv_tr("Starting Print..."));
+}
+
+void PrintStartCollector::note_job_paused(bool paused) {
+    if (!active_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto now = helix::sim::SimulatedClock::now();
+    if (paused) {
+        if (!paused_since_) {
+            paused_since_ = now;
+            was_paused_ = true;
+        }
+    } else if (paused_since_) {
+        const auto pause = now - *paused_since_;
+        paused_since_.reset();
+        paused_for_ += pause;
+        phase_since_ = std::min(now, phase_since_ + pause);
+        // Silence during a pause says nothing about a stuck start.
+        last_signal_time_ = now;
+        last_inferred_activity_time_ = now;
+    }
 }
 
 void PrintStartCollector::note_bed_mesh_presence(bool present) {
@@ -757,6 +782,8 @@ void PrintStartCollector::check_fallback_completion() {
     float predicted_total;
     helix::sim::SimulatedClock::duration held_for;
     bool wait_shown;
+    bool paused;
+    helix::sim::SimulatedClock::duration paused_for;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         // Already complete - nothing to do
@@ -769,6 +796,8 @@ void PrintStartCollector::check_fallback_completion() {
         start_time = printing_state_start_;
         predicted_total = predicted_total_seconds_;
         held_for = held_for_;
+        paused = paused_since_.has_value();
+        paused_for = paused_for_;
     }
 
     // Get temperature data for proactive and completion fallback checks
@@ -820,12 +849,12 @@ void PrintStartCollector::check_fallback_completion() {
         ceiling = std::max(ceiling, std::chrono::seconds(static_cast<int>(predicted_total *
                                                                           kAbsoluteTimeoutMargin)));
     }
-    const auto elapsed = helix::sim::SimulatedClock::now() - start_time;
+    const auto elapsed = helix::sim::SimulatedClock::now() - start_time - paused_for;
     const auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
     const auto unheld = elapsed - held_for;
     const auto backstop_unheld =
         elapsed - std::min(held_for, helix::sim::SimulatedClock::duration(ceiling));
-    if (backstop_unheld > ceiling * kBackstopCeilingMultiple) {
+    if (!paused && backstop_unheld > ceiling * kBackstopCeilingMultiple) {
         spdlog::warn("[PrintStartCollector] Fallback: backstop ({} sec, ceiling={}s)", elapsed_sec,
                      ceiling.count());
         fallback_completion_ = true;
@@ -857,11 +886,11 @@ void PrintStartCollector::check_fallback_completion() {
             !weights_bed_measured_ && rates.get_model("heater_bed").measured_rate().has_value();
         if (ext_newly_set || bed_newly_set || ext_rose || bed_rose || ext_first_rate ||
             bed_first_rate) {
-            spdlog::info("[PrintStartCollector] Heater targets or rates changed "
-                         "(ext: {}→{}°C, bed: {}→{}°C, first measured rate ext={} bed={}), "
-                         "recomputing weights",
-                         weights_ext_target_, new_ext, weights_bed_target_, new_bed, ext_first_rate,
-                         bed_first_rate);
+            spdlog::debug("[PrintStartCollector] Heater targets or rates changed "
+                          "(ext: {}→{}°C, bed: {}→{}°C, first measured rate ext={} bed={}), "
+                          "recomputing weights",
+                          weights_ext_target_, new_ext, weights_bed_target_, new_bed,
+                          ext_first_rate, bed_first_rate);
             compute_predicted_weights();
             // The ETA's inputs changed, not just its noise: release the
             // monotonic anchor so the next publish can report the corrected
@@ -957,10 +986,10 @@ void PrintStartCollector::check_fallback_completion() {
                                    : nozzle_heating ? PrintStartPhase::HEATING_NOZZLE
                                                     : current;
         if (resolved != current) {
-            spdlog::info("[PrintStartCollector] Heating correction: phase {} -> {} "
-                         "(bed heating={}, nozzle heating={})",
-                         static_cast<int>(current), static_cast<int>(resolved), bed_heating,
-                         nozzle_heating);
+            spdlog::debug("[PrintStartCollector] Heating correction: phase {} -> {} "
+                          "(bed heating={}, nozzle heating={})",
+                          static_cast<int>(current), static_cast<int>(resolved), bed_heating,
+                          nozzle_heating);
             // relabel_heating_phase re-checks current_phase_ under the lock, so a
             // concurrent bg gcode signal that advanced past heating between the
             // `current` snapshot above and here is never regressed.
@@ -1160,6 +1189,10 @@ void PrintStartCollector::check_fallback_completion() {
         if (mesh_probing_locked()) {
             return; // Active probing — don't timeout
         }
+    }
+
+    if (paused) {
+        return;
     }
 
     // Fallback 3: timeouts.
@@ -2915,9 +2948,9 @@ void PrintStartCollector::relabel_heating_phase(PrintStartPhase resolved, bool h
             // A label with live readings follows them once a degree.
             spdlog::debug("[PrintStartCollector] Heater wait label: '{}'", message);
         } else {
-            spdlog::info("[PrintStartCollector] Heating correction: phase {} -> {}{}",
-                         static_cast<int>(current_phase_), static_cast<int>(resolved),
-                         heater_wait ? " (heater wait)" : "");
+            spdlog::debug("[PrintStartCollector] Heating correction: phase {} -> {}{}",
+                          static_cast<int>(current_phase_), static_cast<int>(resolved),
+                          heater_wait ? " (heater wait)" : "");
         }
         if (takeover) {
             heater_wait_shown_ = true;
@@ -3006,7 +3039,7 @@ void PrintStartCollector::set_profile(std::shared_ptr<PrintStartProfile> profile
     if (profile_) {
         spdlog::debug("[PrintStartCollector] Using profile: {}", profile_->name());
     } else {
-        spdlog::info("[PrintStartCollector] No profile set, signal/pattern matching disabled");
+        spdlog::debug("[PrintStartCollector] No profile set, signal/pattern matching disabled");
     }
 }
 
@@ -3677,7 +3710,7 @@ void PrintStartCollector::query_mesh_probe_count() {
                     return;
                 }
                 self->mesh_probe_total_ = total;
-                spdlog::info("[PrintStartCollector] Mesh point total from {}: {}", source, total);
+                spdlog::debug("[PrintStartCollector] Mesh point total from {}: {}", source, total);
             }
         },
         [](const MoonrakerError& /*err*/) {
@@ -3689,8 +3722,15 @@ void PrintStartCollector::save_prediction_entry() {
     // A timeout completion cuts phases short wherever they stood, so its
     // timings would teach the predictor a shorter pre-print than the real one.
     // The heating rates came from real samples along the way and stay valid.
-    if (fallback_completion_) {
-        spdlog::debug("[PrintStartCollector] Timeout completion: saving heating rates only");
+    // A pause leaves no telling how much of the run was work: a macro runs on
+    // through a PAUSE of its own, a filament fault stops it.
+    bool was_paused;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        was_paused = was_paused_;
+    }
+    if (fallback_completion_ || was_paused) {
+        spdlog::debug("[PrintStartCollector] Cut or paused run: saving heating rates only");
         helix::ui::queue_update("PrintStartCollector::save_prediction_entry", []() {
             auto* cfg = Config::get_instance();
             ThermalRateManager::instance().save_to_config(*cfg);
