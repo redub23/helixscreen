@@ -18,6 +18,8 @@ This page is for printers whose Klipper runs on a separate computer with a touch
 4. Finish the setup wizard on the touchscreen: see [First-Time Setup](getting-started.md#first-time-setup).
 5. If the picture is rotated or the touch is off, see [Display Configuration](#display-configuration) and [Touch Calibration](touch-calibration.md).
 
+6. If you use OrcaSlicer, set your printer profile's **Printer Agent** to **Moonraker**, or your spools will not sync. See [Filament Sync with OrcaSlicer](orca-filament-sync.md#set-printer-agent-to-moonraker).
+
 The rest of this page covers each step in detail, the easy installer, service control, displays, updating and removing HelixScreen.
 
 ---
@@ -148,7 +150,7 @@ On a host without HelixScreen, the easy installer installs the newest stable rel
 On a host that already has HelixScreen, it updates instead:
 
 - It never installs an older version over a newer one, including a development build newer than any release.
-- It follows the update channel you are on. A stable install is offered stable releases. If a prerelease is installed, it is offered the newest of beta and stable, so a beta tester reaches the stable release once it is out.
+- It follows the version you have, not the **Update Channel** setting. A stable install is offered stable releases. If a prerelease is installed, it is offered the newest of beta and stable, so a beta tester reaches the stable release once it is out.
 - It reads the installed version from the running HelixScreen. If it cannot tell what is installed, it refuses to update and tells you to reinstall following the guide, because it could otherwise put an older release over a newer one.
 - When nothing newer exists, it says HelixScreen is up to date and changes nothing.
 

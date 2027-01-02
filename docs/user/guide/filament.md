@@ -4,7 +4,7 @@
 
 ## External Spool Configuration
 
-If you're not using an AMS or multi-material system, you can tell HelixScreen what filament is loaded by configuring an **external spool**. Tap the spool icon on the Filament panel to set the material, color, and brand. If Spoolman is configured, you can also link to a specific Spoolman spool. To take the spool off again, open it and tap **Remove**. The external spool is saved on the printer, in Moonraker's database, so every screen connected to the printer sees the same spool, and a change made on one shows on the others within about ten seconds. Whether OrcaSlicer sees it depends on your filament system: see [Filament Sync with OrcaSlicer](orca-filament-sync.md#which-systems-sync). A spool whose filament carries a tuned pressure advance applies it when it becomes active; see [Pressure advance per filament](filament-tracking.md#pressure-advance-per-filament).
+If you're not using an AMS or multi-material system, you can tell HelixScreen what filament is loaded by configuring an **external spool**. Tap the spool icon on the Filament panel to set the material, color, and brand. If Spoolman is configured, you can also link to a specific Spoolman spool. To take the spool off again, open it and tap **Remove**. Putting this spool into a lane also clears it here. **Undo** on the message puts both back. The external spool is saved on the printer, in Moonraker's database, so every screen connected to the printer sees the same spool, and a change made on one shows on the others within about ten seconds. Whether OrcaSlicer sees it depends on your filament system: see [Filament Sync with OrcaSlicer](orca-filament-sync.md#which-systems-sync). A spool whose filament carries a tuned pressure advance applies it when it becomes active; see [Pressure advance per filament](filament-tracking.md#pressure-advance-per-filament).
 
 Once configured, the external spool information is used throughout the UI:
 
@@ -289,7 +289,7 @@ Spoolman is an optional filament-inventory server. Once it's connected, the AMS 
 - Tap a slot's **Choose Spool** to put a saved spool in the slot. See [Editing Filament Properties](#editing-filament-properties) and the [Slot Context Menu](#slot-context-menu)
 - Add a slot's spool to Spoolman in one tap, and archive a spool that ran out when you clear its slot. See [Filament Tracking & Spoolman](filament-tracking.md#adding-a-slots-spool-to-spoolman)
 
-Connecting a server, the full spool-inventory panel, the new-spool wizard, and how remaining weight is tracked all live on their own page: **[Filament Tracking & Spoolman](filament-tracking.md)**.
+Connecting a server, the full spool-inventory panel, adding spools, and how remaining weight is tracked all live on their own page: **[Filament Tracking & Spoolman](filament-tracking.md)**.
 
 ---
 

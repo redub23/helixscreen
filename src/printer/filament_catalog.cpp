@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "filament_catalog.h"
 
+#include "color_utils.h"
 #include "core/data_root_resolver.h"
 #include "core/file_io.h"
 #include "core/text_io.h"
@@ -452,6 +453,97 @@ std::string FilamentCatalog::generic_orca_id_for(std::string_view material,
     if (std::string id = orca_id_for(bundled_product_id("Generic", material)); !id.empty())
         return id;
     return orca_id_for(bundled_product_id("Generic", match_type));
+}
+
+namespace {
+/// @p word as is_derived_color_name() spells it: "GREY" is "Gray".
+std::string color_word(std::string_view word) {
+    std::string out;
+    for (const unsigned char c : word)
+        out.push_back(static_cast<char>(out.empty() ? std::toupper(c) : std::tolower(c)));
+    return out == "Grey" ? "Gray" : out;
+}
+
+/// Whether @p text has a letter bundled_product_id() would drop. Latin-1 signs (the no-break
+/// space, the registered sign) and U+2000 to U+2BFF (punctuation, the trademark sign) are none.
+bool has_non_ascii_letter(std::string_view text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0xC0) // ASCII, or the rest of a sign
+            continue;
+        const auto next = i + 1 < text.size() ? static_cast<unsigned char>(text[i + 1]) : 0;
+        if (c != 0xC2 && !(c == 0xE2 && next < 0xB0))
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::string> slug_words(const std::string& slug) {
+    std::vector<std::string> out;
+    for (size_t at = 0; at < slug.size();) {
+        const size_t end = std::min(slug.find('-', at), slug.size());
+        out.push_back(slug.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+} // namespace
+
+std::string FilamentCatalog::orca_id_for_name(std::string_view brand, std::string_view name,
+                                              const std::string& material,
+                                              const std::string& match_type) {
+    if (brand.empty() || material.empty() || has_non_ascii_letter(name) ||
+        has_non_ascii_letter(material))
+        return {};
+    if (name.size() > brand.size() && name[brand.size()] == ' ' &&
+        tio::equals_ignore_case(name.substr(0, brand.size()), brand))
+        name.remove_prefix(brand.size() + 1);
+
+    std::vector<std::string_view> words;
+    for (size_t at = 0; (at = name.find_first_not_of(' ', at)) != std::string_view::npos;) {
+        const size_t end = std::min(name.find(' ', at), name.size());
+        words.push_back(name.substr(at, end - at));
+        at = end;
+    }
+    const auto join = [&](size_t from, size_t to, bool as_color) {
+        std::string out;
+        for (size_t i = from; i < to; ++i) {
+            if (!out.empty())
+                out.push_back(' ');
+            out += as_color ? color_word(words[i]) : std::string(words[i]);
+        }
+        return out;
+    };
+    // What folding @p material to its family drops: "plus" of "PLA+", "silk" of "PLA Silk".
+    std::vector<std::string> variant = slug_words(bundled_product_id({}, material));
+    for (const std::string& kept : slug_words(bundled_product_id({}, match_type)))
+        variant.erase(std::remove(variant.begin(), variant.end(), kept), variant.end());
+    const auto product = [&](size_t from, size_t to) -> std::string {
+        const std::string words_named = join(from, to, false);
+        const std::string id = bundled_product_id(brand, words_named);
+        const auto named = slug_words(bundled_product_id({}, words_named));
+        const bool names_variant =
+            std::all_of(variant.begin(), variant.end(), [&](const std::string& word) {
+                return std::find(named.begin(), named.end(), word) != named.end();
+            });
+        const bool same_material =
+            facts_for(id, material) || (names_variant && facts_for(id, match_type));
+        return same_material ? orca_id_for(id) : std::string{};
+    };
+
+    // The most words first: a product may carry a color word in its own name.
+    if (std::string id = product(0, words.size()); !id.empty())
+        return id;
+    for (size_t cut = 1; cut < words.size(); ++cut) {
+        if (helix::is_derived_color_name(join(0, cut, true)))
+            if (std::string id = product(cut, words.size()); !id.empty())
+                return id;
+        const size_t keep = words.size() - cut;
+        if (helix::is_derived_color_name(join(keep, words.size(), true)))
+            if (std::string id = product(0, keep); !id.empty())
+                return id;
+    }
+    return {};
 }
 
 std::map<std::string, std::string> FilamentCatalog::load_user_orca_type_map() {

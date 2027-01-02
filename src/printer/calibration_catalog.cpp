@@ -4,7 +4,6 @@
 #include "bed_mesh_probe_time.h"
 #include "calibration_routines.h"
 #include "first_layer_coach.h"
-#include "pa_tuning.h"
 #include "printer_profile_state.h"
 #include "translation_loader.h"
 
@@ -37,6 +36,8 @@ constexpr size_t kBuiltinCount = kStepCount - kRoutineCount;
 
 // clang-format off
 constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
+    {StepKind::LoadCell, "load_cell", TR_NOOP("Load cell"), Tier::OnRequest, 5,
+     false, false, false, true, kPrereqBedClear},
     {StepKind::ZOffset, "z_offset", TR_NOOP("Z offset"), Tier::Recommended, 5,
      false, false, true, false, kPrereqBedClear | kPrereqBuildPlate},
     {StepKind::Heaters, "heaters", TR_NOOP("Heaters"), Tier::Recommended, 10,
@@ -56,7 +57,7 @@ constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
     {StepKind::VerticalArtifact, "vertical_artifact", TR_NOOP("Vertical artifact compensation"),
      Tier::OnRequest, 10, false, true, true, false, kPrereqBedClear},
     {StepKind::PressureAdvanceTuning, "pa_tuning", TR_NOOP("Pressure advance tuning"),
-     Tier::OnRequest, 15, true, false, true, true,
+     Tier::OnRequest, 13, true, false, true, true,
      kPrereqBedClear | kPrereqBuildPlate | kPrereqFilamentLoaded},
     {StepKind::FirstLayerCoach, "first_layer_coach", TR_NOOP("First-layer coach"),
      Tier::OnRequest, 20, true, false, true, true,
@@ -145,6 +146,8 @@ bool applies(const StepRow& row, const CatalogInputs& in) {
         return in.max_flow_test_fits;
     case StepKind::WallSpeed:
         return in.wall_speed_test_fits;
+    case StepKind::LoadCell:
+        return in.load_cell_calibrated.has_value();
     }
     return false;
 }
@@ -250,11 +253,8 @@ std::vector<StepInfo> applicable_steps(const CatalogInputs& in) {
         s.power_cycle = row.power_cycle;
         s.order = order;
         if (row.kind == StepKind::PressureAdvanceTuning) {
-            // The printer prints the tower on its own; the owner judges it.
-            const TimeEstimate t =
-                linear_pa_tower_estimate(pa::estimate_print_seconds(pa::TestPrintParams{}));
-            s.minutes = t.total_minutes();
-            s.hands_minutes = t.hands_minutes;
+            // The printer prints the Vs on its own; the owner picks one.
+            s.hands_minutes = kPaTowerJudgeMinutes;
         }
         if (row.kind == StepKind::FirstLayerCoach) {
             // The user watches the whole print, ready to back off.
@@ -277,6 +277,10 @@ std::vector<StepInfo> applicable_steps(const CatalogInputs& in) {
             if (id == row.id) {
                 s.tier = tier;
             }
+        }
+        // Z will not home on an uncalibrated load cell, whatever the database says.
+        if (row.kind == StepKind::LoadCell && !*in.load_cell_calibrated) {
+            s.tier = Tier::Required;
         }
         if (row.kind == StepKind::Heaters) {
             // Tuning that works needs no new run; only a heater with none does.
@@ -415,11 +419,6 @@ TimeEstimate nonlinear_pa_run_estimate(int towers, int print_seconds) {
 TimeEstimate first_layer_coach_estimate(int print_seconds) {
     const int print_minutes = (std::max(0, print_seconds) + 59) / 60;
     return {kPaTowerHeatHomeMinutes, print_minutes + kCoachJudgeMinutes};
-}
-
-TimeEstimate linear_pa_tower_estimate(int print_seconds) {
-    const int print_minutes = (std::max(0, print_seconds) + 59) / 60;
-    return {print_minutes + kPaTowerHeatHomeMinutes, kPaTowerJudgeMinutes};
 }
 
 std::vector<TierOverride>

@@ -45,7 +45,7 @@ curl -sSL https://releases.helixscreen.org/install.sh | R2_CHANNEL=beta sh
 Or name the beta you want:
 
 ```bash
-curl -sSL https://releases.helixscreen.org/install.sh | sh -s -- --version v1.2.0-beta.8
+curl -sSL https://releases.helixscreen.org/install.sh | sh -s -- --version v1.2.0-beta.9
 ```
 
 A new install from a beta package starts on the Beta channel. An existing install keeps the channel you picked on the screen. Printers without `curl` use the installer in their install folder, as in [Update from a Terminal](../UPGRADING.md#update-from-a-terminal).
@@ -113,7 +113,7 @@ HelixScreen also has a hidden switch for features that are not ready to show eve
 
 To turn it on or off, tap **Current Version** seven times in **Settings > Help & About > About**. Each tap has to come within two seconds of the one before, the screen counts down the last three, and a message reads **Beta features: ON** or **Beta features: OFF**. You can also set `"beta_features": true` in `settings.json`.
 
-No feature needs the switch right now. Everything it once held is available to everyone: the Dev update channel, the sound system, the calibration tools (PID, MPC, input shaper, Z offset, probe management, belt balance, pressure advance and tool offsets), the spool wizard, the G-code console, timelapse, the macro browser, pausing at a layer, choosing lanes to dry, the HelixPrint plugin prompt and multi-printer management.
+No feature needs the switch right now. Everything it once held is available to everyone: the Dev update channel, the sound system, the calibration tools (PID, MPC, input shaper, Z offset, probe management, belt balance, pressure advance and tool offsets), the G-code console, timelapse, the macro browser, pausing at a layer, choosing lanes to dry, the HelixPrint plugin prompt and multi-printer management.
 
 ---
 

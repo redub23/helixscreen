@@ -46,7 +46,7 @@ Files you slice in OrcaSlicer can be sent straight to your printer over the netw
 In OrcaSlicer:
 
 1. Open **Printer Settings** (the gear next to your printer profile), then **Connection** (or the printer/network icon in the device area).
-2. Set the host type to **Moonraker (Klipper)**.
+2. Set the host type to **Moonraker (Klipper)**. This sends prints only; to sync spools too, also set [Printer Agent](orca-filament-sync.md#set-printer-agent-to-moonraker).
 3. Enter your printer's address, the same IP or hostname your printer's web interface (Mainsail or Fluidd) uses, for example `http://192.168.1.50` or `http://myprinter.local`.
 4. **API key** (only if your Moonraker requires one): paste the key from your Moonraker config. Most home setups can leave this blank on OrcaSlicer 2.5. On 2.4, a blank key breaks filament sync even though uploads work; see [Troubleshooting](../TROUBLESHOOTING.md#orcaslicer-doesnt-pick-up-your-slot-colors-or-materials).
 5. Click **Test**. OrcaSlicer confirms it can reach the printer.
@@ -161,6 +161,8 @@ The manual commands above come from the U1 firmware and have not been tested end
 2. Review and set pre-print options
 3. Tap **Print**
 
+If the file is still being read when you tap, the button shows **Checking file…** and the print goes on by itself once the checks are in, or after a minute at most; leaving the page cancels it.
+
 On larger screens, a line above the Print button (for example "~6 min prep time") estimates how long the printer will take to get ready before the first layer. It counts heating from the current temperatures up to the file's first-layer temperatures, plus homing and the other pre-print steps. After your first print it learns how long your own printer takes for everything except heating, and keeps separate timings for a cold bed and an already-warm one. Heating is worked out fresh for each print from the temperatures that print needs, so a hot material such as ASA gets a longer estimate than a quick PLA print, even right after one.
 
 Changing a pre-print option updates the estimate straight away:
@@ -185,7 +187,7 @@ When you open a file, HelixScreen compares it with your printer's own limits and
 | Uses a tool the printer doesn't have | For example T0, T1 and T2 on a two-extruder printer with no filament system | Blocked when the file uses more tools than the printer has extruders. A warning with **Start Anyway** when the file only numbers a tool past the last (T3 alone on a two-extruder printer) or tool macros, not extruders, give the printer's tool count. A single-extruder printer prints any file that uses one tool, whatever its number, since slicers number a one-filament file by its filament slot. Tools are counted from the tool changes the file actually sends, so a multicolor file sliced with manual filament changes (the printer pauses for you to swap filament) prints on a single-extruder printer, as long as the slicer marked each change (OrcaSlicer's **Manual Filament Change** does). A file that changes tools through a macro (such as `SELECT_TOOL`), or only pauses between colors, is judged on the colors it uses. Without the HelixPrint plugin, the screen reads the whole file for its tool changes when the number of filaments alone would stop it, so such a file can take a moment longer to start |
 | Sliced for a different nozzle size | The slicer assumed a 0.6 mm nozzle and the printer is set up for 0.4 mm | Warning, with **Start Anyway**. A print another app starts gets the same warning once it is running, with **Cancel Print** and **Keep Printing** |
 | Sliced for a High Flow nozzle on a standard one | The slicer assumed a High Flow nozzle and the printer reports a standard one | Warning, with **Start Anyway** |
-| Sliced for a standard nozzle on a High Flow one | The slicer assumed a standard nozzle and the printer reports High Flow | Warning, with **Start Anyway** |
+| Sliced for a standard nozzle on a High Flow one | The slicer assumed a standard nozzle and the printer reports High Flow. Not shown when the slicer profile only offers Standard | Warning, with **Start Anyway** |
 | Sliced for a different printer | The slicer profile names another printer model (not your own preset name) | Shown in the card only; Print is not interrupted. **Settings > Printing > Warn about another printer's files** turns it off |
 
 On a Creality K1, K1C or K1 Max with the CFS upgrade, the CFS takes 5 mm of the bed's Y travel, so the check allows 5 mm less in Y while the CFS is connected.
@@ -407,7 +409,7 @@ Tap **Tune** during a print to open **Print Tuning**. On an ultrawide or tall po
 
 > **Note:** Volumetric flow uses the filament diameter set in your printer's `[extruder]` section, and 1.75 mm when none is set.
 
-**Pressure advance.** This line shows the pressure advance the printer reports for the active extruder and where it came from (the print file, a lane, the filament, the material, the printer default, or set by hand); see [Pressure advance per filament](filament-tracking.md#pressure-advance-per-filament). Tap it to change it. Like speed and flow, a change lasts until the printer restarts or something else sets it (many slicers set it at the start of each print). While a [pressure advance test tower](calibration.md#pressure-advance-tuning-test-tower) is printing, a **Tuner** button on that screen takes you back to the full-screen tuner.
+**Pressure advance.** This line shows the pressure advance the printer reports for the active extruder and where it came from (the print file, a lane, the filament, the material, the printer default, or set by hand); see [Pressure advance per filament](filament-tracking.md#pressure-advance-per-filament). Tap it to change it. Like speed and flow, a change lasts until the printer restarts or something else sets it (many slicers set it at the start of each print).
 
 **More Z-Offset controls.** Tap the Z-Offset tile anywhere but its buttons for a larger ruler, the saved offset and, on a tool changer, which tool to adjust (see [Z-Offset / Baby Steps](#z-offset--baby-steps)).
 

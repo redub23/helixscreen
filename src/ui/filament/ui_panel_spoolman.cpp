@@ -119,7 +119,7 @@ void SpoolmanPanel::register_callbacks() {
                  return;
              }
 #if !defined(HELIX_PLATFORM_ESP32)
-             panel.add_spool();
+             panel.add_spool_by_hand();
 #endif
          }},
         {"on_spoolman_search_changed",
@@ -265,7 +265,7 @@ void SpoolmanPanel::on_activate() {
     } else {
         // Uncovered (an edit saved, a print ended): the same list again, reloaded where it
         // stands, under the same filters.
-        preserve_scroll_ = true;
+        preserve_scroll_ = !std::exchange(show_top_, false);
         load_spools(/*quiet=*/true);
     }
 
@@ -692,13 +692,13 @@ helix::ui::SpoolRowChoice SpoolmanPanel::row_choice(const SpoolInfo& spool) cons
     if (spool.id <= 0) {
         return choice;
     }
-    const int lane = helix::ui::spool_change::lane_holding_spool(spool.link(), place.slot_index);
-    if (lane >= 0) {
-        const bool pinned =
-            place.slot_index != helix::ui::kSpoolTargetSlot && helix::ui::lane_feeds_print(lane);
+    const int holder = helix::ui::spool_holder(spool.link(), place.slot_index);
+    if (holder != -1) {
+        const bool pinned = place.slot_index != helix::ui::kSpoolTargetSlot &&
+                            helix::ui::holder_feeds_print(holder);
         choice.held_in =
             fmt::format(fmt::runtime(pinned ? lv_tr("in {}, feeding the print") : lv_tr("in {}")),
-                        helix::ui::active_place_label(lane));
+                        helix::ui::active_place_label(holder));
     }
     return choice;
 }

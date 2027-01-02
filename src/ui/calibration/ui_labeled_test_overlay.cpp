@@ -16,6 +16,7 @@
 #include "filament_database.h"
 #include "json_utils.h"
 #include "moonraker_history_api.h"
+#include "nozzle_size.h"
 #include "pa_tower_start.h"
 #include "print_area.h"
 #include "print_job_state.h"
@@ -24,7 +25,9 @@
 #include "printer_network_state.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "translation_loader.h"
+#include "tune_controller.h"
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
@@ -48,6 +51,8 @@ constexpr double kSameStartS = 1.0;
 /// How far a labeled piece's place in the file and the reported progress may differ.
 constexpr int kProgressMargin = 2;
 constexpr int kFullFactor = 100;
+/// The printer reports a pressure advance it has set within this, in ms.
+constexpr uint32_t kReportedWithinMs = 3000;
 
 /// RAW_PRINT_STATE_OK: the printer's own job, whoever started it.
 PrintJobState job_state() {
@@ -285,8 +290,8 @@ void LabeledTestOverlay::type_end(End end) {
     ui_keypad_config_t config{};
     config.min_value = static_cast<float>(takes.min);
     config.max_value = static_cast<float>(takes.max);
-    config.allow_decimal = takes.tenths;
-    config.max_fraction_digits = takes.tenths ? 1 : 0;
+    config.allow_decimal = takes.decimals > 0;
+    config.max_fraction_digits = takes.decimals;
     config.title_label = end == End::Low ? lv_tr("Lowest") : lv_tr("Highest");
     config.unit_label = takes.unit;
     // The keypad covers this screen, which ends lifetime_; object_lifetime_ goes on.
@@ -318,7 +323,17 @@ tuning::GeneratedPrint LabeledTestOverlay::params(const tuning::MachineSetup& ma
         p.max_accel_mm_s2 = accel->own();
     }
     p.max_velocity_mm_s = lv_subject_get_int(state.motion_state().get_max_velocity_subject());
+    complete(p);
+    if (const auto own = own_while_putting_back(p.heater); own && p.pressure_advance) {
+        p.pressure_advance = own;
+    }
     return p;
+}
+
+bool LabeledTestOverlay::run_is_this_hotend() const {
+    return run_.head == std::max(0, printer_.machine_setup().tool) &&
+           std::fabs((run_.nozzle_mm > 0.0 ? run_.nozzle_mm : nozzle_size::kDefaultNozzleMm) -
+                     params().nozzle_diameter_mm) < 0.01;
 }
 
 tuning::GeneratedPrint LabeledTestOverlay::params() const {
@@ -393,7 +408,7 @@ void LabeledTestOverlay::refresh_limit(std::function<void()> done) {
 
 bool LabeledTestOverlay::can_print(const std::vector<double>& values) {
     const auto machine = printer_.machine_setup();
-    const auto refused = printer_.refusal(plan(machine, values).has_value(), true);
+    const auto refused = printer_.refusal(plan(machine, values).has_value(), true, true);
     if (printer_.preparing() || refused != ToolpathRefusal::Ok) {
         if (refused != ToolpathRefusal::Ok) {
             set_error(refusal_text(refused, machine.macros));
@@ -429,7 +444,7 @@ void LabeledTestOverlay::begin_print(const std::vector<double>& values) {
     error_text_.clear();
     const auto machine = printer_.machine_setup();
     const auto planned = plan(machine, values);
-    if (printer_.refusal(planned.has_value(), true) != ToolpathRefusal::Ok) {
+    if (printer_.refusal(planned.has_value(), true, true) != ToolpathRefusal::Ok) {
         if (!planned) {
             error_text_ = range_changed_text();
         }
@@ -440,6 +455,20 @@ void LabeledTestOverlay::begin_print(const std::vector<double>& values) {
     next_ = Record{};
     next_->run = Run{values, printer_.material(), printer_.catalog_id(), std::max(0, machine.tool),
                      !printer_.lane() && printer_.catalog_id().empty()};
+    next_->run.extruder = machine.heater;
+    next_->run.own_pressure_advance = params(machine).pressure_advance;
+    next_->run.nozzle_mm =
+        nozzle_size::nozzle_on_extruder(get_printer_state(), machine.heater).value_or(0.0);
+    const auto& ams = AmsState::instance();
+    if (const auto from = printer_.lane()) {
+        next_->run.slot = from->slot_index;
+    } else if (const auto feeding = ams.lane_feeding_tool(machine.tool)) {
+        next_->run.slot = feeding->slot;
+    }
+    const auto spool = next_->run.slot >= 0
+                           ? std::optional(ams.get_backend()->get_slot_info(next_->run.slot))
+                           : ams.get_external_spool_info();
+    next_->run.spool_id = spool ? std::max(0, spool->spoolman_id) : 0;
     if (planned->first_piece_seconds) {
         next_->partial = Record::Partial{*planned->first_piece_seconds, 100};
     }
@@ -498,6 +527,7 @@ bool LabeledTestOverlay::same_printer() {
     printer_id_ = id;
     record_.reset();
     next_.reset();
+    putting_back_.reset();
     live_ = false;
     ++settle_gen_;
     offer();
@@ -509,7 +539,8 @@ void LabeledTestOverlay::on_printing() {
         // After a break in the connection the job may be another one of the same name. The part
         // before it is gone either way.
         live_ = start_seen_;
-        record_ = live_ ? std::move(next_) : std::nullopt;
+        next_->spoiled = !live_;
+        record_ = live_ || next_->run.own_pressure_advance ? std::move(next_) : std::nullopt;
         next_.reset();
         ++settle_gen_;
         store();
@@ -549,11 +580,15 @@ void LabeledTestOverlay::check_print() {
     auto& print = get_printer_state().print_state();
     const int progress = lv_subject_get_int(print.get_print_progress_subject());
     // The file sets both factors to 100% before its first piece, and an end macro may set its own.
+    if (record_->spoiled) {
+        return;
+    }
     if (progress >= record_->pieces_from && progress < record_->pieces_to && !full_factors()) {
         spdlog::warn("{} The speed or flow factor changed during the print", test_.log_tag);
         error_text_ = lv_tr("The speed or flow was changed during the print, so its numbers are "
                             "wrong. Print it again.");
-        record_.reset();
+        record_->spoiled = true;
+        record_->judgeable = false;
     } else if (!record_->judgeable && record_->partial &&
                // The duration runs through a start macro's purge and a filament change, in which
                // the file does not advance.
@@ -573,9 +608,14 @@ void LabeledTestOverlay::finish(bool completed) {
     live_ = false;
     ++settle_gen_;
     if (record_) {
+        if (!completed) {
+            put_back_pressure_advance();
+        }
         // A canceled print may still answer, by the pieces it laid.
-        record_->judgeable = record_->judgeable || completed;
-        error_text_ = record_->judgeable ? std::string() : cut_short_text();
+        record_->judgeable = !record_->spoiled && (record_->judgeable || completed);
+        if (!record_->spoiled) {
+            error_text_ = record_->judgeable ? std::string() : cut_short_text();
+        }
         if (!record_->judgeable) {
             record_.reset();
         }
@@ -614,6 +654,9 @@ void LabeledTestOverlay::settle() {
     IMoonrakerAPI* api = get_moonraker_api();
     if (!api || live_) {
         return; // what this app sees of the job is newer than anything stored
+    }
+    if (putting_back_ && putting_back_->failed && !printer_has_job(job_state())) {
+        send_put_back();
     }
     const auto take = [this, gen = ++settle_gen_](std::optional<Record> stored) {
         if (gen == settle_gen_ && same_printer()) {
@@ -666,14 +709,79 @@ void LabeledTestOverlay::look_up_job() {
             }));
 }
 
+void LabeledTestOverlay::put_back_pressure_advance() {
+    Run& run = record_->run;
+    if (const auto own = std::exchange(run.own_pressure_advance, std::nullopt)) {
+        putting_back_ = PutBack{run.extruder, *own, run.values};
+        send_put_back();
+    }
+}
+
+void LabeledTestOverlay::send_put_back() {
+    const auto own = own_while_putting_back(putting_back_->extruder);
+    if (!own) {
+        putting_back_.reset();
+        return;
+    }
+    spdlog::info("{} Putting pressure advance back to {:.4f}", test_.log_tag, *own);
+    putting_back_->failed = false;
+    putting_back_->done_at.reset();
+    tune::set_pressure_advance(
+        get_moonraker_api(), putting_back_->extruder, static_cast<float>(*own),
+        object_lifetime_.bg_cb("LabeledTestOverlay::put_back", [this](tune::SendResult result) {
+            if (putting_back_ && result == tune::SendResult::Failed) {
+                putting_back_->failed = true;
+            } else if (putting_back_ && result == tune::SendResult::Done) {
+                putting_back_->done_at = lv_tick_get();
+            }
+        }));
+}
+
+std::optional<double> LabeledTestOverlay::owns_pressure_advance(const std::string& extruder,
+                                                                double k) {
+    std::optional<double> before;
+    if (record_ && record_->run.extruder == extruder && record_->run.own_pressure_advance) {
+        before = std::exchange(record_->run.own_pressure_advance, k);
+        store();
+    }
+    if (putting_back_ && putting_back_->extruder == extruder) {
+        before = std::exchange(putting_back_->own, k);
+    }
+    return before;
+}
+
+std::optional<double>
+LabeledTestOverlay::own_while_putting_back(const std::string& extruder) const {
+    if (!putting_back_ || putting_back_->extruder != extruder ||
+        (putting_back_->done_at && lv_tick_elaps(*putting_back_->done_at) > kReportedWithinMs)) {
+        return std::nullopt;
+    }
+    const auto now = get_printer_state().temperature_state().extruder_pressure_advance(extruder);
+    const auto same = [now](double k) { return std::fabs(k - static_cast<double>(*now)) < 5e-5; };
+    // Any other value is one somebody has set since.
+    return now && !same(putting_back_->own) &&
+                   std::any_of(putting_back_->values.begin(), putting_back_->values.end(), same)
+               ? std::optional(putting_back_->own)
+               : std::nullopt;
+}
+
 void LabeledTestOverlay::judge(const std::vector<PrintHistoryJob>& jobs) {
     const auto* job = newest_of(jobs, test_.filename);
+    const bool running = printer_has_job(job_state());
+    double& start = record_->run.job_start;
+    if (record_->spoiled && !live_ && !running) {
+        const bool newer = job && start > 0.0 && job->start_time >= start + kSameStartS;
+        if (!newer && !(job && job->status == PrintJobStatus::COMPLETED)) {
+            put_back_pressure_advance();
+        }
+        record_.reset();
+        store();
+        return;
+    }
     if (!job) {
         return;
     }
     const bool in_progress = job->status == PrintJobStatus::IN_PROGRESS;
-    const bool running = printer_has_job(job_state());
-    double& start = record_->run.job_start;
     if (live_) {
         if (start <= 0.0 && in_progress && running) {
             start = job->start_time;
@@ -681,7 +789,13 @@ void LabeledTestOverlay::judge(const std::vector<PrintHistoryJob>& jobs) {
         }
         return;
     }
+    // Its file never reached the line that puts the pressure advance back.
+    const bool ended_early = !running && job->status != PrintJobStatus::COMPLETED;
     if (start <= 0.0) {
+        if (ended_early && record_->run.own_pressure_advance) {
+            put_back_pressure_advance();
+            store();
+        }
         return;
     }
     if (std::fabs(job->start_time - start) < kSameStartS) {
@@ -693,9 +807,15 @@ void LabeledTestOverlay::judge(const std::vector<PrintHistoryJob>& jobs) {
         } else if (job->status == PrintJobStatus::COMPLETED && !record_->judgeable) {
             record_->judgeable = true;
             store();
+        } else if (ended_early && !in_progress && record_->run.own_pressure_advance) {
+            put_back_pressure_advance();
+            store();
         }
     } else if (job->start_time > start) {
         spdlog::info("{} A newer part was printed over the last one", test_.log_tag);
+        if (ended_early) {
+            put_back_pressure_advance();
+        }
         record_.reset();
         if (!running) {
             store(); // while it runs, the app that started it may be storing its record
@@ -737,6 +857,14 @@ LabeledTestOverlay::parse(const nlohmann::json& doc) const {
     run.head = std::max(0, json_util::safe_int(doc, "head"));
     run.from_button = json_util::safe_bool(doc, "from_button");
     run.job_start = json_util::safe_double(doc, "job_start");
+    run.extruder = json_util::safe_string(doc, "extruder");
+    if (const double own = json_util::safe_double(doc, "own_pressure_advance", -1.0); own >= 0.0) {
+        run.own_pressure_advance = own;
+    }
+    run.nozzle_mm = json_util::safe_double(doc, "nozzle_mm");
+    run.slot = json_util::safe_int(doc, "slot", -1);
+    run.spool_id = json_util::safe_int(doc, "spool_id");
+    record.spoiled = json_util::safe_bool(doc, "spoiled");
     record.judgeable = json_util::safe_bool(doc, "judgeable");
     record.pieces_from = json_util::safe_int(doc, "pieces_from");
     record.pieces_to = json_util::safe_int(doc, "pieces_to", 100);
@@ -760,11 +888,25 @@ void LabeledTestOverlay::store() {
         return;
     }
     const Run& run = record_->run;
-    nlohmann::json doc = {{test_.db_values, run.values},     {"material", run.material},
-                          {"catalog_id", run.catalog_id},    {"head", run.head},
-                          {"from_button", run.from_button},  {"job_start", run.job_start},
-                          {"judgeable", record_->judgeable}, {"pieces_from", record_->pieces_from},
+    nlohmann::json doc = {{test_.db_values, run.values},
+                          {"material", run.material},
+                          {"catalog_id", run.catalog_id},
+                          {"head", run.head},
+                          {"from_button", run.from_button},
+                          {"job_start", run.job_start},
+                          {"nozzle_mm", run.nozzle_mm},
+                          {"judgeable", record_->judgeable},
+                          {"slot", run.slot},
+                          {"spool_id", run.spool_id},
+                          {"spoiled", record_->spoiled},
+                          {"pieces_from", record_->pieces_from},
                           {"pieces_to", record_->pieces_to}};
+    if (!run.extruder.empty()) {
+        doc["extruder"] = run.extruder;
+    }
+    if (run.own_pressure_advance) {
+        doc["own_pressure_advance"] = *run.own_pressure_advance;
+    }
     if (record_->partial) {
         doc["partial"] = {{"seconds", record_->partial->seconds},
                           {"percent", record_->partial->percent}};
@@ -839,7 +981,7 @@ void LabeledTestOverlay::publish() {
     const auto machine = printer_.machine_setup();
     const auto ends = range();
     const auto planned = plan(machine, values_over(ends));
-    const auto refused = printer_.refusal(planned.has_value(), true);
+    const auto refused = printer_.refusal(planned.has_value(), true, true);
     const bool busy = printer_.preparing();
     // Why it cannot print now outranks why the last try failed.
     const std::string message =

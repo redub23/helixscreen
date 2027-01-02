@@ -2000,6 +2000,22 @@
       },
       "inherits": "lv_obj"
     },
+    "pa_pattern": {
+      "attributes": {
+        "look": {
+          "type": "string"
+        }
+      },
+      "inherits": "lv_obj"
+    },
+    "pa_tip": {
+      "attributes": {
+        "look": {
+          "type": "string"
+        }
+      },
+      "inherits": "lv_obj"
+    },
     "pa_tower": {
       "attributes": {},
       "inherits": "lv_obj"
@@ -3240,6 +3256,8 @@
     "belt_gap_gauge",
     "belt_path_sketch",
     "heater_response_sketch",
+    "pa_pattern",
+    "pa_tip",
     "pa_tower",
     "pluck_animation",
     "rotation_distance_sketch",
@@ -3359,6 +3377,12 @@
     "ams_edit_multi_dot_size_micro",
     "ams_edit_multi_dot_size_small",
     "ams_edit_multi_dot_size_tiny",
+    "ams_edit_notes_h",
+    "ams_edit_notes_h_large",
+    "ams_edit_notes_h_medium",
+    "ams_edit_notes_h_micro",
+    "ams_edit_notes_h_small",
+    "ams_edit_notes_h_tiny",
     "ams_edit_preview_h",
     "ams_edit_preview_h_large",
     "ams_edit_preview_h_medium",
@@ -3389,6 +3413,12 @@
     "ams_edit_step_hit_micro",
     "ams_edit_step_hit_small",
     "ams_edit_step_hit_tiny",
+    "ams_edit_swatch_size",
+    "ams_edit_swatch_size_large",
+    "ams_edit_swatch_size_medium",
+    "ams_edit_swatch_size_micro",
+    "ams_edit_swatch_size_small",
+    "ams_edit_swatch_size_tiny",
     "ams_edit_tag_hit",
     "ams_edit_tag_hit_large",
     "ams_edit_tag_hit_medium",
@@ -4351,6 +4381,8 @@
     "flc_answer_half_h_small",
     "flc_answer_half_h_tiny",
     "flc_answer_half_h_xlarge",
+    "float_shadow_opa",
+    "float_shadow_width",
     "focus",
     "font_body",
     "font_body_bold",
@@ -5001,27 +5033,6 @@
     "pa_tower_w_small",
     "pa_tower_w_tiny",
     "pa_tower_w_xlarge",
-    "pa_tune_nudge_h",
-    "pa_tune_nudge_h_large",
-    "pa_tune_nudge_h_medium",
-    "pa_tune_nudge_h_micro",
-    "pa_tune_nudge_h_small",
-    "pa_tune_nudge_h_tiny",
-    "pa_tune_nudge_h_xlarge",
-    "pa_tune_nudge_w",
-    "pa_tune_nudge_w_large",
-    "pa_tune_nudge_w_medium",
-    "pa_tune_nudge_w_micro",
-    "pa_tune_nudge_w_small",
-    "pa_tune_nudge_w_tiny",
-    "pa_tune_nudge_w_xlarge",
-    "pa_tune_value_font",
-    "pa_tune_value_font_large",
-    "pa_tune_value_font_medium",
-    "pa_tune_value_font_micro",
-    "pa_tune_value_font_small",
-    "pa_tune_value_font_tiny",
-    "pa_tune_value_font_xlarge",
     "panel_button_width",
     "pin_btn_height",
     "pin_dot_size",
@@ -5072,6 +5083,14 @@
     "ps_strip_button_tiny",
     "ps_strip_button_xlarge",
     "ps_strip_button_xxlarge",
+    "ps_strip_filament_line",
+    "ps_strip_filament_line_large",
+    "ps_strip_filament_line_medium",
+    "ps_strip_filament_line_micro",
+    "ps_strip_filament_line_small",
+    "ps_strip_filament_line_tiny",
+    "ps_strip_filament_line_xlarge",
+    "ps_strip_filament_line_xxlarge",
     "ps_strip_lanes_h",
     "ps_strip_lanes_h_large",
     "ps_strip_lanes_h_medium",

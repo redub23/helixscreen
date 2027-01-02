@@ -60,6 +60,10 @@ constexpr size_t kCancelPollLines = 2048;
 /// the viewer holds have to be written into each new mesh.
 static void install_3d_geometry(gcode_viewer_state_t* st,
                                 std::unique_ptr<helix::gcode::RibbonGeometry> geometry) {
+    // A renderer that gave up never draws it: the next draw turns this file to 2D.
+    if (st->renderer_->render_failed()) {
+        return;
+    }
     st->renderer_->set_prebuilt_geometry(std::move(geometry), st->gcode_file->filename);
     st->applied_3d.tool_colors.clear();
     apply_view_options(st);
@@ -618,7 +622,15 @@ static void ui_gcode_viewer_load_file_async(lv_obj_t* obj, const char* file_path
     // A sidecar belongs to this load whichever path it takes.
     const std::string layer_index_sidecar = std::move(st->layer_index_sidecar_);
     st->layer_index_sidecar_.clear();
-    const bool use_streaming = load_streams(st, file_size, /*log_override=*/true);
+    bool use_streaming = load_streams(st, file_size, /*log_override=*/true);
+#ifdef ENABLE_3D_RENDERER
+    // A mesh the GPU cannot draw is the largest allocation of a full load, so find out before
+    // building one. Without 3D the file may stream after all.
+    if (!use_streaming && st->render_settings_allow_3d() && st->renderer_ &&
+        !st->renderer_->ensure_ready()) {
+        use_streaming = load_streams(st, file_size, /*log_override=*/true);
+    }
+#endif
     spdlog::info("[GCode Viewer] File size: {}KB, streaming mode: {}", file_size / 1024,
                  use_streaming ? "ON" : "OFF");
 
@@ -1166,6 +1178,9 @@ bool helix::ui::gcode_viewer_adopt_handoff(lv_obj_t* dest_viewer, const std::str
 /// The result lands through the UpdateQueue: the geometry, or, when the budget
 /// refuses, the same per-file 2D fallback a refused initial load takes.
 void helix::gcode_viewer::start_on_demand_3d_build(gcode_viewer_state_t* st, lv_obj_t* obj) {
+    if (!st->renderer_->ensure_ready()) {
+        return; // the next draw turns this file to 2D
+    }
     const uint64_t gen = st->load_generation();
     const helix::gcode::ParsedGCodeFile* file = st->gcode_file.get();
     const uint32_t default_rgb = default_3d_extrusion_rgb();

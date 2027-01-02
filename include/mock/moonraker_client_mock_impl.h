@@ -154,6 +154,11 @@ class MoonrakerClientMock::Impl {
     double get_simulation_speedup() const;
     [[nodiscard]] helix::sim::SimSpeed sim_speed() const;
     bool arm_event_replay(const std::string& json_path);
+    /// print_stats.filename: "" before the first print.
+    [[nodiscard]] std::string print_filename() const {
+        std::lock_guard<std::mutex> lock(print_mutex_);
+        return print_filename_;
+    }
     MockPrintPhase get_print_phase() const {
         return print_phase_.load();
     }
@@ -1304,6 +1309,8 @@ class MoonrakerClientMock::Impl {
     [[nodiscard]] json m1d_config_sections(bool as_settings) const;
     /// The changer's state for those of @p objects that carry it.
     void append_m1d_status(json& status, const json& objects) const;
+    [[nodiscard]] bool has_load_cell_probe() const;
+    [[nodiscard]] json load_cell_status() const;
     [[nodiscard]] json m1d_nozzle_changer_status() const;
     [[nodiscard]] static double m1d_tool_offset(int tool, helix::Axis axis);
 
@@ -2857,6 +2864,8 @@ class MoonrakerClientMock::Impl {
     json material_zoffset_status_json() const;
     /// The config files the start_print_vars mode serves; empty otherwise.
     static std::map<std::string, std::string> material_zoffset_config_files();
+    /// A printer.cfg with [load_cell_probe], while HELIX_MOCK_PROBE_TYPE names that probe.
+    static std::map<std::string, std::string> load_cell_config_files();
     /// A Kalico printer still on PID (HELIX_MOCK_KALICO with
     /// HELIX_MOCK_KALICO_CONTROL=pid): a printer.cfg whose [extruder] the
     /// PID/MPC migration edits. Empty otherwise.
@@ -2927,6 +2936,14 @@ class MoonrakerClientMock::Impl {
     /// Set (or with 0 clear) a calibration's heater target, its temperature with it.
     void hold_heater_for_calibration(const std::string& heater, double target);
     GcodeResult gcode_save_config(const std::string& gcode);
+    /// The load cell calibration's commands; nullopt for anything else.
+    GcodeResult gcode_load_cell(const std::string& gcode);
+    /// The [load_cell_probe] options a restart or SAVE_CONFIG loaded.
+    void commit_load_cell(const std::map<std::string, std::string>& options);
+    bool load_cell_session_ = false;
+    bool load_cell_tared_ = false;
+    double load_cell_reading_ = 0.0;
+    double load_cell_counts_per_gram_ = 0.0;
     GcodeResult gcode_bed_mesh(const std::string& gcode);
     GcodeResult gcode_set_gcode_offset(const std::string& gcode);
     GcodeResult gcode_set_tool_parameter(const std::string& gcode);

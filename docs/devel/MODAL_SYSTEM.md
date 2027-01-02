@@ -505,9 +505,8 @@ to toggle. A test that needs the icon checks the shown glyph (`visible_glyphs()`
 `tests/unit/test_dialog_frame.cpp`), not a named `icon_*` widget.
 
 **When a dialog stays on `ui_dialog`.** Only when it is not a titled card with a body and
-buttons: `klipper_recovery_dialog` (its header
-row carries the error code and the X, and its message caps at `#dialog_content_recovery_max`).
-Such a dialog says why in its XML.
+buttons: `pin_entry_modal`, whose card changes width and puts its keypad beside the dots on the
+smallest screens, and whose keys would not show on the dialog color. It still takes `modal_header`. Such a dialog says why in its XML.
 
 ### `modal_button_row`
 
@@ -667,7 +666,7 @@ Pick the token by the card's chrome shape (values in `ui_xml/globals.xml`):
 |-------|------------|-------------|
 | `#dialog_content_max` | header + divider + scroll area + divider + ONE button row | `modal_dialog` |
 | `#dialog_content_pinned_max` | …plus ONE pinned block below the scroll area (a diagram, a status row) | `ams_loading_error_modal` |
-| `#dialog_content_recovery_max` | header + divider + scroll area + ONE button row, measured on that card | `klipper_recovery_dialog` |
+| `#dialog_content_recovery_max` | header + scroll area + ONE button row, on a card with a 2px border | `klipper_recovery_dialog`, set on its `dialog_frame-body` |
 
 The micro values carry the 44px `#modal_button_height` row in their measured chrome:
 `#dialog_content_pinned_max` is 103px there and `#dialog_content_recovery_max` 135px, with the
@@ -780,8 +779,7 @@ Each stack entry may carry a tag: empty for the app's own modals, the plugin id 
 plugin dialog or confirm (`ModalStack::set_tag`). `has_visible_untagged()` answers "is an
 app dialog up", and `top_visible_tag()` names the plugin whose dialog is on top. Plugin
 surfaces wait while any app cover is up, which `include/ui_presentation_gate.h#app_blocked`
-decides (untagged modals, the PIN pad's external cover, the lock screen, the abort and
-busy screens). App code never waits: an app modal always opens on top. The plugin side is
+decides (untagged modals, the lock screen, the abort and busy screens). App code never waits: an app modal always opens on top. The plugin side is
 `PLUGIN_DEVELOPMENT.md` §8, Presentation order.
 
 ### Why the stack records an owner
@@ -919,12 +917,12 @@ All three live in `ui_xml/runout_guidance_modal.xml` as `<bind_flag_if_eq>` /
 
 ### Modals with Keyboard Input (WiFi Password)
 
-Use `helix::ui::modal_register_keyboard()` to attach a keyboard to a textarea inside a modal:
+Use `helix::ui::modal_open_keyboard()` to focus a modal's text field and raise the keyboard for it:
 
 ```cpp
 void on_show() override {
     lv_obj_t* textarea = find_widget("password_input");
-    helix::ui::modal_register_keyboard(dialog(), textarea);
+    helix::ui::modal_open_keyboard(dialog(), textarea);
 }
 ```
 
