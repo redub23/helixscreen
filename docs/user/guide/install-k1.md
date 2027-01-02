@@ -111,7 +111,7 @@ The installer warns if Moonraker does not seem to be running. If you see that wa
 The [easy installer](https://helixscreen.org/installer/) works on a K1, K1C or K1 Max that already has root access and Moonraker (Simple AF or the Helper Script). On stock firmware, do Steps 1 to 3 first. It recognizes the model by the name the printer reports (`CR-K1`, `K1C` or `CR-K1 Max`) and stops on anything else. It signs in as `root` with the password `creality_2023`; if you changed it, type yours when asked.
 
 - **Install:** it leaves your firmware mod alone and installs HelixScreen into `/usr/data/helixscreen`, as Step 4 does.
-- **Update:** it follows the channel you are on and never installs an older version over a newer one.
+- **Update:** it follows the version you have (a stable release gets the newest stable, a beta the newest beta or stable) and never installs an older version over a newer one.
 - **Remove HelixScreen:** it backs up the printer to your computer, removes HelixScreen, restarts the printer and brings back GrumpyScreen or your Helper Script screen.
 - **Back up this printer** and **Restore from a backup:** print history, settings and config, kept on your computer.
 
@@ -142,6 +142,7 @@ Then the Home screen appears. Worth doing first:
   ![The Current Version row on the About screen](../../images/user/about-version-row.png)
 
 - **Run a bed mesh** from **Controls > Bed Mesh** (see [Calibration](calibration.md#bed-mesh)).
+- **Using OrcaSlicer with a CFS?** Change your printer profile's **Printer Agent** from **CrealityPrint** to **Moonraker**, so Orca gets your external spool and the exact products you picked. See [Filament Sync with OrcaSlicer](orca-filament-sync.md#set-printer-agent-to-moonraker).
 - **Have a CFS?** HelixScreen shows it on the Filament screen; see [Filament Management](filament.md).
 
 ---

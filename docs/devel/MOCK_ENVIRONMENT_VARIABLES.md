@@ -1789,8 +1789,8 @@ HELIX_MOCK_SPOOLMAN_SPOOLS=300 ./build/bin/helix-screen --test -vv
 ### `HELIX_MOCK_SPOOLMAN_DB_SEARCH`
 
 Turn off the mock Spoolman's SpoolmanDB search route (`/v1/external/filament/search`), so
-it answers 404 the way a Spoolman older than 0.26.0 does. The spool wizard then hides its
-catalog search.
+it answers 404 the way a Spoolman older than 0.26.0 does. The Filament page then says
+SpoolmanDB did not answer.
 
 | Property | Value |
 |----------|-------|
@@ -1806,7 +1806,7 @@ HELIX_MOCK_SPOOLMAN_DB_SEARCH=0 ./build/bin/helix-screen --test -vv
 
 Delay the mock Spoolman's SpoolmanDB search answers and deliver them from a worker
 thread, the way a real response arrives on the WebSocket thread. Use it to watch the
-spool wizard's search drop superseded answers and parse off the UI thread
+Filament page's search drop superseded answers and parse off the UI thread
 (`-vv` logs each step: keystroke, request sent, parsed, rows applied).
 
 | Property | Value |
@@ -2261,7 +2261,13 @@ HELIX_MOCK_PROBE_TYPE=bltouch ./build/bin/helix-screen --test -vv
 HELIX_MOCK_PROBE_TYPE=none ./build/bin/helix-screen --test -vv
 ```
 
+Setting `load_cell_probe` here also starts the load cell uncalibrated, so Calibration -> Load cell is Required and `LOAD_CELL_CALIBRATE` / `TARE` / `CALIBRATE GRAMS=n` / `ACCEPT` / `ABORT` answer as Klipper does, refusing a weight under about 3100 g with the 1% rule. A persona that ships the probe reports it calibrated.
+
 Unrecognized values are not rejected — they land in the generic `probe` bucket and are logged as `Mock probe: <value> (as generic probe)`.
+
+### `HELIX_MOCK_LOAD_CELL_TARE_LIST`
+
+`1` gives the load cell one `reference_tare_counts` per channel, so a light weight cannot be written to the config directly.
 
 ### `HELIX_MOCK_KINEMATICS`
 

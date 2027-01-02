@@ -331,13 +331,13 @@ Each row shows the spool's name, its number, how much is left and when it was la
 
 A list built from lately held filaments has no menu: tapping a row is the same as **Use**. While the editor has unsaved changes it offers no **Choose Spool**: save or discard them first.
 
-**A spool that is in another slot** says so on its row, for example **in Lane 2**. Tapping **Use** moves it: HelixScreen clears the other slot first, and puts the spool in this one only once that slot let go, so one spool is never in two slots at once. A spool feeding the current print reads **in Lane 2, feeding the print**, and its **Use** is grayed out until the print ends.
+**A spool that is in another slot**, or is the external spool, says so on its row, for example **in Lane 2**. Tapping **Use** moves it: HelixScreen clears the other slot first, and puts the spool in this one only once that slot let go, so one spool is never in two slots at once. **Undo** on the message puts the spool back where it was. A spool feeding the current print reads **in Lane 2, feeding the print**, and its **Use** is grayed out until the print ends.
 
 **A spool that isn't listed:**
 
 1. Tap **New Spool** on the list. The slot's editor opens on a new full 1 kg spool.
-2. Tap **Filament** and pick what the spool is (see [The Filament page](#the-filament-page)), then tap **Color**. Brands you have [starred](#favorite-filaments) are near the top of the brand list.
-3. Set its weight if it isn't full.
+2. The [Filament page](#the-filament-page) opens: pick what the spool is. Then tap a color on the form; the circle at the end of the row opens the color panel.
+3. Set its weight if it isn't a full 1 kg. A size under **Full spool of** on the keypad sets both the size and what is left.
 4. With Spoolman set up, tick **Add to Spoolman** to add the spool to Spoolman as well, or leave it unticked to keep the spool on this slot only. With a label printer set up, tick **Print label** to print the spool's label when you save: see [Labels for New Spools](label-printing.md#labels-for-new-spools).
 5. Tap **Save**. **Save** stays off until the spool has a filament, a color and a material, and the line above it says which is missing.
 
@@ -345,11 +345,23 @@ A list built from lately held filaments has no menu: tapping a row is the same a
 
 Tap **Filament** on the summary to say what the spool is.
 
-1. Narrow the list if you like. Type in **Search brand or product...**, or tap a material chip (tap it again to clear it). A chip keeps its whole family, so **PLA** also keeps PLA-CF and Silk PLA.
-2. Pick the **brand** on the left.
-3. Tap the **product** on the right. Each shows its material. The page closes and the summary takes the product's material and temperatures. The **star** at the right of a product makes it a [favorite](#favorite-filaments) without picking it.
+The page has three lists side by side: material, brand and product. On a portrait screen the materials are a row above the other two, scrolling sideways.
 
-The brands this slot holds come first, then those on your other slots, then recent picks and [favorites](#favorite-filaments). **Generic** holds the plain material types, such as PLA or PLA-CF. **Other**, under a brand, takes the brand without a product and then asks which material it is; Back returns to the products. Back closes the page without picking. Nothing is written until you tap **Save** on the summary.
+![The Filament page with PLA picked: materials on the left, brands in the middle, that brand's products on the right](../../images/user/filament-page.png)
+
+1. Pick the **material** on the left. It opens on **All**. A material keeps its whole family, so **PLA** also keeps PLA-CF and Silk PLA, and shows only the brands that make it. Tap **All**, or the material again, to see everything.
+2. Pick the **brand**.
+3. Tap the **product** on the right. The page closes and the summary takes the product's material and temperatures. The **star** at the right of a product makes it a [favorite](#favorite-filaments) without picking it.
+
+A product names its material at the right, unless it is the one you picked. **Search brand or product...** narrows the lists further.
+
+The brands this slot holds come first, then those on your other slots, then recent picks and [favorites](#favorite-filaments). **Generic** holds the plain material types, such as PLA or PLA-CF. A brand only your Spoolman spools have is listed too, with their filaments.
+
+- **+ New Filament**, last under a brand: type its name, material and temperatures, then tap **Use Filament**. It starts with the material you picked.
+- **+ New Brand**, last in the brand list: the same, with a new brand. While searching it carries your text over.
+- **SpoolmanDB** appears in the brand list when a search finds filaments there. A pick fills color, temperatures, size and empty weight.
+
+Back closes the page without picking. Nothing is written until you tap **Save** on the summary.
 
 A slot with no filament picked yet reads **Not set**.
 
@@ -387,7 +399,7 @@ If the printer refuses a setting, a message says why and the setting goes back t
 
 ### Spoolman Details
 
-On a slot linked to a Spoolman spool, **Spoolman Details** on the summary opens the spool's **Price**, **Location**, **Lot/Batch Nr** and **Notes**, plus **Print Label** when a label printer is set up. They are saved to the spool in Spoolman when you tap **Save** on the summary.
+**Spoolman Details** on the summary, on a slot linked to a Spoolman spool or a spool being added to Spoolman, opens the spool's **Spool size (g)**, **Empty spool (g)**, **Price**, **Location**, **Lot/Batch Nr** and **Notes**, plus **Print Label** when a label printer is set up. **Save**, on this page or on the summary, writes them to the spool in Spoolman together with your other changes.
 
 ### Clearing a slot
 
@@ -413,7 +425,7 @@ Spoolman needs a brand, a material and a color. If one is missing, a message say
 
 ### Saving
 
-1. **Save** on the summary lights up once something has changed, including a change on the Spoolman Details or Lane Settings page. Everything you change stays on one draft until you tap it, except putting in a spool from the list or a scan, which goes in at once.
+1. **Save**, on the summary and on the Spoolman Details page, lights up once something has changed, including a change on the Lane Settings page. Everything you change stays on one draft until you tap it, except putting in a spool from the list or a scan, which goes in at once.
 2. If the slot is linked to a Spoolman spool and you changed its material, brand or color, HelixScreen asks **Different filament?**: **Update in Spoolman** points the spool at the matching filament in Spoolman (creating it if needed; a filament record other spools share is never edited), and **Unlink, keep on this slot** keeps your changes on the slot only and removes the Spoolman link.
 3. The editor closes once the printer has the new details, and a message names the slot and the spool, with **Undo**. The form is locked while the save runs. While the printer is busy loading or unloading, a line above the spool says the save waits for it, for example **Saves when the load on Lane 2 finishes.** A save that is still talking to Spoolman finishes even if you leave the screen. Opening the same slot again before it finishes shows **Still saving this spool…**; try again in a moment.
 
@@ -431,7 +443,7 @@ Tapping Back with unsaved changes asks **Discard changes?**. If another spool ap
 - **Spoolman saved the price, location, lot and notes, but not the rest. Nothing else changed on this printer.**
 - **Spoolman is offline, so brand and material can't be saved.** A linked spool's brand and material come from Spoolman, so they wait until it is reachable.
 
-**Spoolman spools in more than one place.** One physical spool can't sit in two places, so a spool linked to a slot is moved, not copied, when you use it somewhere else. The External Spool editor treats every spool linked to a slot the same way. Linking a spool to a slot also decides which spool Spoolman charges when that slot is loaded: see [Which spool Spoolman charges](filament-tracking.md#which-spool-spoolman-charges-on-a-multi-filament-system).
+**Spoolman spools in more than one place.** One physical spool can't sit in two places, so a spool linked to a slot is moved, not copied, when you use it somewhere else. The external spool counts as a place too: putting its spool in a slot empties it. **Undo** puts both back. The External Spool editor treats every spool linked to a slot the same way. Linking a spool to a slot also decides which spool Spoolman charges when that slot is loaded: see [Which spool Spoolman charges](filament-tracking.md#which-spool-spoolman-charges-on-a-multi-filament-system).
 
 > **Adding brands and products from a file.** The catalog can be extended or corrected by editing `user_filaments.json` instead of using the screen. See [Editing materials and brands by hand](settings/printing.md#editing-materials-and-brands-by-hand).
 

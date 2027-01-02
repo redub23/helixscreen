@@ -18,8 +18,6 @@
 
 namespace helix::tuning {
 
-/// The file the pressure advance tuner uploads and prints its tower from.
-inline constexpr const char* kPaTowerFile = "helix_pa_tuning.gcode";
 /// The print_stats filename the firmware's own PA tower (PRINT_PA_TOWER) prints under.
 inline constexpr const char* kFirmwarePaTowerPrintName = "PA tower";
 /// The prefix of every file the First-Layer Coach uploads.
@@ -30,6 +28,8 @@ inline constexpr const char* kSkewRingFilePrefix = "helix_skew_ring";
 inline constexpr const char* kMaxFlowTestFilePrefix = "helix_max_flow_test";
 /// The prefix of the file the wall speed test uploads.
 inline constexpr const char* kWallSpeedTestFilePrefix = "helix_wall_speed_test";
+/// The prefix of the file the pressure advance pattern uploads.
+inline constexpr const char* kPaPatternFilePrefix = "helix_pressure_advance_test";
 
 /// Whether @p filename is a test print one of the tuners prints. The tuner
 /// shows that print's end itself, so the ordinary completion alert stays out of

@@ -320,14 +320,23 @@ void AmsBackendQidi::apply_config_settings(const nlohmann::json& settings) {
 void AmsBackendQidi::apply_filas_list(const std::string& content) {
     qidi::FilasList list = qidi::parse_filas_list(content);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    fila_profiles_ = std::move(list.profiles);
-    color_palette_ = std::move(list.colors);
-    vendor_names_ = std::move(list.vendors);
-    spdlog::info("{} Loaded {} fila profile(s), {} color(s), {} vendor(s) from "
-                 "officiall_filas_list.cfg",
-                 backend_log_tag(), fila_profiles_.size(), color_palette_.size(),
-                 vendor_names_.size());
+    nlohmann::json restated;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fila_profiles_ = std::move(list.profiles);
+        color_palette_ = std::move(list.colors);
+        vendor_names_ = std::move(list.vendors);
+        spdlog::info("{} Loaded {} fila profile(s), {} color(s), {} vendor(s) from "
+                     "officiall_filas_list.cfg",
+                     backend_log_tag(), fila_profiles_.size(), color_palette_.size(),
+                     vendor_names_.size());
+        restated = identity_vars_;
+    }
+    // The download can land after the status whose ids it explains, which no frame restates.
+    if (!restated.empty()) {
+        parse_save_variables(restated);
+        emit_event(EVENT_STATE_CHANGED);
+    }
 }
 
 // Status
@@ -651,6 +660,9 @@ void AmsBackendQidi::apply_slot_identity_locked(int slot_index, SlotInfo& slot,
         // Row 0 is "Generic", which a slot with no tag has too.
         slot.brand.clear();
     }
+    if (reading.material) {
+        ids.explained = ids.filament_token();
+    }
     show_stated_temps_locked(slot_index, slot);
     helix::ams::ingest(lane_id(slot_index), reading);
     helix::ams::keep_tag_reading(tag_readings_, slot_index, reading, nozzle_min, nozzle_max);
@@ -678,6 +690,23 @@ void AmsBackendQidi::prepare_lane_repaint_locked(int slot_index, SlotInfo& slot)
     const auto it = overrides_.find(slot_index);
     helix::ams::clear_lane_only_identity(slot, it == overrides_.end() ? nullptr : &it->second);
     show_stated_temps_locked(slot_index, slot);
+}
+
+std::optional<helix::ams::Observation>
+AmsBackendQidi::firmware_identity_locked(int slot_index) const {
+    auto stated = helix::ams::lane_sources(lane_id(slot_index)).firmware;
+    const auto i = static_cast<size_t>(slot_index);
+    const SlotIds& ids = slot_ids_.at(i);
+    if (!stated || stated->material || ids.filament_token() == "0") {
+        return stated;
+    }
+    // Nothing explains the id. The copy stands only while it can be this id's own: the id that
+    // last named a material, or, before any has, until the source that explains ids is read.
+    const bool source_read =
+        ids.filament_code.empty() ? !fila_profiles_.empty() : i < controller_slots_.size();
+    const bool may_be_its_own =
+        ids.explained.empty() ? !source_read : ids.explained == ids.filament_token();
+    return may_be_its_own ? std::nullopt : stated;
 }
 
 std::string AmsBackendQidi::SlotIds::filament_token() const {

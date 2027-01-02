@@ -708,6 +708,9 @@ void register_object_handlers(std::unordered_map<std::string, MethodHandler>& re
             }
 
             self->impl().append_m1d_status(status_obj, objects);
+            if (objects.contains("load_cell_probe") && self->impl().has_load_cell_probe()) {
+                status_obj["load_cell_probe"] = self->impl().load_cell_status();
+            }
 
             // stepper_enable (for motors_enabled state - immediate response to M84)
             if (objects.contains("stepper_enable")) {
@@ -1036,7 +1039,7 @@ void register_object_handlers(std::unordered_map<std::string, MethodHandler>& re
                 }
                 status_obj["print_stats"] = {
                     {"state", state_str},
-                    {"filename", ""},
+                    {"filename", self->impl().print_filename()},
                     {"total_duration", 0.0},
                     {"print_duration", 0.0},
                     {"filament_used", 0.0},
@@ -1373,6 +1376,9 @@ void register_object_handlers(std::unordered_map<std::string, MethodHandler>& re
             }
 
             self->impl().append_m1d_status(status_obj, objects);
+            if (objects.contains("load_cell_probe") && self->impl().has_load_cell_probe()) {
+                status_obj["load_cell_probe"] = self->impl().load_cell_status();
+            }
 
             // gcode_move
             if (objects.contains("gcode_move")) {

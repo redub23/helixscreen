@@ -47,7 +47,7 @@ The [easy installer](https://helixscreen.org/installer/) updates a K2 that alrea
 1. Open the installer and pick your printer.
 2. When it asks, turn on root access on the printer's screen (**Settings > Root account information**) and leave that screen open, because it shows the password.
 3. The installer signs in as `root`. It tries the usual password and asks for the one on the screen if that fails.
-4. It updates HelixScreen on the channel you are on and never installs an older version over a newer one.
+4. It updates HelixScreen by the version you have (a stable release gets the newest stable, a beta the newest beta or stable) and never installs an older version over a newer one.
 
 The installer does not handle a K2 running a community firmware image.
 
@@ -67,6 +67,7 @@ The setup wizard starts on the touchscreen when the installer finishes. The K2 r
 Then the Home screen appears. Worth doing first:
 
 - **Check the CFS.** With a CFS attached, its spools show on the Filament screen and the printer picture shows the CFS on top. Without one, the K2 is a single-spool printer and Load and Unload use the printer's own external-spool routines. See [Filament Management](filament.md).
+- **Using OrcaSlicer with a CFS?** Change your printer profile's **Printer Agent** from **CrealityPrint** to **Moonraker**, so Orca gets your external spool and the exact products you picked. See [Filament Sync with OrcaSlicer](orca-filament-sync.md#set-printer-agent-to-moonraker).
 - **Decide on spaghetti detection** in **Settings > Safety & Alerts** (see Read This First above).
 - **Check the version** in **Settings > Help & About > About**, and pick your update channel in **Settings > Updates**.
 

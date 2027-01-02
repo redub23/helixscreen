@@ -106,7 +106,7 @@ reboot
 
 The [easy installer](https://helixscreen.org/installer/) handles an Adventurer 5M or 5M Pro on **Forge-X** that already has HelixScreen. It does not do a first install, and it does not handle ZMOD or Klipper Mod. It signs in as `root` with Forge-X's usual password and asks for yours if that fails.
 
-- **Update:** it follows the channel you are on, never installs an older version over a newer one, and restarts the printer so HelixScreen starts.
+- **Update:** it follows the version you have (a stable release gets the newest stable, a beta the newest beta or stable), never installs an older version over a newer one, and restarts the printer so HelixScreen starts.
 - **Remove HelixScreen:** it backs up the printer to your computer, removes HelixScreen and restarts the printer with the screen Forge-X is set to show. If Forge-X was set to show no screen before HelixScreen, the screen stays blank and you use the printer from a browser.
 - **Back up this printer:** print history, settings and config, copied to your computer. The app cannot restore this backup.
 
@@ -128,6 +128,7 @@ Then the Home screen appears. Worth doing first:
 - **Check the version** in **Settings > Help & About > About**, and pick your update channel in **Settings > Updates**.
 - **Run a bed mesh** from **Controls > Bed Mesh** (see [Calibration](calibration.md#bed-mesh)).
 - **Know where your Z offset is saved.** On Forge-X and ZMOD the firmware stores the Z offset itself: adjust it with baby steps or calibration and it is kept, with no **Save Z-Offset** button to tap. On Klipper Mod, **Advanced > Calibration > Z-Offset Calibration** runs the probe calibration and saves the result into the probe's Z offset, and **Save Z-Offset** on **Controls** does the same for baby steps; a later bed mesh keeps it. See [Z Offset](z-offset.md).
+- **Using OrcaSlicer?** Set your printer profile's **Printer Agent** to **Moonraker**, or your spools will not sync. See [Filament Sync with OrcaSlicer](orca-filament-sync.md#set-printer-agent-to-moonraker).
 - **Expect a quiet start.** HelixScreen plays no startup music on the AD5M: on its single processor core, music has interrupted prints.
 
 ---

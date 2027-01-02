@@ -144,6 +144,8 @@ src/ui/print/print_status_tile_layout.cpp
 src/ui/print/ui_print_status_more_menu.cpp
 src/ui/print/ui_print_status_tiles.cpp
 src/print/print_eta_estimator.cpp
+src/print/print_time_model.cpp
+src/print/start_estimator.cpp
 src/print/thumbnail_write_journal.cpp
 src/print/print_completion.cpp
 src/print/print_completion_alert.cpp
@@ -279,6 +281,7 @@ src/printer/lane_status_parse.cpp
 src/printer/lane_tags.cpp
 src/printer/local_spool_ref.cpp
 src/printer/lane_translation.cpp
+src/printer/load_cell_providers.cpp
 src/printer/lane_binding.cpp
 src/printer/bed_dimensions.cpp
 src/printer/capability_chip_text.cpp
@@ -862,7 +865,7 @@ src/ui/ui_work_counter.cpp
 src/ui/printers/ui_nav_printer_badge.cpp
 src/ui/components/ui_navbar_button.cpp
 src/ui/filament/ui_new_filament_overlay.cpp
-src/ui/filament/ui_new_vendor_overlay.cpp
+src/ui/notify/ui_low_storage_notice.cpp
 src/ui/notify/ui_notification.cpp
 src/ui/notify/ui_notification_badge.cpp
 src/ui/notify/ui_notification_history.cpp
@@ -981,7 +984,6 @@ src/ui/filament/spool_vents.cpp
 src/ui/filament/ui_spool_canvas.cpp
 src/ui/filament/ui_spool_drawing.cpp
 src/ui/filament/ui_spool_row.cpp
-src/ui/filament/ui_spool_wizard.cpp
 src/spoolman/spoolman_catalog_search.cpp
 src/spoolman/spool_tag_pairings.cpp
 src/spoolman/spoolman_types.cpp

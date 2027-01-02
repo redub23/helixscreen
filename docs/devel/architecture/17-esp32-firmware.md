@@ -136,7 +136,7 @@ What must be internal, and why:
 
 - **The UI thread's 40KB stack** (`firmware/helixscreen-esp32/main/lvgl_glue.c#UI_THREAD_STACK_BYTES`): it writes
   settings to flash, which cannot run from a PSRAM stack.
-- **The two 32KB RGB bounce buffers** and the presenter's 16KB staging band: DMA and the refill ISR read them.
+- **The two 32KB RGB bounce buffers**: DMA and the refill ISR read them.
 - **The boot splash, about 21KB run-length encoded** (`components/helixapp/boot_splash_rle.h`), only until the
   first UI frame replaces it: the refill ISR draws it with the cache off.
 - **The update screen's two 16KB bands**, only while an OTA install or asset recovery is on screen: the refill ISR
@@ -191,11 +191,13 @@ steady state.
 |------|-------|-----------------|
 | `ui` pthread | 40KB internal | LVGL, every panel, every subject, `UpdateQueue` drain, `MoonrakerManager::process_notifications()`/`process_timeouts()` |
 | `present` | 4KB internal, prio 10 | The only writer of the scan-out framebuffer |
-| `touch` | 3KB PSRAM, prio 6 | Reads the GT911 every 10ms and queues touch edges for LVGL; the only I2C user after boot |
+| `bus_hold`, one per core | 2KB PSRAM, prio 6 | Spins while a blit is short of time, so the threads below it leave the PSRAM bus to the copy |
+| `touch` | 4KB PSRAM, prio 7 | Reads the GT911 every 10ms and queues touch edges for LVGL; the only I2C user after boot |
 | `app_net` pthread | 24KB internal, exits | WiFi bring-up, the provisioning portal, a bounded 20s wait for association |
 | `websocket_task` | 10KB internal | Frame reassembly, JSON-RPC dispatch, discovery steps, every client callback |
 | `ws_transport` pthread | 6KB PSRAM | Every websocket stop, destroy, init and start, in order |
 | `http_lane` pthread | 16KB PSRAM | Capped GETs for thumbnails and small files |
+| `ping` | 4KB internal and a 1.4KB packet, a few seconds at a time | Router check while Moonraker is silent (WiFi steering) |
 | `esp_timer` / `sys_evt` | 6KB / 4KB internal | Client housekeeping (timeouts, reconnect execution); WiFi events |
 
 The desktop threading rules ([`03-threading-lifetime.md`](03-threading-lifetime.md)) apply unchanged, with the UI
@@ -221,7 +223,7 @@ splits the heap for the next one. The order is chosen so the large, unavoidable 
    (`firmware/helixscreen-esp32/main/app_main.c#app_main`). The UI pthread's 40KB stack is the first sizeable
    internal allocation; the log line `heap before pthread` is the gate.
 2. The UI thread runs `board_display_init()`, which allocates the bounce buffers (the second gate, logged as
-   `internal heap before rgb panel`), then `lv_init()` and `lv_xml_init()`, the PSRAM shadow, the staging band, the
+   `internal heap before rgb panel`), then `lv_init()` and `lv_xml_init()`, the PSRAM shadow, the
    display, touch, and the presenter task (`firmware/helixscreen-esp32/main/lvgl_glue.c#ui_thread_main`).
 3. `app_boot_ui()` mirrors the desktop ladder ([`11-startup-shutdown.md`](11-startup-shutdown.md)) with the same
    ordering constraints: asset root and Config, the boot crash guard, the `UpdateQueue`, fonts before `globals.xml`
@@ -357,6 +359,17 @@ UI shows instructions. There is no mDNS: the printer address is typed into Setti
 the LAN sweep finds, three PSRAM-stack pthreads from `components/helixapp/lan_sweep_esp.cpp`; chapter 13), or
 seeded on first boot from `CONFIG_HELIX_HIL_MOONRAKER_URL` in a git-ignored `sdkconfig.local`. The wall clock comes from SNTP, or from
 Moonraker's HTTP `Date` header on a LAN with no internet (`wall_clock_esp.h`).
+
+Where several access points serve the SSID, `WifiApSteering` (`include/wifi_ap_steering.h#WifiApSteering`, pure and
+unit-tested) leaves one that carries little traffic. It counts silences of 5s or more on a connection with requests
+waiting (three within 3 minutes) and connections that drop after 15s of silence (three within 5 minutes). During a
+silence the backend sends the router ten 1400-byte pings: ten answers put the silence on the printer's side and it
+does not count, while a router that never answers pings changes nothing. `decide()` then asks for a scan and picks by
+stall history first, signal second. History halves every 30 minutes and lives in memory; NVS keeps only the
+abandoned access points, each for ten station starts. After a move the station stays 10 minutes. With nothing better
+it stays put, and the wait before the next scan doubles up to 160 minutes. It does not move during an update, while
+a WiFi list is on screen or during a join the user asked for. A network that stops Moonraker from connecting at all
+produces neither signal, so steering does not act on it.
 
 ### Storage, settings and printers
 

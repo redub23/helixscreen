@@ -401,6 +401,7 @@ its row there.
 | `needs_file_analysis` | `fit_check_blocks_autostart` | Needs file analysis, which isn't running. |
 | `upload_hook_unsupported` | `fit_check_blocks_autostart` | Needs a newer Moonraker to hold uploads. |
 | `no_gcodes_dir` | `file_analysis` | Moonraker has no G-code folder. |
+| `low_memory` | `file_analysis`, host under 128 MB | This printer has too little memory to scan files. |
 | `python_too_old` | `plr` | Moonraker's Python is too old for this feature. |
 | `no_virtual_sdcard` | `plr` | Klipper has no [virtual_sdcard] section. |
 | `store_unwritable` | `plr` | The plugin can't save its recovery data to disk. |
@@ -506,7 +507,8 @@ read again in the background; raise the schema only for a change an older screen
 since it drops a record of another schema whole. Revision 2 added `bed`: the plate settings as
 written, every line that names the bed with its number and layer, and the command words the file
 runs, for the build plate check ([PRINT_START_INTEGRATION.md](PRINT_START_INTEGRATION.md), Build
-plate).
+plate). Revision 3 leaves `""` for a `Standard` flow type whose `extruder_variant_list` entry
+offers no High Flow.
 
 **Layer index sidecar.** `.helix_index/<path>.layers.jsonl`, shared with power-loss recovery:
 a header with the file's identity (size, mtime, sha1 of the first and last 64 KB), one line per
@@ -530,7 +532,11 @@ worker is still writing. Analysis starts, and so prunes, only after PLR has load
 `ionice -c 3`, killed on shutdown): a pure-Python pass in Moonraker's own process would hold the
 GIL its event loop needs. The timeout, `worker_timeout()` in `helix_gcode_reader.py`, is 600 s +
 60 s/MB, sized for a nice-19 worker on a MIPS or Cortex-A7 host; `print_edited`'s worker uses the
-same rule. While printing it runs only on a multi-core host with at least 256 MB
+same rule. A host with less than 128 MB (`ANALYSIS_MIN_HOST_KB`) starts no analysis worker
+(reason `low_memory`), only pruning stale indexes at startup: the worker pushes Klipper into
+swap with nothing printing. The analysis worker also ends itself (`worker_deadline()`: a
+`SIGALRM` for the same timeout, which needs no working Moonraker loop) and sets its
+`oom_score_adj` to 1000. While printing it runs only on a multi-core host with at least 256 MB
 (`LOW_MEMORY_HOST_KB`: below it the worker pushes Klipper's pages into swap, and the faults can
 stall its reactor past the 100 ms of steps queued while homing); a print starting on any other
 host kills the worker and requeues the file. There .3mf conversion is paced instead
@@ -569,7 +575,7 @@ or only `T` macros raised the count; nothing for a one-tool file on a one-tool p
 (both warn: the screen asks before a start; the plugin holds an upload-and-print for
 `nozzle_mismatch`, which has no one to ask, and never for the flow type; the flow
 finding warns in both directions, High Flow on a standard nozzle and standard on a High Flow
-one) and `printer_model_mismatch` (note: shown in the file details only). The screen runs it
+one, but a file's `Standard` with no High Flow in its `extruder_variant_list` entry is unstated) and `printer_model_mismatch` (note: shown in the file details only). The screen runs it
 as a print-start gate and shows it in the file details; the plugin, when opted in, holds a
 slicer's upload-and-print that would be blocked or that names another nozzle size. Acts on a print: opt-in through
 `plugin_features.fit_check_blocks_autostart`, default off, plugin-only. Switch: Settings >

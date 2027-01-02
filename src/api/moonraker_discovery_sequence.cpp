@@ -30,6 +30,7 @@
 #include "layer_pause.h"
 #include "led/led_controller.h"
 #include "led/light_hold.h"
+#include "load_cell_calibration.h"
 #include "macro_executor.h"
 #include "macro_fan_analyzer.h"
 #include "macro_manager.h"
@@ -679,6 +680,18 @@ void MoonrakerDiscoverySequence::parse_system_info(const json& sys_response) {
             hardware_->set_cpu_arch(cpu_arch);
         }
         spdlog::debug("[Moonraker Client] CPU architecture: {}", cpu_arch);
+    }
+
+    // cpu_info.total_memory comes with its unit in cpu_info.memory_units.
+    if (auto total = cpu_info ? helix::json_util::read_field<long>(*cpu_info, "total_memory")
+                              : std::nullopt) {
+        const std::string units = helix::json_util::safe_string(*cpu_info, "memory_units", "kB");
+        const size_t scale = units == "kB"   ? 1
+                             : units == "MB" ? 1024
+                             : units == "GB" ? 1024 * 1024
+                                             : 0;
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        hardware_->set_host_memory_kb(*total > 0 ? static_cast<size_t>(*total) * scale : 0);
     }
 
     // Vendor forks publish the machine's own model name here; upstream
@@ -2002,6 +2015,10 @@ json MoonrakerDiscoverySequence::build_subscription_objects(const PrinterDiscove
     // A spool tag source's whole object.
     subscription_objects = helix::merge_subscription_objects(
         subscription_objects, helix::spool_tags::required_status_objects(hw));
+
+    // Whether the bed load cell is calibrated (include/load_cell_calibration.h).
+    subscription_objects = helix::merge_subscription_objects(
+        subscription_objects, helix::load_cell::required_status_objects(hw));
 
     // Power-loss recovery and the structured pause cause: each module owns
     // which fields its firmwares need, including fields on the core objects

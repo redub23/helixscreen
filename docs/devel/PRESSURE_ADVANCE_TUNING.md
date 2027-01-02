@@ -1,6 +1,6 @@
 # Pressure Advance Tuning
 
-Tuning Klipper's pressure advance (K) by eye on a live test print, plus a plain live
+Tuning Klipper's pressure advance (K) by eye on a test print, plus a plain live
 K stepper in the print Tune overlay. Issue: prestonbrown/helixscreen#982. The automatic,
 firmware-measured calibration is a separate screen (`include/ui_panel_calibration_pa.h`,
 `helix::pacal`); HelixScreen applies nothing from it, the printer does or you copy the value to the slicer.
@@ -9,22 +9,57 @@ firmware-measured calibration is a separate screen (`include/ui_panel_calibratio
 
 No new measuring method, and no new place a value is stored or read from, without Preston's yes.
 
-- **Methods:** the printed tower judged by eye (linear; guided nonlinear on Kalico
-  `bleeding-edge-v2`), the firmware's own measurement (`include/pa_calibration.h`, the
+- **Methods:** the printed row of Vs judged by eye, the guided nonlinear towers on Kalico
+  `bleeding-edge-v2`, the firmware's own measurement (`include/pa_calibration.h`, the
   FlashForge sweep included), the HelixPrint nozzle force gauge (`pa_gauge`).
 - **Read from** ([order](#which-value-applies)): print file, lane record, Spoolman filament
   extra, material default in `[save_variables]`, printer.cfg.
 - **Also written to:** Moonraker `helix-screen/pressure_advance` (for other clients) and
   calibration history.
 
+## The V pattern
+
+Calibration > Pressure advance opens this test on a printer that does not measure pressure advance
+itself. One flat sheet of up to 21 Vs, each at its own K, on `LabeledTestOverlay`, the base it
+shares with the max flow and wall speed tests ([WALL_SPEED_TEST.md](WALL_SPEED_TEST.md)).
+
+| File | Role |
+|---|---|
+| `include/pa_pattern_test.h`, `src/calibration/pa_pattern_test.cpp` | The values, the layout, the print file. Pure |
+| `include/ui_pa_pattern_overlay.h`, `src/ui/calibration/ui_pa_pattern_overlay.cpp`, `ui_xml/pa_pattern_overlay.xml` | The screen; publishes `pa_test_*` |
+| `include/ui_pa_pattern.h`, `src/ui/calibration/ui_pa_pattern.cpp`, `ui_xml/components/pa_tip_samples.xml` | `<pa_pattern>`, the row to tap, and `<pa_tip>`, the close-ups of a tip |
+
+Tests: `tests/unit/test_pa_pattern_test.cpp` (`[pa_pattern]`).
+
+- **The layout** is the one OrcaSlicer and Andrew Ellis's generator use: 90 degree corners, three
+  walls, four layers, a frame around them. The code is our own: Orca's is AGPL, which the app store
+  permission in `LICENSE-EXCEPTIONS.md` does not cover.
+- **The range** starts at 0 to 0.05 in steps of 0.0025, or 0 to 1.0 when the printer's own K is a
+  Bowden tube's. Every fourth V carries a number on a post.
+- **Speed and acceleration** come from the outer walls of the newest sliced file in the job history
+  (`src/ui/calibration/ui_pa_pattern_overlay.cpp#find_walls` reads the end of the file), since the
+  best K depends on speed. The filament's max flow caps the speed.
+- **The file sets each V's K** and puts the printer's own back at its end. A canceled print never
+  gets there, so the run stores the K and its extruder, and `LabeledTestOverlay` sends it, only while
+  the live K is still one of the test's.
+- **What to look for:** K too high opens thin slits beside the tip. The pick is the last V filled to
+  its tip.
+- **Where Save goes:** the lane and the spool's Spoolman filament when they hold the printed
+  material, else that material (`material_pa`), else `printer.cfg`. See
+  [Which value applies](#which-value-applies).
+- **Refused** on an extruder running a nonlinear model, whose offset a plain `ADVANCE=` would keep.
+
+The **Nonlinear model** button, shown when the extruder can run one (`PaModel::selectable()`), opens
+[the guided tuner](#the-guided-tuner).
+
 ## Key files
 
 | File | Role |
 |------|------|
-| `include/pa_tuning.h`, `src/printer/pa_tuning.cpp` | Pure logic: tower geometry, gcode generator, ramp, `TuningSession` (the shared session with layers as positions and K as the value), Moonraker record merge |
-| `include/banded_tuning.h`, `src/printer/banded_tuning.cpp` | The banded session every by-eye tuner shares (also the First-Layer Coach): states, ramp versus manual, `BandLog`, `fit_bands`, pick, abandon restores the original |
+| `include/pa_tuning.h`, `src/printer/pa_tuning.cpp` | Pure logic: K limits and formatting, what the firmware towers print with (`TestPrintParams`), Moonraker record merge |
+| `include/banded_tuning.h`, `src/printer/banded_tuning.cpp` | The First-Layer Coach's banded session: states, ramp versus manual, `BandLog`, pick, abandon restores the original |
 | `include/tuning_test_print.h`, `src/printer/tuning_test_print.cpp` | Test-print plumbing with no K in it: start and end macros, printable area, machine ready and finish lines, flow hold, and `open_test_print()`, which writes the start of every test print's file, prime line included, `is_tuner_print` |
-| `include/ui_overlay_pa_tuning.h`, `src/ui/calibration/ui_overlay_pa_tuning.cpp`, `ui_xml/pa_tuning_overlay.xml` | The tuner: setup, running dial, band picker, result |
+| `include/ui_overlay_pa_tuning.h`, `src/ui/calibration/ui_overlay_pa_tuning.cpp`, `ui_xml/pa_tuning_overlay.xml` | The nonlinear tuner's setup: head, material, extruder kind |
 | `src/print/tune_controller.cpp#set_pressure_advance` | The one send path, shared by the tuner, the Tune overlay row and spool activation |
 | `ui_xml/components/tune_pa_controls.xml`, `ui_xml/components/tune_pa_line.xml` | Live K while printing: its own screen, and the line on Print Tuning that opens it |
 | `src/printer/printer_temperature_state.cpp` | Parses `extruder*.pressure_advance` / `smooth_time`; `extruder_pressure_advance` subject (K x 10000, -1 unknown) |
@@ -33,107 +68,27 @@ No new measuring method, and no new place a value is stored or read from, withou
 | `src/printer/lane_pressure_advance.cpp#decide_activation` | The one decision: lane K, else filament K, and why nothing applies |
 | `src/application/spool_tag_service.cpp` | `spool_tags_owns_pa`: a tag reader's PA override applies its own stored K and reads neither the lane's nor the Spoolman filament's, so both result screens hide Save to Spool and say why |
 
-## How a run works
-
-1. Advanced > Calibration > Pressure advance, on a printer that cannot measure it. Pick tool (multi-tool printers), material
-   preset (nozzle and bed temperature come from `presets::slot_temps()`, or from the loaded
-   spool when the chip names its material), extruder kind
-   (direct drive sweeps 0 to 0.1, bowden 0 to 1.0) and edit the start and end K.
-2. `pa::generate_test_gcode()` writes a 40 mm hollow square tower centered on the bed
-   (`toolhead.axis_minimum/maximum` in gcode space): two walls at 100 mm/s (lowered to fit
-   the material's max volumetric flow, [MAX_VOLUMETRIC_FLOW.md](MAX_VOLUMETRIC_FLOW.md)), 0.2 mm
-   layers (line width from `[extruder] nozzle_diameter`), a 1 mm base, ten 3 mm bands, a
-   brim and a prime line (skipped when the start macro already purges, per
-   `MacroParamCache::macro_purges()`, unless the file changes tool and the macro takes none). It starts through the printer's own start macro, found by
-   `pa::pick_machine_macros()` among `PrintStartAnalyzer::kMacroNames` in the discovered
-   macro set, passing bed and nozzle temperatures and the first tool under the parameter
-   names that macro takes (`BED_TEMP`/`BED`/..., `EXTRUDER_TEMP`/`EXTRUDER`/...); a printer
-   entry's own commands come first ([PRINTER_MANAGER.md](PRINTER_MANAGER.md) § "Test Print
-   Commands"). A macro that does not
-   take both temperatures is called after the file has started the heaters; with no
-   start macro the file starts the heaters and homes itself. Either way the file then
-   waits for bed and nozzle with `TEMPERATURE_WAIT` and sets `M220`/`M221` to 100%. It ends
-   through the matching end macro (`kEndMacroNames`) or a short Z lift, and turns the
-   heaters off after either. It reports layers with `SET_PRINT_STATS_INFO` and sets no K
-   until the end, where it puts the original back. It is uploaded
-   to the gcodes root as `helix_pa_tuning.gcode` (one fixed name, overwritten each run)
-   and started.
-3. HelixScreen drives K: when `print_stats.info.current_layer` enters a new band it sends
-   `SET_PRESSURE_ADVANCE EXTRUDER=<tuned extruder> ADVANCE=<k>`. Driving it from the
-   host rather than a `TUNING_TOWER` command in the file is what lets the user take over
-   at any moment.
-4. The tuner raises itself over the auto-opened Print Status and lists the bands printed
-   so far (newest first) under the K readout. A -/+ tap (step 0.001,
-   0.005, 0.01 or 0.05) stops the ramp for the rest of the print, so the value the user
-   is judging is not moved away under them.
-5. Each layer records the K the printer **reported** (`extruder*.pressure_advance`, the one
-field added to the extruder subscription),
-   whoever changed it, so the log is the truth even when a console command or a macro
-   interfered.
-6. When the print ends by any route (completion, End Test, error) the picker shows the
-   log merged into bands (height range -> K). Pick one or keep the current value. The K
-   the run started with is put back the moment the print ends, so a canceled tower never
-   leaves a test K live; only an accepted band changes it. A run that printed no layer,
-   or one the user discards, also restores the K it started with.
-7. The result is applied live and shown with a note to turn pressure advance off in the slicer's
-   filament profile. Save for <material> stores it per material (below). Save to Config writes `pressure_advance` into the extruder's section and applies it live
-   (`settings_apply`, `rules::pressure_advance`, the route the nonlinear tuner also uses: no
-   Klipper restart, the value is read back from the extruder's status). Save to Spool writes it to the tool's lane, its spool's Spoolman filament, or
-   both ([Spoolman](#spoolman)). Keep for Now saves nothing more. It is always
-   published to Moonraker's database (below).
-
-The run belongs to the overlay object, not its widget tree: backing out to Print Status
-keeps the ramp going, and the Tune overlay shows a Tuner button while a run is active.
-
-## Rules the run keeps
+## Rules every pressure advance print keeps
 
 - **Heads, not tools.** The tool chips are `ToolState::heated_heads()`; lanes feeding one
   hotend are one head. A tool is selected (`T<n>`, the head's representative tool, so
   sparse numbering works) only with `has_multiple_extruders()`. The nozzle is heated by
   heater name (`SET_HEATER_TEMPERATURE` / `TEMPERATURE_WAIT`) and is hot before any
   `T<n>`.
-- **Original K.** The run records the extruder's reported K at start (unknown stays
-  unknown: no restore). The end gcode reports a layer past the last, which the session
-  treats as the end of logging, then sets the original K back before the end macro;
-  Keep current re-sends the K the tower ended on. Both usually arrive in one status
-  frame, and PrinterState parses the extruder before print_stats, so the restore can be
-  seen while the top layer is still current: an unasked report of the original K on the
-  top layer ends logging the same way.
-- **The file is spent.** When the tower's print ends by any route, or fails to start,
-  `helix_pa_tuning.gcode` is deleted from the printer; history then marks the job's
-  file as gone and offers no reprint, which would restore a stale K.
-- **One question before a tower.** Both tuners ask "Print the test tower?" and nothing
-  else (`confirm_tower_print()`, `include/pa_tower_start.h`), naming the macros the
-  tower runs; Start marks the bed cleared. With **Confirm test prints** off, only a print
-  still on the bed asks.
-  An empty toolhead refuses the tower first (`refuse_empty_toolhead()`, from the head's own
-  `head_has_filament()` or the toolhead sensors) and offers the Filament panel; an unknown
-  state never blocks.
-- **Other refusals** come back to the setup screen with a reason: a print already running, a
-  nozzle the filament system will not heat, a nozzle that shares its extruder motor with
-  others, a head that cannot be picked up, or a start macro that needs a parameter no test
-  print can fill.
-- **No K before layer 1.** The start macro is still heating until the first layer reports,
-  and a `SET_PRESSURE_ADVANCE` sent earlier waits behind its `M190` and times out. The
-  ramp's first K goes out with layer 1.
-- **A nonlinear extruder refuses the classic tower**: a bare `ADVANCE=` replaces only
-  `linear_advance` and keeps the tuned offset. The setup steers to the Nonlinear tuner.
-- **Done** leaves the tower's Print Status page off the stack, so it returns to where the
-  tuner was opened and no Reprint of the tower stays reachable.
-- **Foreign prints.** Outside the run's own print, nothing sends K while
-  `job_holds_machine()`: a pick, a discard or a restore never lands in another job.
+- **Starting and ending.** `machine_ready_lines()` and `machine_finish_lines()`
+  (`src/printer/tuning_test_print.cpp`) run the printer's own start and end macros, or heat and
+  home by themselves: [PRINTER_MANAGER.md](PRINTER_MANAGER.md) § "Test Print Commands".
+- **One question before a print.** With **Confirm test prints** off, only a print still on the
+  bed asks (`include/pa_tower_start.h`). An empty toolhead refuses first
+  (`refuse_empty_toolhead()`, from the head's own `head_has_filament()` or the toolhead sensors)
+  and offers the Filament panel; an unknown state never blocks.
+- **Other refusals** name their reason: a print already running, a nozzle the filament system
+  will not heat, a nozzle that shares its extruder motor with others, a head that cannot be
+  picked up, or a start macro that needs a parameter no test print can fill.
+- **Foreign prints.** Outside the run's own print, nothing sends K while `job_holds_machine()`.
 - **Printable area.** `pa::printable_area()`: the `[bed_mesh]` plate within the axes, so
   a negative `position_min` for a purge bucket never carries the prime line off the plate;
   on a delta the square inscribed in the reachable circle.
-- **Start.** The uploaded file starts through `PrintStartController::initiate_reprint()`,
-  the path any file already on the printer takes, with an explicit identity routing for
-  the tuned tool (`initiate_reprint_with_routing()`), so a U1's pre-print send puts the
-  tower on the head that was heated rather than the last job's crossover; a cooldown
-  follows the end macro. Known gap: it does not go through
-  `PrintPreparationManager::start_print()`, so that path's file scan, pre-print options,
-  AMS remap and spools-on-bed checks do not run for the tower.
-- **Bands.** More bands than rows are merged pairwise where K differs least
-  (`pa::fit_bands()`), so late nudges stay pickable.
 
 ## Persistence
 
@@ -154,9 +109,16 @@ copied into Klipper's extras by the plugin (`docs/devel/HELIXPRINT_PLUGIN.md` §
 | 5 | Config | `[extruder] pressure_advance` in printer.cfg | Save to Config | Klipper start; as the table's last fallback | everything above |
 
 A print in progress stops only the app. Mid-print changes are made in Klipper, at the change
-command, so they take effect before the new color's first move. The table is built from the
-file's analysis (plugin feature `file_analysis`), the Spoolman filament Ks and the configured
-Ks. It holds a row for every present lane with a K source, not only the lanes feeding the file's
+command, so they take effect before the new color's first move. The table is built from what the
+file sets, the Spoolman filament Ks and the configured Ks. The plugin's analysis (feature
+`file_analysis`) says what the file sets; where that feature is not Ready, or has no ready record
+for the file yet, the screen reads the
+last 64 KB of the file (`src/rendering/gcode_footer_summary.cpp#parse_gcode_footer_summary`), and
+only an OrcaSlicer-style config block with pressure advance off and no `SET_PRESSURE_ADVANCE
+ADVANCE=` or `M900` (the machine start template is not looked at) gets a table, and only once the first 64 KB of moves (from metadata's
+`gcode_start_byte`; a calibration print writes its values there) hold neither command either,
+all within the start's 4 seconds. G-code added by post-processing is not seen there. The table
+holds a row for every present lane with a K source, not only the lanes feeding the file's
 tools, so a runout or endless-spool backup has one. It is sent when a print starts from the
 screen or begins elsewhere, as one script (CLEAR and rows together, so no lane change lands
 between them), and a K saved while the job runs resends only its row. A row that arrives for the
@@ -241,9 +203,6 @@ active. Per tool needs the entry to carry the extruder and the macro to run at t
 The nonlinear tuner's procedure and its saved session belong to one head, extruder kind and
 material (`PaNonlinearOverlay::start`, `saved_session`): opening it for another material starts a
 fresh procedure, so Save for <material> never stores one material's passes under another's name.
-The classic tuner's Save for <material> follows `pa_tune_can_save_material`, 0 whenever the
-extruder runs a nonlinear model (the result is then a `linear_advance`, and a linear entry would
-switch the extruder to `MODEL=linear` at print start).
 
 Limits: the time offset is stored per material, though it may be a property of the machine. Firmware that owns the Z offset (ZMOD,
 Forge-X, Helper-Script) and printers on the `_START_PRINT_VARS` row get no per-material pressure
@@ -338,10 +297,15 @@ generic code names the firmware:
 
 ### The guided tuner
 
+`PaTuningOverlay` (`src/ui/calibration/ui_overlay_pa_tuning.cpp`) is its setup. It picks the head,
+the material (the loaded spool's, with its temperatures, when a chip names it) and the extruder
+kind, shows the towers and their time, and sends nothing itself. Start hands the choices to
+`PaNonlinearOverlay`.
+
 `PaNonlinearOverlay` (`src/ui/calibration/ui_overlay_pa_nonlinear.cpp`) runs
 `pa::NonlinearProcedure` (`include/pa_nonlinear_tuning.h`), Kalico's documented direct-drive
 and Bowden orders, on the firmware's own tower (`[pa_test]`, `PRINT_PA_TOWER`). Each pass sends
-`pa::machine_ready_lines` (shared with the classic tower), the model switch, `TUNING_TOWER
+`pa::machine_ready_lines` (shared with every test print), the model switch, `TUNING_TOWER
 COMMAND=SET_PRESSURE_ADVANCE PARAMETER=<p> START=0 FACTOR=<f>` and `PRINT_PA_TOWER NOZZLE=
 TARGET_TEMP=`. The tower prints through `virtual_sdcard` as print_stats file `PA tower`. Where
 the material's max volumetric flow is known, the command also carries `SLOW_VELOCITY`,

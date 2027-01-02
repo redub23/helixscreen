@@ -6,8 +6,7 @@ speeds, and every purge or prime extrusion HelixScreen writes itself runs within
 
 Module: `include/max_flow.h` + `src/printer/max_flow.cpp` (the resolution rule, the flow
 formula, the field text, the per-head cap). Towers: `include/pa_tower_plan.h` +
-`src/printer/pa_tower_plan.cpp` (the firmware tower), `pa::hold_to_flow_limit()` in
-`src/printer/pa_tuning.cpp` (the classic tower). Tests: `tests/unit/test_max_flow.cpp`
+`src/printer/pa_tower_plan.cpp`. Tests: `tests/unit/test_max_flow.cpp`
 (`[max_flow]`), `tests/unit/test_pa_tower.cpp` (`[pa_tower_plan]`), the
 `[material_temps][max_flow]` case in `tests/unit/test_material_temps_edit.cpp`, and the
 importer's cases in `tests/python/test_import_orca_filaments.py`.
@@ -35,7 +34,6 @@ limit uses. The line width is each tower generator's own:
 | Tower | Line width | Source |
 |---|---|---|
 | Firmware tower (`PRINT_PA_TOWER`) | the nozzle diameter | Kalico's `pa_test` module (klippy/extras/pa_test.py in the Kalico repository), `gen_tower()`: `line_width = nozzle` (a band step widens it by `0.6 x nozzle / perimeters`; HelixScreen sends no `STEP_HEIGHT`) |
-| Classic tower (HelixScreen's gcode) | 1.125 x the nozzle diameter | `src/printer/pa_tuning.cpp#line_width` |
 
 The nozzle diameter is `nozzle_size::head_nozzle()` for the tuned head. The issue's Voron 0
 tower, 80 mm/s at 0.2 mm on a 0.4 mm nozzle, is 6.4 mm³/s.
@@ -112,16 +110,11 @@ speed, acceleration ignored. The defaults come to about 29 minutes, against 31.7
 a Voron 0. The setup screen's walk-away time and the tuner's time-left estimate use it,
 plus `kPaTowerHeatHomeMinutes`.
 
-### Classic tower
-
-`pa::hold_to_flow_limit()` lowers the wall speed (100 mm/s) and the first-layer speed to fit
-the limit; it never raises them.
-
 ### The note
 
 The setup screen shows one line under the settings (`pa_tune_flow_note`,
 `pa_tune_flow_state`): a warning when the printer's own speeds are over the limit (the
-firmware tower's configured fast velocity, the classic tower's 100 mm/s walls), naming the
+firmware tower's configured fast velocity), naming the
 flow they need, the limit and whose it is (the material, or the hotend's cap), and the speed
 the tower prints at instead; a muted line when the firmware tower runs faster than
 configured. The smallest screens get a short form.
@@ -161,13 +154,14 @@ table above.
 | `ToolpathPrinter::Request::generate` | Uploads, starts and follows the generated file like any test print |
 
 - **The range** (`flow_test::Range`): the user sets its lowest and highest flow. Until then it goes
-  around the limit in use, from the limit / 1.2 to twice it (`range_around()`): stock limits are
-  careful. Doubling stops at 35 mm³/s, about the most a hotend not built for high flow melts;
+  around the limit in use, from the limit / 1.2 to 2.5 times it (`range_around()`): stock limits are
+  careful. That stops at 30 mm³/s, about the most a hotend not built for high flow melts;
   a limit already near or above that goes to 1.4 times itself. Where the material's type is all that is known, OrcaSlicer's own profiles for this
   printer model come first (`filament::printer_max_flow()`): 25 mm³/s for PLA on an Adventurer 5M,
   against 12 for PLA in general. They only place the range; no print is held to them.
   They are for a 0.4 mm nozzle, so a finer one keeps the type's range.
-  Around a limit the user saved or a head's own cap it stops at 1.4 times. An unlimited
+  Around a limit the user saved or a head's own cap it stops at 1.4 times. A saved limit that was
+  the last patch of the kept run starts the range instead, up to 1.5 times it (`range_above()`). An unlimited
   material gets a range around 8 mm³/s. `flows_over()` spaces the eight patches by one factor.
 - **The V0 that set the reach**: OrcaSlicer says 12 mm³/s for ASA; its patches were clean at 21
   and had gaps at 22. A range to five times the limit spent half the plate on flows no such hotend
@@ -177,10 +171,11 @@ table above.
 - **Lowest flow first.** A skipping extruder spoils nothing before it, and the user can stop there.
   Lines are as tall as the nozzle and 2.25 times as wide, which keeps the speed moderate at a high
   flow.
-- **Each patch's number prints right before it**, at a safe flow, as a tag on the patch's front edge
-  (`tag_strokes()`): digits left open, so the plate shows through, since strokes of one color on the
-  patch cannot be seen. The tag's lines run into the patch and both peel off as one piece. The
-  insides of 0, 6, 8 and 9 hang on a one-line bridge. A two-second rest follows, so every
+- **Each patch's number prints right before it**, at a safe flow, on the bare plate at the patch's
+  front edge (`label_strokes()`): strokes of one color on the patch cannot be seen. Each digit hangs
+  on the patch by a short leg, twice as wide as its strokes on a 0.4 mm nozzle, so both peel off as one
+  piece. Digits left open in a solid tag do not work: ASA strings the openings shut.
+  A two-second rest follows, so every
   patch starts from the same melt and a canceled print keeps its numbers. The pick screen shows the
   patches where they lie on the bed, lowest at the back left.
 - **A patch's first lines, on the left, do not count.** They come from what melted during the rest,

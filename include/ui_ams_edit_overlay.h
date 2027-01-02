@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ui_modal.h"
+#include "ui_new_filament_overlay.h"
 #include "ui_search_debounce.h"
 
 #include "ams_tag_reading.h"
@@ -20,6 +21,7 @@
 #include "spool_editor.h"
 #include "spool_form.h"
 #include "spool_place.h"
+#include "spool_products.h"
 #include "spool_source.h"
 #include "spoolman_slot_saver.h"
 #include "spoolman_types.h"
@@ -81,9 +83,6 @@ class AmsEditOverlay : public OverlayBase {
     static constexpr int kPageDetails = 5;
     /// The Filament panel went away (Confirm, Back, hot reload): a pick not confirmed is dropped.
     void handle_brand_panel_closed();
-    /// The panel's Back while "Other" asks for the material: the products come back.
-    /// False when it is not asking, and Back closes the panel.
-    bool leave_material_question();
     [[nodiscard]] bool brand_panel_open() const {
         return brand_panel_open_;
     }
@@ -388,7 +387,8 @@ class AmsEditOverlay : public OverlayBase {
     int shown_nozzle_max_ = 0;
     int shown_bed_temp_ = 0;
     helix::Subject temp_text_subject_{};
-    helix::Subject remaining_text_subject_{}; ///< "600 g" ("ams_edit_remaining_text")
+    helix::Subject remaining_sized_subject_{}; ///< 1 while Remaining names the size too
+    helix::Subject remaining_text_subject_{};  ///< "600 g" ("ams_edit_remaining_text")
     helix::Subject reset_tag_visible_subject_{};
     helix::Subject clear_visible_subject_{}; ///< 1 = the slot holds a spool to clear
     helix::Subject spoolman_id_subject_{};   ///< "#19" for the header badge
@@ -414,15 +414,33 @@ class AmsEditOverlay : public OverlayBase {
     helix::Subject product_line_subject_{};  ///< "Polymaker PolyTerra" ("ams_edit_product_line")
     helix::Subject material_line_subject_{}; ///< "PLA · Charcoal Black" ("ams_edit_material_line")
     helix::Subject lane_line_subject_{}; ///< "Tool T0 · Runout → Lane 3" ("ams_edit_lane_line")
-    helix::Subject empty_title_subject_{};     ///< "Lane 3 is empty" ("ams_edit_empty_title")
-    helix::Subject has_last_subject_{};        ///< 1 = the empty lane records what it last held
-    helix::Subject last_product_subject_{};    ///< what it last held, product line
-    helix::Subject last_material_subject_{};   ///< what it last held, material · color
-    helix::Subject add_to_spoolman_subject_{}; ///< the Add to Spoolman checkbox
-    helix::Subject adding_subject_{};          ///< 1 while the summary holds a new spool going in
-    helix::Subject print_label_subject_{};     ///< the Print label checkbox: print after Save
-    helix::Subject dirty_subject_{};           ///< 1 = the summary holds a change Save would write
-    helix::Subject save_ready_subject_{}; ///< 0 = Save stays disabled (a new spool lacks a field)
+    helix::Subject empty_title_subject_{};        ///< "Lane 3 is empty" ("ams_edit_empty_title")
+    helix::Subject has_last_subject_{};           ///< 1 = the empty lane records what it last held
+    helix::Subject last_product_subject_{};       ///< what it last held, product line
+    helix::Subject last_material_subject_{};      ///< what it last held, material · color
+    helix::Subject add_to_spoolman_subject_{};    ///< the Add to Spoolman checkbox
+    std::vector<PickableProduct> spool_products_; ///< one per filament of the user's spools
+    std::vector<const PickableProduct*> panel_db_rows_;
+#if !defined(HELIX_PLATFORM_ESP32) // no Spoolman, no SpoolmanDB
+    SpoolmanDbSearch db_search_{[this] { on_db_changed(); }};
+    void on_db_changed();
+#endif
+    helix::Subject db_count_subject_{};
+    helix::Subject db_note_shown_subject_{};
+    char db_note_buf_[96] = {};
+    helix::Subject db_note_subject_{};
+    std::vector<spoolman::ColorChoice>
+        swatches_; ///< the color row's entries, record id 0 unless Spoolman's
+    bool filament_fetch_pending_ = false;
+    bool panel_touched_ = false; ///< the user has picked, searched or filtered in the Filament list
+    helix::Subject swatch_shown_subject_{};
+    helix::Subject swatch_count_subject_{};
+    helix::Subject swatch_selected_subject_{};
+    helix::Subject no_place_subject_{};    ///< the form adds a spool for no place
+    helix::Subject adding_subject_{};      ///< 1 while the summary holds a new spool going in
+    helix::Subject print_label_subject_{}; ///< the Print label checkbox: print after Save
+    helix::Subject dirty_subject_{};       ///< 1 = the summary holds a change Save would write
+    helix::Subject save_ready_subject_{};  ///< 0 = Save stays disabled (a new spool lacks a field)
     /// 1 = that summary field holds a change ("ams_edit_changed_filament", ..._color,
     /// ..._remaining).
     helix::Subject changed_filament_subject_{};
@@ -555,15 +573,16 @@ class AmsEditOverlay : public OverlayBase {
     void open_brand_panel();
     void handle_brand_chip(int index);
     void handle_product_chip(int index);
-    /// "Other" under @p panel_brand_: the plain materials, to say which one it is.
-    void ask_other_material();
+    /// A brand row tapped: its products, or New Filament from the "+ New" row.
+    void handle_brand_tap(int index);
+    /// New Filament over the list, prefilled with @p brand and the material filter.
+    void open_new_filament(const std::string& brand);
+    /// Its Use Filament: stage the filament and return to the editor.
+    bool use_new_filament(const NewFilamentDraft& draft);
     /// A product row's star: the product joins or leaves the favorites.
     void handle_pick_star(int index);
     /// The starred products the search, the material chip and the printer let show.
     [[nodiscard]] std::vector<const printer::EffectiveFilament*> favorite_products();
-    /// The product column goes back to listing products.
-    void stop_material_question();
-    [[nodiscard]] bool asking_material() const;
     /// Confirm puts the pick on the draft and returns to the summary.
     void confirm_brand_panel();
     void drop_brand_panel_pick();
@@ -595,17 +614,45 @@ class AmsEditOverlay : public OverlayBase {
     uint64_t color_choices_request_ =
         0; ///< bumped per load; a late reply for an older one is dropped
     void load_color_choices();
+    /// Fetch Spoolman's filament records once per session; what needs them is redrawn when
+    /// they land.
+    void fetch_filament_records();
+    /// The draft product's colors among the fetched records.
+    std::vector<spoolman::ColorChoice> product_color_choices() const;
+    /// The form's color row, shown while a new spool is being added and its filament chosen.
+    void update_swatch_row();
+    void handle_swatch(int index);
+    /// A new spool with no filament yet goes straight to the Filament list.
+    void open_list_if_unchosen();
+    void order_panel_brands();
+    /// The catalog's products of @p brand, else the user's own Spoolman filaments of it.
+    std::vector<const printer::EffectiveFilament*> products_of(const std::string& brand) const;
+    /// The non-catalog product named @p id (a Spoolman filament or a SpoolmanDB result).
+    const PickableProduct* find_pickable(const std::string& id) const;
+    /// SpoolmanDB results the material filter and the firmware allow.
+    std::vector<const PickableProduct*> visible_db_results();
+    void show_db_column();
+    void handle_db_chip(int index);
+    void pick_product(const PickableProduct& product);
+    [[nodiscard]] bool lane_described() const {
+        return !form_.working.material.empty() || !form_.working.brand.empty();
+    }
     void show_color_choices(std::vector<spoolman::ColorChoice> choices);
     bool brand_panel_open_ = false;
     bool brand_panel_confirmed_ = false;
     helix::Subject pick_no_detail_subject_{}; ///< always empty: a pick row with no detail
     char pick_no_detail_buf_[4] = {0};
     helix::Subject pick_no_star_subject_{}; ///< always 0: a pick row with no star
-    helix::Subject pick_asking_subject_{};  ///< 1 while the product column lists materials
-    helix::Subject pick_prompt_subject_{};  ///< "Other <brand>: which material?"
-    char pick_prompt_buf_[128] = {0};
-    /// The materials "Other" offers, as {family, variant}.
-    std::vector<std::pair<std::string, std::string>> panel_material_picks_;
+    std::unique_ptr<NewFilamentOverlay> new_filament_;
+    float size_base_total_ = 0;      ///< the size the Details fields were filled with
+    float size_base_remaining_ = -1; ///< and what was left then
+    std::string size_field_text_;    ///< the size field as last filled or read
+    std::string empty_field_text_;   ///< and the empty weight field
+    /// Make the draft a spool of @p size: a full one stays full, a partly used one keeps what
+    /// is left of it, and a weight left that the user gave stays theirs.
+    void resize_spool(float size);
+    bool populating_details_ = false;
+    unsigned new_filament_count_ = 0;       ///< keeps each typed filament's product id its own
     std::vector<std::string> panel_brands_; ///< "" is the Favorites row
     std::vector<const printer::EffectiveFilament*> panel_products_;
     /// A brand, product or material was picked: show it.
@@ -618,12 +665,13 @@ class AmsEditOverlay : public OverlayBase {
     helix::Subject brand_selected_subject_{};
     helix::Subject product_count_subject_{};
     helix::Subject product_selected_subject_{};
-    /// The lit material chip (-1 none); "ams_edit_pick_filter".
+    /// The lit material row, 0 = All; "ams_edit_pick_filter".
     helix::Subject pick_filter_subject_{};
+    helix::Subject pick_filter_count_subject_{}; ///< rows in the material list
     std::vector<std::string> panel_brand_order_; ///< every brand, favorites and recents first
     std::string panel_query_;                    ///< the search text
     std::string panel_material_;                 ///< the material filter, empty for none
-    std::vector<std::string> panel_materials_;   ///< the material chips, in order
+    std::vector<std::string> panel_materials_;   ///< the materials listed under All, in order
     bool panel_other_shown_ = false;             ///< the "Other" row follows the products
     helix::ui::SearchDebounce pick_search_debounce_;
     /// Brands matching the search and material, from panel_brand_order_.
@@ -631,9 +679,9 @@ class AmsEditOverlay : public OverlayBase {
     /// Re-list brands and products after the search or material changed.
     void apply_panel_filter();
     void handle_pick_search(const std::string& query);
-    void handle_pick_filter(int chip);
-    /// One chip per material the catalog has: the common ones first, the rest alphabetical.
-    void build_material_chips();
+    void handle_pick_filter(int row);
+    /// All, then every material the catalog has: the common ones first, the rest alphabetical.
+    void list_materials();
     static constexpr size_t kMaxLaneChips = 64;
     helix::Subject lane_count_subject_{};    ///< chips in the strip ("ams_edit_lane_count")
     helix::Subject lane_selected_subject_{}; ///< the lit chip ("ams_edit_lane_selected")
@@ -644,8 +692,11 @@ class AmsEditOverlay : public OverlayBase {
     void update_temp_display();
     lv_obj_t* find_widget(const char* name) const;
 
-    /// A catalog product picked: family, variant, brand and product at once.
-    void apply_catalog_pick(const helix::printer::EffectiveFilament& ef);
+    /// A catalog product picked: family, variant, brand and product at once. A spool going in
+    /// takes the size and empty weight the product states (0 for unstated), except where the
+    /// user typed one; what an earlier product gave goes back to the default.
+    void apply_catalog_pick(const helix::printer::EffectiveFilament& ef, float weight_g = 0,
+                            float spool_weight_g = 0);
     /// Assign without Spoolman, or without adding the spool to it.
     void handle_assign_local();
     /// Stage everything Assign Spool's form says onto the lane.
@@ -655,6 +706,8 @@ class AmsEditOverlay : public OverlayBase {
     /// summary, logistics fields) from state this object already holds.
     void populate_editor_view();
     void fetch_recents();
+    /// Take the recents answer, once no finger is on the list it would rebuild.
+    void apply_recents(uint32_t session, std::vector<SpoolInfo> spools);
     void refresh_tag_state();
     /// The slot as the form shows it now (staged selection, pending colour,
     /// the temperature line's values).
@@ -704,8 +757,8 @@ class AmsEditOverlay : public OverlayBase {
     bool details_can_save();
     /// A spool an earlier try added to its tracker without getting it into the lane.
     LinkedSpool added_spool_;
-    /// Link the form to added_spool_, so a retry does not add a second one.
-    bool link_added_spool();
+    SlotInfo added_draft_; ///< the draft added_spool_ was added from
+    SlotInfo add_draft_;   ///< the draft of the latest add
     void add_spool(SpoolOp create);
     void update_save_wait_text();
 #if !defined(HELIX_PLATFORM_ESP32)

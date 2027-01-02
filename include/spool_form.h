@@ -4,18 +4,16 @@
 #pragma once
 
 #include "ams_types.h"
+#include "filament_catalog.h"
 #include "spool_assign.h"
 #include "spool_change.h"
 #include "spoolman_catalog_search.h"
 #include "spoolman_types.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
-
-namespace helix::printer {
-class FilamentCatalog;
-} // namespace helix::printer
 
 namespace helix::ui {
 
@@ -107,6 +105,13 @@ class SpoolForm {
     SpoolInfo detail_working;  ///< live field edits
     int details_spool_id = 0;  ///< the spool whose record landed
 
+    // What the user set by hand for this spool, which a product pick never replaces
+
+    bool size_typed = false;
+    bool empty_typed = false;
+    bool size_from_product = false; ///< the size is the one the picked product stated
+    float typed_remaining = -1;     ///< the weight left as the user gave it, -1 for none
+
     // Lane settings draft
 
     LaneSettings lane_original; ///< as the backend held them on open
@@ -140,6 +145,28 @@ class SpoolForm {
         return translucent_set ? translucent_value : working.translucent;
     }
 
+    /// The product the selection names when the catalog does not hold it (a Spoolman
+    /// filament or SpoolmanDB entry), matched by id.
+    std::optional<printer::EffectiveFilament> custom_product;
+    /// The selection's product: the custom one, else the catalog's, else null.
+    [[nodiscard]] const printer::EffectiveFilament*
+    product(const printer::FilamentCatalog* catalog) const;
+
+    /// What a new Spoolman filament record takes from a picked database entry, while the
+    /// selection and colors are still its own.
+    struct PickedRecord {
+        std::string name;
+        float density = 0;
+        std::vector<uint32_t> colors;
+        std::string product_key;
+        bool any_color = false; ///< a typed name stands whatever color goes on it
+        bool own_color = false; ///< the product is of one color, which its name is about
+        std::string color_name; ///< that color's name, where the product states it apart
+    };
+    std::optional<PickedRecord> picked_record;
+    void remember_record(const std::string& name, float density, bool any_color = false,
+                         bool own_color = false, const std::string& color_name = {});
+
     // Editing the draft
 
     /// Set the selection to what the working copy says; @p assigning describes a spool going
@@ -152,11 +179,9 @@ class SpoolForm {
     /// Put @p picked (non-empty) in the draft, each through helix::ams::picked_color():
     /// two or more stay a list, one becomes the single pending color.
     void set_draft_colors(const std::vector<uint32_t>& picked);
-    /// Take @p choice, a Spoolman record's color chip, as the draft: its colors (the first
-    /// alone when @p multi_color is false), its mode, its translucency unless
-    /// @p take_translucent is false, and its record id.
-    void pick_color_choice(const spoolman::ColorChoice& choice, bool multi_color,
-                           bool take_translucent);
+    /// Take @p choice, a Spoolman record's color chip, as the draft: its colors, its mode,
+    /// its translucency unless @p take_translucent is false, and its record id.
+    void pick_color_choice(const spoolman::ColorChoice& choice, bool take_translucent);
 
     // Pending changes
 

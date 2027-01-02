@@ -24,6 +24,7 @@
 #include "printer_print_state.h"
 #include "printer_profile_state.h"
 #include "printer_state.h"
+#include "start_estimator.h"
 #include "temperature_rules.h"
 #include "thermal_rate_model.h"
 #include "unit_conversions.h"
@@ -445,12 +446,19 @@ void PrintStartCollector::note_host_side_pre_start(const std::string& dispatched
     // now that we know which population this run belongs to. Cheap, and it
     // happens once, milliseconds after arming.
     load_prediction_history();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_remaining_ = 0; // the other population's total is no anchor
+    }
+    compute_predicted_weights();
 }
 
-void PrintStartCollector::note_phase_overrides(helix::PreprintPhaseOverrides overrides) {
+void PrintStartCollector::note_phase_overrides(helix::PreprintPhaseOverrides overrides,
+                                               std::optional<int> mesh_points) {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         phase_overrides_ = std::move(overrides);
+        predictor_.set_planned_mesh_points(mesh_points);
         // The total moves with the toggles, in either direction; the anchor
         // would clamp a larger one back to the old countdown.
         last_remaining_ = 0;
@@ -469,6 +477,7 @@ void PrintStartCollector::reset_run_locked() {
     was_paused_ = false;
     // Assume the narrower window until something says otherwise.
     window_ = helix::PreprintWindow::PrinterEdge;
+    predictor_.set_planned_mesh_points(std::nullopt);
     host_pre_start_echo_lines_.clear();
     phase_overrides_.reset();
     declared_.clear();
@@ -498,6 +507,7 @@ void PrintStartCollector::reset_run_locked() {
     mesh_probe_current_ = 0;
     mesh_probe_total_ = 0;
     mesh_adapted_total_ = 0;
+    mesh_entry_points_.reset();
     mesh_points_.reset();
     mesh_first_probe_time_ = {};
     mesh_last_probe_time_ = {};
@@ -794,7 +804,7 @@ void PrintStartCollector::check_fallback_completion() {
         wait_shown = heater_wait_shown_;
         print_start_was_detected = print_start_detected_;
         start_time = printing_state_start_;
-        predicted_total = predicted_total_seconds_;
+        predicted_total = std::max(predicted_total_seconds_, deadline_floor_seconds_);
         held_for = held_for_;
         paused = paused_since_.has_value();
         paused_for = paused_for_;
@@ -1504,6 +1514,7 @@ void PrintStartCollector::on_gcode_response(const json& msg) {
     if (auto adapt_total = helix::parse_adapted_probe_count(line)) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         mesh_adapted_total_ = *adapt_total;
+        mesh_entry_points_ = *adapt_total;
         mesh_probe_total_ = *adapt_total;
         spdlog::info("[PrintStartCollector] Adapted probe count from gcode: {}", *adapt_total);
     }
@@ -3545,8 +3556,12 @@ void PrintStartCollector::compute_predicted_weights() {
         "heater_bed", static_cast<float>(start_bed_temp_), static_cast<float>(bed_target));
     heating.nozzle_target_known = ext_target > 0;
 
+    const std::optional<float> history_total = helix::history_start_seconds(
+        static_cast<float>(start_bed_temp_), static_cast<float>(bed_target), window_);
+
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        predictor_.set_history_total(history_total);
         const helix::PreprintEstimate estimate = predictor_.estimate(
             heating, phase_overrides_.value_or(helix::PreprintPhaseOverrides{}), declared_);
         // Recorded into this start's history entry so the predictor can split
@@ -3568,6 +3583,8 @@ void PrintStartCollector::compute_predicted_weights() {
             }
         }
         predicted_total_seconds_ = estimate.total_seconds;
+        deadline_floor_seconds_ =
+            history_total && !predictor_.has_predictions() ? durations_sum : 0.0f;
     }
 
     // Track targets and rates used so we can detect changes and recompute
@@ -3806,6 +3823,11 @@ void PrintStartCollector::save_prediction_entry() {
         }
         if (plan_seen_) {
             entry.declared = declared_;
+        }
+        // A count this app did not foresee follows another rule (KAMP's own
+        // formula, a margin the macro passes), so it cannot price the next file.
+        if (mesh_entry_points_ && mesh_entry_points_ == predictor_.planned_mesh_points()) {
+            entry.mesh_points = mesh_entry_points_;
         }
         predictor_.add_entry(entry);
     }

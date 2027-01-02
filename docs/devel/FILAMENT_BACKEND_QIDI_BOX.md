@@ -144,6 +144,13 @@ color for slicers. The Box has nowhere to put a weight, so an unlinked spool's m
 weight persists to this record alone. Reading it back, `drop_firmware_held_fields()` takes the material and
 color off, so a record never fills a field the Box states as unset.
 
+A slot nobody edited gets a firmware copy in `lane_data`
+([FILAMENT_SLOT_METADATA.md](FILAMENT_SLOT_METADATA.md) § Firmware copies), because
+OrcaSlicer's Moonraker agent reads nothing else. Orca's QIDI agent reads the Box directly.
+A slot whose id nothing explains keeps its copy only while the copy can be that id's own
+(`src/printer/ams_backend_qidi.cpp#firmware_identity_locked`), and a stated `box_count` of 0
+withdraws every copy.
+
 Slot identity is the three save_variables row indices `filament_slot<N>` /
 `color_slot<N>` / `vendor_slot<N>`, resolved against the Box's own tables in
 `officiall_filas_list.cfg` (`[fila<N>]` profiles, `[colordict]` palette,

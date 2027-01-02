@@ -13,7 +13,6 @@ translations:
   'Not undone: {} changed since that save.': ''
   'Now tap every other band you would accept': ''
   'Only one band is marked': ''
-  'Other {}: which material?': ''
   Reset to Tag: ''
   'The other speeds will be saved as ones to avoid. Mark every band you would accept.': ''
   'Tap the highest number whose lines are still joined': ''
@@ -63,9 +62,11 @@ translations:
   'Reading the cube': ''
   'A 25 mm cube that shows how your printer measures and prints.': ''
   • Numbers are mm/s, as on the part.: ''
+  • Prints a row of Vs, each at its own value. You tap the one with the best tip.: ''
   • Prints labeled patches, each at a higher flow. You tap the best one.: ''
   • Prints one part with six labeled bands, each at its own speed. You tap the clean ones.: ''
   • Ripples right after a corner do not count.: ''
+  • Turn the sides without numbers in the light. Lines show only at some angles.: ''
   '• X, Y and Z: 25.00 mm each. Measure with a caliper once it is cool.': ''
   • Look along the sides without numbers in slanting light.: ''
   • Look for fine, even vertical lines.: ''
@@ -180,6 +181,9 @@ translations:
   + Add Preset: ''
   + Add Printer: ''
   + New: ''
+  + New "{}": '+ New "{}"'
+  + New Brand: '+ New Brand'
+  + New Filament: '+ New Filament'
   +1 tool: ''
   +{} more: ''
   +{} tools: ''
@@ -198,6 +202,7 @@ translations:
   0 slots: ''
   '0.4-2mm direct drive, 4-6mm bowden': ''
   '0°': ''
+  1 GB: '1 GB'
   1 Hardware Issue: ''
   1 Issue Detected: ''
   '1 day ago': ''
@@ -238,6 +243,7 @@ translations:
   15 seconds: ''
   180°: ''
   180° Upside Down: ''
+  2 GB: '2 GB'
   2 min: ''
   2 minutes: ''
   '2. In PRINT_START, after homing and probing and before your own mesh step, add this line:': ''
@@ -254,6 +260,7 @@ translations:
   24 Hour: ''
   24-hour: ''
   24H: ''
+  250 MB: '250 MB'
   270°: ''
   270° Clockwise: ''
   2D Heatmap: ''
@@ -273,8 +280,10 @@ translations:
   3MF conversions: ''
   4. Paper should move but with resistance: ''
   4. Repeat until bed is level: ''
+  5 GB: '5 GB'
   5 min: ''
   5 minutes: ''
+  500 MB: '500 MB'
   50W: ''
   5V: ''
   60 seconds: ''
@@ -371,6 +380,7 @@ translations:
   A print is running on this gate. HelixScreen cleared its own copy; clear it again once the print finishes.: ''
   A print is running. Apply the result after it ends.: ''
   A print is running. Restart Klipper after it ends.: ''
+  A print is running. Save the result after it ends.: ''
   A print is running. Try again when it ends.: ''
   A print started: ''
   A print started while spools are marked as on the bed. If they are still there, stop the printer now with the E-stop.: ''
@@ -713,6 +723,7 @@ translations:
   Auto-lock: ''
   Auto-probe or manually check screw heights: ''
   Auto-render video: ''
+  'Auto-render video is now off: this printer is low on memory.': ''
   'Auto-tuning Shapers...': ''
   Auto-uninstall only works on local Moonraker: ''
   Automatic: ''
@@ -1255,7 +1266,6 @@ translations:
   Checking accelerometer...: ''
   'Checking extruders...': ''
   Checking file…: ''
-  Checking filament...: ''
   Checking for ffmpeg...: ''
   Checking for plugin...: ''
   Checking for updates...: ''
@@ -1278,7 +1288,6 @@ translations:
   Choose Filament: ''
   Choose Layer: ''
   Choose Model: ''
-  Choose an existing filament, or tap + New to create one.: ''
   Choose both axes or one, then tap Measure resonances.: ''
   Choose display language: ''
   Choose head: ''
@@ -1991,6 +2000,7 @@ translations:
   Emergency stop pressed: ''
   Empty: ''
   Empty slots disable the associated functionality: ''
+  Empty spool (g): 'Empty spool (g)'
   'Empty: feed filament to load': ''
   'Empty: insert filament to load': ''
   Enable: ''
@@ -2198,9 +2208,6 @@ translations:
   "Failed to connect to WiFi network '{}': {}": ""
   'Failed to connect: %s': ''
   'Failed to cool down: {}': ''
-  'Failed to create filament:': ''
-  'Failed to create spool:': ''
-  'Failed to create vendor:': ''
   Failed to delete file: ''
   Failed to delete profile: ''
   Failed to delete spool: ''
@@ -2329,6 +2336,7 @@ translations:
   Fast sections print at {}, {} of the {} limit of {}.: ''
   'Fast: {}, {}.': ''
   Fat and ribbed: ''
+  Fat tip: ''
   Favorites: Favourites
   Feature not available: ''
   'Features: ': ''
@@ -2370,7 +2378,6 @@ translations:
   Filament Sensors: ''
   Filament System Error: ''
   Filament Used: ''
-  Filament already exists: ''
   Filament buffer failure during feed: ''
   Filament buffer position against its target: ''
   Filament buffer stopped moving: ''
@@ -2464,6 +2471,7 @@ translations:
   Filename: ''
   Files: ''
   Fill it yourself: ''
+  Filled to the tip: ''
   Filter: ''
   Filter Fan: ''
   Find the print speeds that shake the printer: ''
@@ -2473,6 +2481,7 @@ translations:
   Finds outer wall speeds that print without fine vertical lines.: ''
   Finds the filament cutter's position: ''
   Finds the speeds that leave fine vertical lines: 'Finds the speeds that leave fine vertical lines'
+  Finds the value that keeps corners sharp with this filament.: ''
   Fine: ''
   Fine Inner: ''
   Fine Outer: ''
@@ -2598,6 +2607,7 @@ translations:
   'Front: the edges of the slow middle, the pause and the slow spot.': ''
   'Front: where do the marked spots look cleanest?': ''
   Full: ''
+  Full spool of: 'Full spool of'
   G-code Console: ''
   G-code Preview: ''
   G-code commands will appear here: ''
@@ -3101,6 +3111,7 @@ translations:
   ? Judge the front, the fast side. Note the height where it looks cleanest; light it from the side, the differences are small.
   : ''
   Judge the left side, where the tower switches between slow and fast. Note the height where those changes look cleanest.: ''
+  Judge the printed Vs: ''
   Judge the printed part: ''
   Just now: ''
   Just queued: ''
@@ -3447,6 +3458,7 @@ translations:
   Loud at times.: ''
   Low: ''
   Low Memory: ''
+  Low storage warning: 'Low storage warning'
   Lower: ''
   Lower bed: ''
   Lower belt: ''
@@ -3768,9 +3780,9 @@ translations:
   Never run · required: ''
   Never sleeps: ''
   New: ''
+  New Filament: 'New Filament'
   New Spool: ''
   'New Spool: Step 1 of 3': ''
-  'New Spool: Step {} of {}': ''
   New Version Available: ''
   New fan name: ''
   'New plugin available: {}. Enable it in Settings > Plugins.': ''
@@ -3951,6 +3963,7 @@ translations:
   None of these: ''
   Nonlinear: ''
   Nonlinear Pressure Advance: ''
+  Nonlinear model: ''
   Nonlinear offset: ''
   Nonlinear pressure advance saved: ''
   Normal: ''
@@ -4178,6 +4191,7 @@ translations:
   OpenAMS manages this spool's link: ''
   This filament system has no tip forming to tune: ''
   This filament system keeps its own spool records: ''
+  This printer runs a nonlinear pressure advance model, which this test would overwrite.: ''
   This printer sets the active spool itself: ''
   Opened: ''
   Operation: ''
@@ -4477,7 +4491,6 @@ translations:
   Previous IPv4 settings restored: ''
   Price: ''
   Price per kWh: "Price per kWh"
-  Price, location, lot, notes: ''
   'Price: {}': ''
   Primary: ''
   'Priming nozzle...': ''
@@ -4515,7 +4528,7 @@ translations:
   Print Was Terminated: ''
   Print a flat ring and measure it with a caliper. It shows your printer's skew and your filament's shrinkage.: ''
   Print a test tower and tune K by eye: ''
-  Print a test tower instead: ''
+  Print a test instead: ''
   Print again: ''
   Print canceled: Print cancelled
   'Print complete': ''
@@ -4546,6 +4559,7 @@ translations:
   Print status: ''
   Print the first-layer test?: ''
   Print the max flow test?: ''
+  Print the pressure advance test?: ''
   Print the ring: ''
   Print the ring again?: ''
   Print the ring?: ''
@@ -4609,6 +4623,8 @@ translations:
   Printer recognized: ''
   Printer reconnected before the save finished: ''
   Printer status unknown: ''
+  'Printer storage is almost full: {} free': 'Printer storage is almost full: {} free'
+  'Printer storage is low: {} free': 'Printer storage is low: {} free'
   Printer type mismatch: ''
   'Printer:': ''
   'Printer: ': ''
@@ -4906,6 +4922,7 @@ translations:
   Rename failed at load step: ''
   Rename failed at remove step: ''
   Render Now: ''
+  Rendering can freeze this low-memory printer. Render Now renders later.: ''
   Rendering timelapse...: ''
   Repeat: ''
   Repeated probe readings differed more than allowed.: ''
@@ -5244,6 +5261,7 @@ translations:
   Saves to Klipper config and restarts Klipper.: ''
   Saves to Klipper config and restarts firmware.: ''
   'Saves to Spoolman spool #{}': ''
+  Saves to the printer config, for every filament.: ''
   Saves to {}.: ''
   Saves when the filament operation finishes.: ''
   Saves when the filament operation on {} finishes.: ''
@@ -5319,6 +5337,7 @@ translations:
   'Search %zu spools...': ''
   Search vendors...: ''
   Search widgets...: ''
+  Searching SpoolmanDB...: 'Searching SpoolmanDB...'
   Searching...: ''
   Seat: ''
   Seat a tool by hand: ''
@@ -5513,6 +5532,7 @@ translations:
   Single object: ''
   Single toggle macro. State is not tracked.: ''
   Size: ''
+  Size, empty weight, price, location, lot, notes: 'Size, empty weight, price, location, lot, notes'
   Skew: ''
   Skew and shrinkage: ''
   Skinny dip: ''
@@ -5612,7 +5632,6 @@ translations:
   Spool Tag Reader: ''
   Spool Weight (g): ''
   Spool archived: ''
-  Spool created successfully: ''
   Spool deleted: ''
   'Spool detected: {}': ''
   Spool is empty, archive it: ''
@@ -5621,6 +5640,7 @@ translations:
   Spool motor: ''
   Spool saved: ''
   Spool scanned: ''
+  Spool size (g): 'Spool size (g)'
   Spool switching per tool and lane: ''
   'Spool tag read: {}': ''
   Spool wt (g): ''
@@ -5646,6 +5666,7 @@ translations:
   Spoolman support is off in Happy Hare: ''
   Spoolman unavailable — filament weights may be stale: ''
   Spoolman was not configured.: ''
+  SpoolmanDB did not answer.: 'SpoolmanDB did not answer.'
   SpoolmanDB search failed: ''
   Spools: ''
   Spools Used on This Printer: ''
@@ -5882,6 +5903,7 @@ translations:
   Tap the bed's front-left corner: ''
   Tap the bed's front-right corner: ''
   Tap the crosshair (point %1$d of 3) — touch %2$d of %3$d: ''
+  Tap the last V that is filled to its tip: ''
   Tap the light: ''
   Tap the nozzle tip: ''
   Tap the part cooling fan: ''
@@ -6190,6 +6212,7 @@ translations:
   The heater will cycle on and off several times.: ''
   The height where the left side is cleanest, then where the front is.: ''
   The helper macros are installed and activate after Klipper restarts.: ''
+  The highest patch is clean, and the test cannot go higher on this printer.: ''
   The highest patch is clean, so the real limit may be higher. Print again to test above it.: ''
   ? 'The host computer did not send moves to the controller board in time, usually because it is overloaded: high CPU or swap use, a slow SD card, an unstable power supply, or a webcam stream.'
   : ''
@@ -6198,7 +6221,9 @@ translations:
   The hub is clear. {} can load now.: ''
   "The label didn't print: {}": ''
   The lane did not reach the toolhead: ''
+  The lane did not take the value.: ''
   The lane forgets this spool. Nothing is unloaded.: ''
+  The lane holds another spool now. Check where it saves, then save again.: ''
   The lane is empty and ready for a new spool.: ''
   The lane is loaded. Resume the print?: ''
   The lane settings weren't changed, and the spool wasn't saved. Change the spool again to save it.: 'The lane settings weren''t changed, and the spool wasn''t saved. Change the spool again to save it.'
@@ -6326,6 +6351,7 @@ translations:
   The printer did not say whether it is printing. Try again.: ''
   The printer did not start the print.: ''
   The printer did not start the tower.: ''
+  The printer does not report its pressure advance.: ''
   The printer doesn't know this material, so Endless Spool can't pair it.: ''
   The printer extrudes in a corner and repeats until the readings agree. You do not judge anything by eye.: ''
   The printer extrudes slowly, then you measure again: ''
@@ -6526,6 +6552,8 @@ translations:
   The updater couldn't download or verify the release. Try again later.: ''
   The updater couldn't join WiFi. Try again when it's back.: ''
   The updater stopped. Try the update again.: ''
+  The usual range for direct drive: ''
+  The usual range with a Bowden tube: ''
   The usual speeds for outer walls: ''
   The weight was saved on the lane, but not in the spool registry.: ''
   'The {0} motor was not measured: {1}.': ''
@@ -6556,6 +6584,7 @@ translations:
   'These tools have no filament loaded:': ''
   'These tools have no matching filament loaded:': ''
   These would explain the result. Saving restarts Klipper.: ''
+  Thin slits at the tip: ''
   Third: ''
   This .3mf has no sliced plate to print.: ''
   This .3mf has to be converted to G-code before it can be queued. Print it from here instead.: ''
@@ -6616,6 +6645,7 @@ translations:
   This dryer cannot change a running cycle. It stops, then starts again at {} for {} h.: ''
   This dryer cannot run while filament from the unit is loaded: ''
   Failed to start. See the Moonraker log.: ""
+  This extruder can't run a nonlinear model.: ''
   This extruder runs the nonlinear model, so the tower sweeps its linear advance, not a classic K.: ''
   'This extruder runs the nonlinear model. A classic K tower would overwrite part of it: use the Nonlinear tuner.': ''
   This feature requires different hardware or configuration: ''
@@ -6683,6 +6713,7 @@ translations:
   This printer has no such toolhead: ''
   This printer has no timelapse recording: ''
   This printer has no timezone, so its clock reads UTC. Pick yours.: ''
+  This printer has too little memory to scan files.: ''
   'This printer has no {} command, so the Z-offset cannot be saved.': ''
   'This printer keeps the Z offset on its own: nothing to save.': ''
   ? This printer looks like a {} ({}% confidence), but it is set up as a {}. A wrong type applies incorrect pre-print options and presets.
@@ -7151,6 +7182,7 @@ translations:
   Use Android native keyboard for text input: ''
   Use Another Toolhead: 'Use Another Toolhead'
   Use DHCP: ''
+  Use Filament: 'Use Filament'
   Use G10/G11 firmware retraction: ''
   Use Hyperlapse: ''
   Use New Address: ''
@@ -7179,7 +7211,6 @@ translations:
   Velocity and acceleration limits: ''
   Vendor: ''
   Vendor Name: ''
-  Vendor already exists: ''
   'Vendor:': ''
   Verify: ''
   Verifying SHA256 checksum...: ''
@@ -7262,6 +7293,7 @@ translations:
   Warn if a door is open: ''
   Warning: ''
   Warnings & errors: ''
+  'Warns when free space runs low. Automatic: 500 MB, or 10% of small storage.': 'Warns when free space runs low. Automatic: 500 MB, or 10% of small storage.'
   Watch: ''
   Watch and control this screen from a browser: ''
   Watch it on the print status screen. This screen comes back when it ends.: ''
@@ -7733,6 +7765,7 @@ translations:
   '{2}': ''
   '{:.0f} g left': ''
   '{:.0f} g of {} · {}%': ''
+  '{:.0f} of {:.0f} g': '{:.0f} of {:.0f} g'
   '{:.0f}% similar': '{:.0f}% similar'
   '{:.0f}-{:.0f} Hz sweep': ''
   '{:.0f}-{:.0f} Hz · about {} min': ''
@@ -7854,6 +7887,7 @@ translations:
   '{} is not available on this device. Printing original file.': ''
   '{} is not heating': ''
   '{} is not set up on this printer': ''
+  '{} kg or more': ''
   '{} left': ''
   '{} left to check': ''
   '{} lines in helixscreen.env were ignored': ''
@@ -7987,6 +8021,9 @@ translations:
   RUNNING: ""
   NOT AVAILABLE HERE: ""
   The plugin didn't say why.: ""
+  • At {}, from your last sliced print's walls.: ''
+  • At {}, the most this filament's max flow allows.: ''
+  '• At {}: no sliced print to take a speed from.': ''
   '• Below 100%: the extruder pulls less than the gear feeds.': ''
   • It never means the nozzle over-extrudes.: ''
   · changed: ''
@@ -8041,3 +8078,28 @@ translations:
   : The printer homes and moves the plate away from the nozzle. Some spools soften and deform in the heat. Nothing moves from this screen until you confirm the spools are off the bed. Prints and macros sent from a computer are not blocked.
   "Switching toolheads took too long, so nothing was loaded": ""
   "The lane did not switch toolheads, so nothing was loaded": ""
+  "Too much load: the sensor is at its limit.": "Too much load: the sensor is at its limit."
+  "The reading did not change. Check that the weight rests on the bed.": "The reading did not change. Check that the weight rests on the bed."
+  "Too light for this printer. Use at least {} g.": "Too light for this printer. Use at least {} g."
+  "Too light for this printer. Use a heavier weight.": "Too light for this printer. Use a heavier weight."
+  "The reading moved. Set the weight down again and retry.": "The reading moved. Set the weight down again and retry."
+  "The printer gave no reading. Try again.": "The printer gave no reading. Try again."
+  "Saved, but the printer still says the load cell is not calibrated.": "Saved, but the printer still says the load cell is not calibrated."
+  "Saving the load cell calibration...": "Saving the load cell calibration..."
+  "Empty the bed": "Empty the bed"
+  "Take everything off the bed, then leave it alone while the printer reads it.": "Take everything off the bed, then leave it alone while the printer reads it."
+  "Bed is empty": "Bed is empty"
+  "Place the weight": "Place the weight"
+  "Set it down in the middle of the bed, then enter what it weighs.": "Set it down in the middle of the bed, then enter what it weighs."
+  "Enter weight": "Enter weight"
+  "{} g. Saving restarts Klipper.": "{} g. Saving restarts Klipper."
+  "The load cell is calibrated.": "The load cell is calibrated."
+  "The connection to the printer dropped.": "The connection to the printer dropped."
+  "Weight": "Weight"
+  "Load cell": "Load cell"
+  "Steps": "Steps"
+  "Teaches the sensor under the bed what a weight reads, so Z can home.": "Teaches the sensor under the bed what a weight reads, so Z can home."
+  "For example, a full spool on its side, weighed on a kitchen scale.": "For example, a full spool on its side, weighed on a kitchen scale."
+  "Put a known weight in the middle": "Put a known weight in the middle"
+  "Enter its weight": "Enter its weight"
+  "Calibrate the load cell first.": "Calibrate the load cell first."

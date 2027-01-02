@@ -599,20 +599,10 @@ class ModalStack {
     bool has_visible_untagged() const;
     /// The tag of the topmost visible tagged entry, or "" when there is none.
     std::string top_visible_tag() const;
-    /// True while a modal surface outside the stack (add_external_cover) is up.
-    bool has_external_cover() const {
-        return external_covers_ > 0;
-    }
 
-    /// True while a visible (non-exiting) modal, or an external cover, holds the
-    /// navbar chrome under a backdrop.
+    /// True while a visible (non-exiting) modal holds the navbar chrome under a
+    /// backdrop.
     bool covers_chrome() const;
-
-    /// A modal surface outside this stack (the PIN pad) holds the chrome covered
-    /// until it calls remove_external_cover(). Counted, so it composes with the
-    /// stack's own modals in either order.
-    void add_external_cover();
-    void remove_external_cover();
 
     /// Whether the entry for @p backdrop covers the chrome; no-op if untracked.
     void set_covers_chrome(lv_obj_t* backdrop, bool covers);
@@ -691,7 +681,6 @@ class ModalStack {
     };
 
     std::vector<ModalEntry> stack_;
-    int external_covers_ = 0;
     helix::ui::LvglTimerGuard refresh_timer_;
 
     static void exit_animation_done(lv_anim_t* anim);
@@ -820,15 +809,14 @@ inline lv_obj_t* modal_get_top() {
 }
 
 /**
- * @brief Register a textarea for keyboard display within a modal
+ * @brief Focus a modal's text field and raise the keyboard for it
  *
- * Positions the keyboard at bottom-center and registers the textarea.
- * Automatically detects password mode for masking.
+ * For a dialog that opens to be typed into. Call it once the modal is shown.
  *
  * @param modal The modal dialog (used for logging only)
- * @param textarea The textarea widget to register
+ * @param textarea The field to type into
  */
-void modal_register_keyboard(lv_obj_t* modal, lv_obj_t* textarea);
+void modal_open_keyboard(lv_obj_t* modal, lv_obj_t* textarea);
 
 /**
  * @brief The optional tail of modal_confirm(), gathered into one struct

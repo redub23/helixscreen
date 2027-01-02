@@ -73,6 +73,15 @@ class AmsEditOverlayViewTestAccess {
     void call_open_brand_panel() {
         overlay_.open_brand_panel();
     }
+    void call_pick_product(const helix::PickableProduct& p) {
+        overlay_.pick_product(p);
+    }
+    bool call_use_new_filament(const NewFilamentDraft& draft) {
+        return overlay_.use_new_filament(draft);
+    }
+    void call_open_new_filament() {
+        overlay_.open_new_filament("Acme");
+    }
     void call_brand_chip(int i) {
         overlay_.handle_brand_chip(i);
     }
@@ -91,6 +100,9 @@ class AmsEditOverlayViewTestAccess {
     }
     int brand_selected() const {
         return lv_subject_get_int(const_cast<lv_subject_t*>(&overlay_.brand_selected_subject_));
+    }
+    void call_pick_filter(int row) {
+        overlay_.handle_pick_filter(row);
     }
     void call_pick_star(int i) {
         overlay_.handle_pick_star(i);

@@ -761,3 +761,46 @@ TEST_CASE("adaptive layers per frame climbs from 1 under budget, shrinks over it
     CHECK(next_adaptive_layers_per_frame(7, 16, 16, 2.0f, 100) == 7); // on budget
     CHECK(next_adaptive_layers_per_frame(7, 0, 16, 2.0f, 100) == 7);  // no sample yet
 }
+
+TEST_CASE_METHOD(LVGLTestFixture, "a new layer changes no pixel outside the area it reports",
+                 "[layer_renderer][gcode]") {
+    ParsedGCodeFile gcode;
+    for (int i = 0; i < 5; ++i) {
+        Layer layer;
+        layer.z_height = 8.0f * static_cast<float>(i + 1);
+        ToolpathSegment seg;
+        seg.start = glm::vec3(10.0f + 4.0f * i, 10.0f, layer.z_height);
+        seg.end = glm::vec3(90.0f, 90.0f - 8.0f * i, layer.z_height);
+        seg.is_extrusion = true;
+        gcode.global_bounding_box.expand(seg.start);
+        gcode.global_bounding_box.expand(seg.end);
+        layer.segments.push_back(seg);
+        gcode.layers.push_back(std::move(layer));
+    }
+    constexpr int kSize = 200;
+    GCodeLayerRenderer renderer;
+    renderer.set_gcode(&gcode);
+    renderer.set_canvas_size(kSize, kSize);
+    renderer.set_ghost_mode(false);
+    REQUIRE_FALSE(renderer.advance_to_layer(0)); // nothing drawn yet: repaint everything
+    for (int i = 0; i < 20; ++i) {
+        renderer.advance_cache();
+    }
+    std::vector<uint32_t> px(kSize * kSize);
+    for (int layer = 0; layer < 5; ++layer) {
+        const auto area = renderer.advance_to_layer(layer);
+        REQUIRE(area);
+        int inside = 0;
+        int outside = 0;
+        for (int i = 0; i < kSize * kSize; ++i) {
+            const int x = i % kSize;
+            const int y = i / kSize;
+            const uint32_t now = GCodeLayerRendererTestAccess::cache_pixel(renderer, x, y);
+            const bool in = x >= area->x1 && x <= area->x2 && y >= area->y1 && y <= area->y2;
+            (in ? inside : outside) += now != px[i];
+            px[i] = now;
+        }
+        CHECK((layer == 0 || (inside > 0 && outside == 0)));
+    }
+    CHECK_FALSE(renderer.advance_to_layer(1)); // backwards starts over
+}

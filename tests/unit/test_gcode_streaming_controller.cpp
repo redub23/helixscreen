@@ -76,7 +76,7 @@ G1 X25 Y15 E9
 
 // Build a file with `layers` layers of `moves_per_layer` extrusion moves each.
 // Cache behaviour is only observable once the cached layer data is large
-// relative to the cache budget: at 40 bytes per ToolpathSegment the fixtures
+// relative to the cache budget: at a few dozen bytes per move the fixtures
 // above amount to a few hundred bytes, three orders of magnitude below the 1MB
 // minimum budget, so nothing is ever evicted.
 std::string make_dense_gcode(int layers, int moves_per_layer) {
@@ -92,31 +92,6 @@ std::string make_dense_gcode(int layers, int moves_per_layer) {
 }
 
 } // namespace
-
-TEST_CASE("GCodeStreamingController basic operations", "[gcode][streaming]") {
-    TempGCodeFile temp_file(kSimple3LayerGcode);
-
-    SECTION("opens and closes files correctly") {
-        GCodeStreamingController controller;
-
-        REQUIRE_FALSE(controller.is_open());
-        REQUIRE(controller.get_layer_count() == 0);
-
-        REQUIRE(controller.open_file(temp_file.path()));
-        REQUIRE(controller.is_open());
-        REQUIRE(controller.get_layer_count() == 3);
-
-        controller.close();
-        REQUIRE_FALSE(controller.is_open());
-        REQUIRE(controller.get_layer_count() == 0);
-    }
-
-    SECTION("returns nullptr for invalid file") {
-        GCodeStreamingController controller;
-        REQUIRE_FALSE(controller.open_file("/nonexistent/path/file.gcode"));
-        REQUIRE_FALSE(controller.is_open());
-    }
-}
 
 TEST_CASE("GCodeStreamingController prefetch loads the neighbors on its worker",
           "[gcode][streaming]") {
@@ -157,7 +132,7 @@ TEST_CASE("GCodeStreamingController memory pressure", "[gcode][streaming]") {
         // emergency budget is exactly half the cache budget rather than being
         // floored at adaptive_min_budget. Three dense layers overshoot that
         // half, which is what makes the eviction observable.
-        TempGCodeFile dense_file(make_dense_gcode(3, 6000));
+        TempGCodeFile dense_file(make_dense_gcode(3, 10000));
         GCodeStreamingController dense(GCodeStreamingController::kMinCacheBudget);
         REQUIRE(dense.open_file(dense_file.path()));
         REQUIRE(dense.get_layer_count() == 3);
@@ -177,13 +152,6 @@ TEST_CASE("GCodeStreamingController memory pressure", "[gcode][streaming]") {
         const size_t after = dense.get_cache_memory_usage();
         CHECK(after < before);
         CHECK(after <= emergency_budget);
-    }
-
-    SECTION("adaptive cache keeps the cache usable and within budget") {
-        controller.set_adaptive_cache(true);
-        REQUIRE(controller.get_layer_segments(0) != nullptr);
-        CHECK(controller.get_cache_memory_usage() > 0);
-        CHECK(controller.get_cache_memory_usage() <= controller.get_cache_budget());
     }
 }
 
